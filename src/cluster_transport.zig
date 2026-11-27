@@ -80,7 +80,7 @@ pub const OP_DELIVER_SNAPSHOT: u8 = 0x13;
 pub const OP_DELIVER_SNAPSHOT_RESPONSE: u8 = 0x14;
 pub const OP_DELIVER_SNAPSHOT_COMMIT: u8 = 0x15;
 
-/// Consensus-wire ops. `0x2A..0x7F` are reserved.
+/// Consensus-wire ops. `0x2B..0x7F` are reserved.
 pub const OP_CREATE: u8 = 0x20;
 pub const OP_APPEND: u8 = 0x21;
 pub const OP_OVERWRITE: u8 = 0x22;
@@ -91,14 +91,16 @@ pub const OP_ISOLATE: u8 = 0x26;
 pub const OP_CAPTURE: u8 = 0x27;
 pub const OP_CAPTURE_COMPENSATE: u8 = 0x28;
 pub const OP_NOP: u8 = 0x29;
+pub const OP_CAPTURE_FINISH: u8 = 0x2A;
 
-/// The flat `Decision` kind byte. Tags `4..255` are reserved and malformed at
+/// The flat `Decision` kind byte. Tags `5..255` are reserved and malformed at
 /// decode.
 pub const DecisionKind = enum(u8) {
     confirmed = 0,
     rejected_update_yourself = 1,
     rejected_you_are_late = 2,
     data_integrity_violated = 3,
+    rejected_already_isolated = 4,
 };
 
 /// The dial retry bounds: exponential from `RETRY_MIN` to `RETRY_MAX`,
@@ -874,6 +876,17 @@ pub const CaptureCompensatePayload = struct {
     n: u32,
 };
 
+/// The terminal marker of an isolation context. `lost_host_id` names the host
+/// whose state was isolated; `host_id` and `host_state_id` are the epaxos-style
+/// dependency on the previous command of the chain (`Isolate` or the last
+/// `Capture`/`CaptureCompensate`). The frame's `prev_state_id` stays as the
+/// missing-record detector.
+pub const CaptureFinishPayload = struct {
+    lost_host_id: u8,
+    host_id: u8,
+    host_state_id: u128,
+};
+
 pub fn encodeCreate(dst: []u8, value: CreatePayload) PayloadError!usize {
     var w = PayloadWriter{ .dst = dst };
     try w.putString(value.compensator);
@@ -1038,6 +1051,27 @@ pub fn decodeCaptureCompensate(src: []const u8) PayloadError!CaptureCompensatePa
     };
 }
 
+pub fn encodeCaptureFinish(dst: []u8, value: CaptureFinishPayload) PayloadError!usize {
+    var w = PayloadWriter{ .dst = dst };
+    try w.putScalar(value.lost_host_id);
+    try w.putScalar(value.host_id);
+    try w.putU128(value.host_state_id);
+    return w.pos;
+}
+
+pub fn decodeCaptureFinish(src: []const u8) PayloadError!CaptureFinishPayload {
+    var r = PayloadReader{ .src = src };
+    const lost_host_id = try r.scalar(u8);
+    const host_id = try r.scalar(u8);
+    const host_state_id = try r.getU128();
+    try r.expectEnd();
+    return .{
+        .lost_host_id = lost_host_id,
+        .host_id = host_id,
+        .host_state_id = host_state_id,
+    };
+}
+
 /// Writes an op with no payload: zero bytes.
 pub fn encodeEmpty(dst: []u8) PayloadError!usize {
     _ = dst;
@@ -1113,7 +1147,7 @@ pub fn decodeDecision(src: []const u8) PayloadError!DecisionPayload {
     if (state_id == 0) return error.ZeroStateId;
 
     const tag = try r.scalar(u8);
-    if (tag > @backingInt(DecisionKind.data_integrity_violated)) {
+    if (tag > @backingInt(DecisionKind.rejected_already_isolated)) {
         return error.UnknownDecisionKind;
     }
     try r.expectEnd();
@@ -1407,11 +1441,13 @@ test "the verdict, op and link state numbers are the pinned ones" {
     try expectEqual(@as(u8, 0x27), OP_CAPTURE);
     try expectEqual(@as(u8, 0x28), OP_CAPTURE_COMPENSATE);
     try expectEqual(@as(u8, 0x29), OP_NOP);
+    try expectEqual(@as(u8, 0x2A), OP_CAPTURE_FINISH);
 
     try expectEqual(@as(u8, 0), @backingInt(DecisionKind.confirmed));
     try expectEqual(@as(u8, 1), @backingInt(DecisionKind.rejected_update_yourself));
     try expectEqual(@as(u8, 2), @backingInt(DecisionKind.rejected_you_are_late));
     try expectEqual(@as(u8, 3), @backingInt(DecisionKind.data_integrity_violated));
+    try expectEqual(@as(u8, 4), @backingInt(DecisionKind.rejected_already_isolated));
 
     try expectEqual(@as(usize, 23), frameMin(.control));
     try expectEqual(@as(usize, 23), frameMin(.transport));
@@ -1446,13 +1482,14 @@ test "every op code maps to its wire class" {
     try expectEqual(@as(?FrameClass, .consensus), frameClass(OP_CAPTURE));
     try expectEqual(@as(?FrameClass, .consensus), frameClass(OP_CAPTURE_COMPENSATE));
     try expectEqual(@as(?FrameClass, .consensus), frameClass(OP_NOP));
+    try expectEqual(@as(?FrameClass, .consensus), frameClass(OP_CAPTURE_FINISH));
 
     // Reserved values inside a valid range still belong to that class.
     try expectEqual(@as(?FrameClass, .control), frameClass(0x04));
     try expectEqual(@as(?FrameClass, .control), frameClass(0x0F));
     try expectEqual(@as(?FrameClass, .transport), frameClass(0x16));
     try expectEqual(@as(?FrameClass, .transport), frameClass(0x1F));
-    try expectEqual(@as(?FrameClass, .consensus), frameClass(0x2A));
+    try expectEqual(@as(?FrameClass, .consensus), frameClass(0x2B));
     try expectEqual(@as(?FrameClass, .consensus), frameClass(0x7F));
 
     // `0x80..0xFF` has no class.
@@ -2083,6 +2120,19 @@ test "every consensus payload round-trips" {
         try expectEqual(value.n, got.n);
     }
     {
+        const value = CaptureFinishPayload{
+            .lost_host_id = 9,
+            .host_id = 4,
+            .host_state_id = 0x0102_0304_0506_0708_1112_1314_1516_1718,
+        };
+        const len = try encodeCaptureFinish(&buf, value);
+        try expectEqual(@as(usize, 18), len);
+        const got = try decodeCaptureFinish(buf[0..len]);
+        try expectEqual(value.lost_host_id, got.lost_host_id);
+        try expectEqual(value.host_id, got.host_id);
+        try expectEqual(value.host_state_id, got.host_state_id);
+    }
+    {
         const len = try encodeNop(&buf);
         try expectEqual(@as(usize, 0), len);
         try decodeNop(buf[0..len]);
@@ -2273,7 +2323,7 @@ test "an unknown oneof tag is malformed" {
 test "an unknown DecisionKind tag is malformed" {
     var payload: [17]u8 = @splat(0);
     payload[0] = 1;
-    payload[16] = 4;
+    payload[16] = 5;
     try std.testing.expectError(error.UnknownDecisionKind, decodeDecision(&payload));
 }
 
@@ -2326,6 +2376,43 @@ test "Decision is the fixed 17-byte state id and kind" {
     var zero_id: [17]u8 = @splat(0);
     zero_id[16] = 0;
     try std.testing.expectError(error.ZeroStateId, decodeDecision(&zero_id));
+}
+
+test "the already-isolated decision kind round-trips" {
+    var buf: [FRAME_CAP]u8 = undefined;
+    const len = try encodeDecision(&buf, .{
+        .state_id = 2,
+        .decision = .rejected_already_isolated,
+    });
+    try expectEqual(@as(usize, 17), len);
+    try expectEqual(@as(u8, 4), buf[16]);
+    try expectEqual(
+        DecisionKind.rejected_already_isolated,
+        (try decodeDecision(buf[0..len])).decision,
+    );
+}
+
+test "CaptureFinish is the fixed 18-byte lost host and dependency" {
+    var buf: [FRAME_CAP]u8 = undefined;
+    const len = try encodeCaptureFinish(&buf, .{
+        .lost_host_id = 3,
+        .host_id = 4,
+        .host_state_id = 0x21,
+    });
+    try expectEqual(@as(usize, 18), len);
+    try expectEqual(@as(u8, 3), buf[0]);
+    try expectEqual(@as(u8, 4), buf[1]);
+    try expectEqual(@as(u8, 0x21), buf[2]);
+    try expectEqual(@as(u8, 0), buf[17]);
+
+    const got = try decodeCaptureFinish(buf[0..len]);
+    try expectEqual(@as(u8, 3), got.lost_host_id);
+    try expectEqual(@as(u8, 4), got.host_id);
+    try expectEqual(@as(u128, 0x21), got.host_state_id);
+
+    try std.testing.expectError(error.TruncatedPayload, decodeCaptureFinish(buf[0 .. len - 1]));
+    buf[len] = 0;
+    try std.testing.expectError(error.TrailingBytes, decodeCaptureFinish(buf[0 .. len + 1]));
 }
 
 test "EmergencyStop is the single level byte" {
