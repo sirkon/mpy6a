@@ -69,6 +69,12 @@ pub const ReplayQueue = struct {
         return std.mem.readInt(u64, blob[RETRY_TIME_OFF..][0..8], .little);
     }
 
+    /// The session id of the head, decoded; null when empty.
+    pub fn peekSessionId(self: *Self) Error!?u128 {
+        const blob = self.inner.peek() orelse return null;
+        return std.mem.readInt(u128, blob[SESSION_ID_OFF..][0..16], .little);
+    }
+
     /// Copies the blob; the queue owns its copy.
     pub fn push(self: *Self, blob: []const u8) Error!void {
         const owned = try self.allocator.dupe(u8, blob);

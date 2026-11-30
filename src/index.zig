@@ -52,6 +52,10 @@ const Frame = struct {
     /// The index's own number: the `index_idx` of every pair it hosts.
     index_idx: u16,
     data_sets: []state.IndexState,
+    /// The thread's consensus log replicas, when the consensus driver is
+    /// wired. The snapshot clones the pair's own log and the horizon map;
+    /// without consensus the sections stay empty.
+    logs: []const state.Log = &.{},
     stream_io: wal.FileReadProcess.Io,
     soft_draining: bool = false,
     /// Set once the drain closed every link (§3.7). A hand-over that races the
@@ -68,6 +72,7 @@ const Frame = struct {
             .ring_idx = self.ring_idx,
             .index_idx = self.index_idx,
             .data_sets = self.data_sets,
+            .logs = self.logs,
         };
     }
 };
@@ -587,6 +592,7 @@ fn onConnect(
         .version = cluster_transport.VERSION,
         .host_idx = @intCast(frame.ctrl.cfg.host_index),
         .index_idx = frame.index_idx,
+        .ring_ops_exponent = frame.ctrl.cfg.ring_ops_exponent,
     }, &entry.greet);
 
     const task_idx = frame.ring.slots.add(.{ .greet_send = .{
@@ -736,6 +742,7 @@ fn onVerdictComplete(frame: *Frame, entry: *cluster_transport.LinkEntry) void {
     }
 
     if (reply.version != cluster_transport.VERSION or
+        reply.ring_ops_exponent != frame.ctrl.cfg.ring_ops_exponent or
         reply.host_idx != entry.host_idx or
         reply.index_idx != frame.index_idx)
     {
@@ -743,6 +750,7 @@ fn onVerdictComplete(frame: *Frame, entry: *cluster_transport.LinkEntry) void {
             .ring_idx = frame.ring_idx,
             .host_idx = entry.host_idx,
             .version = reply.version,
+            .ring_ops_exponent = reply.ring_ops_exponent,
             .index_idx = reply.index_idx,
         });
         failDial(frame, entry, "verdict identity mismatch");
@@ -829,6 +837,19 @@ fn onPeerLink(frame: *Frame, link: @FieldType(cross_task.CrossTask, "PeerLink"))
         }
         return;
     }
+    if (link.ring_ops_exponent != cfg.ring_ops_exponent) {
+        frame.logger.logger.warn("peer link ring ops mismatch", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = link.host_idx,
+            .ring_ops_exponent = link.ring_ops_exponent,
+        });
+        if (host_valid) {
+            rejectLink(frame, table, link, &accepted, .ring_ops_mismatch);
+        } else {
+            frame.ctrl.closeSocket(&accepted);
+        }
+        return;
+    }
     if (!host_valid) {
         frame.logger.logger.warn("peer link invalid host", .{
             .ring_idx = frame.ring_idx,
@@ -896,6 +917,7 @@ fn rejectLink(
         .version = cluster_transport.VERSION,
         .host_idx = @intCast(frame.ctrl.cfg.host_index),
         .index_idx = frame.index_idx,
+        .ring_ops_exponent = frame.ctrl.cfg.ring_ops_exponent,
         .verdict = verdict,
     }, &entry.reply);
     armGreetingSend(frame, entry);
@@ -931,6 +953,7 @@ fn acceptLink(
         .version = cluster_transport.VERSION,
         .host_idx = @intCast(frame.ctrl.cfg.host_index),
         .index_idx = frame.index_idx,
+        .ring_ops_exponent = frame.ctrl.cfg.ring_ops_exponent,
         .verdict = .ok,
     }, &entry.reply);
     armGreetingSend(frame, entry);
@@ -1041,6 +1064,7 @@ fn resolveProbe(frame: *Frame, entry: *cluster_transport.LinkEntry) void {
         .version = cluster_transport.VERSION,
         .host_idx = @intCast(frame.ctrl.cfg.host_index),
         .index_idx = entry.index_idx,
+        .ring_ops_exponent = frame.ctrl.cfg.ring_ops_exponent,
         .verdict = .host_index_squatting,
     }, &entry.candidate_reply);
 
@@ -1243,6 +1267,7 @@ fn promoteCandidate(
         .version = cluster_transport.VERSION,
         .host_idx = @intCast(frame.ctrl.cfg.host_index),
         .index_idx = entry.index_idx,
+        .ring_ops_exponent = frame.ctrl.cfg.ring_ops_exponent,
         .verdict = .ok,
     }, &entry.reply);
 
@@ -2851,9 +2876,9 @@ test "the end-to-end plain-mode procedure commits, swaps and replays" {
         const snapshot_bytes = try readFileBytes(allocator, saved_snapshot.?);
         defer allocator.free(snapshot_bytes);
         var loaded = try ctrl.loadIndexState(snapshot_bytes);
-        defer ctrl.deinitIndexState(&loaded);
-        try testing.expectEqual(@as(u128, 0), loaded.state);
-        try expectSameSessions(&sets[0], &loaded);
+        defer ctrl.deinitLoadedIndex(&loaded);
+        try testing.expectEqual(@as(u128, 0), loaded.st.state);
+        try expectSameSessions(&sets[0], &loaded.st);
 
         // The surviving writer is the pair area's, not temp ring k's: the ring
         // is dead to the thread.
@@ -3013,7 +3038,7 @@ fn writeJ2Snapshot(
 
     var dump: std.ArrayList(u8) = .empty;
     defer dump.deinit(ctrl.allocator);
-    try ctrl.dumpIndexState(&st, &dump);
+    try ctrl.dumpIndexState(&st, &.{}, &dump);
 
     const dir = try ctrl.indexDirPath(index);
     defer ctrl.allocator.free(dir);
@@ -3713,12 +3738,14 @@ test "the dialer greets and installs the link on an ok verdict" {
     try testing.expectEqual(cluster_transport.VERSION, greet.version);
     try testing.expectEqual(@as(u8, 0), greet.host_idx);
     try testing.expectEqual(@as(u16, 0), greet.index_idx);
+    try testing.expectEqual(f.ctrl.cfg.ring_ops_exponent, greet.ring_ops_exponent);
 
     var reply_bytes: [cluster_transport.REPLY_LEN]u8 = undefined;
     cluster_transport.encodeReply(.{
         .version = cluster_transport.VERSION,
         .host_idx = 1,
         .index_idx = 0,
+        .ring_ops_exponent = f.ctrl.cfg.ring_ops_exponent,
         .verdict = .ok,
     }, &reply_bytes);
     try writeExact(peer, &reply_bytes);
@@ -3768,6 +3795,7 @@ test "a non-ok verdict closes the dial and arms the retry" {
         .version = cluster_transport.VERSION,
         .host_idx = 1,
         .index_idx = 0,
+        .ring_ops_exponent = f.ctrl.cfg.ring_ops_exponent,
         .verdict = .host_index_squatting,
     }, &reply_bytes);
     try writeExact(peer, &reply_bytes);
@@ -3933,6 +3961,7 @@ test "a valid peer link is greeted ok and goes up on the send completion" {
         .host_idx = 1,
         .index_idx = 0,
         .version = cluster_transport.VERSION,
+        .ring_ops_exponent = f.ctrl.cfg.ring_ops_exponent,
         .source_ok = true,
     });
 
@@ -3940,6 +3969,7 @@ test "a valid peer link is greeted ok and goes up on the send completion" {
     try testing.expectEqual(cluster_transport.LinkState.greeting, entry.state);
     const reply = try cluster_transport.decodeReply(&entry.reply);
     try testing.expectEqual(cluster_transport.Verdict.ok, reply.verdict);
+    try testing.expectEqual(f.ctrl.cfg.ring_ops_exponent, reply.ring_ops_exponent);
 
     var buf: [cluster_transport.REPLY_LEN]u8 = undefined;
     const got = try std.posix.read(fds[1], &buf);
@@ -3975,6 +4005,7 @@ test "a peer link with a bad source is rejected with peer_address_mismatch" {
         .host_idx = 1,
         .index_idx = 0,
         .version = cluster_transport.VERSION,
+        .ring_ops_exponent = f.ctrl.cfg.ring_ops_exponent,
         .source_ok = false,
     });
 
@@ -3982,6 +4013,46 @@ test "a peer link with a bad source is rejected with peer_address_mismatch" {
     try testing.expectEqual(cluster_transport.LinkState.greeting, entry.state);
     const reply = try cluster_transport.decodeReply(&entry.reply);
     try testing.expectEqual(cluster_transport.Verdict.peer_address_mismatch, reply.verdict);
+
+    var buf: [cluster_transport.REPLY_LEN]u8 = undefined;
+    const got = try std.posix.read(fds[1], &buf);
+    try testing.expectEqual(@as(usize, cluster_transport.REPLY_LEN), got);
+
+    const cqe = cqeBefore(&f.ctrl.rings[1].ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
+        return error.GreetingCqeTimeout;
+    onGreetingSend(&f.frame, entry, entry.epoch, cqe);
+    try testing.expectEqual(cluster_transport.LinkState.none, entry.state);
+    try testing.expect(!entry.fd.isHeld());
+}
+
+test "a peer link with a foreign ring exponent is rejected" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: LinkFixture = undefined;
+    try f.init(dir);
+    defer f.deinit();
+
+    const fds = try socketPair();
+    defer _ = std.os.linux.close(fds[1]);
+
+    onPeerLink(&f.frame, .{
+        .fd = fds[0],
+        .host_idx = 1,
+        .index_idx = 0,
+        .version = cluster_transport.VERSION,
+        .ring_ops_exponent = f.ctrl.cfg.ring_ops_exponent + 1,
+        .source_ok = true,
+    });
+
+    const entry = f.ctrl.link_tables[0].get(1) orelse return error.MissingLinkEntry;
+    try testing.expectEqual(cluster_transport.LinkState.greeting, entry.state);
+    const reply = try cluster_transport.decodeReply(&entry.reply);
+    try testing.expectEqual(cluster_transport.Verdict.ring_ops_mismatch, reply.verdict);
 
     var buf: [cluster_transport.REPLY_LEN]u8 = undefined;
     const got = try std.posix.read(fds[1], &buf);
@@ -4028,6 +4099,7 @@ test "a duplicate candidate parks without a receive arm and probes the link" {
         .host_idx = 1,
         .index_idx = 0,
         .version = cluster_transport.VERSION,
+        .ring_ops_exponent = f.ctrl.cfg.ring_ops_exponent,
         .source_ok = true,
     });
 
@@ -4072,6 +4144,7 @@ test "an acknowledged probe rejects the candidate and keeps the link" {
         .host_idx = 1,
         .index_idx = 0,
         .version = cluster_transport.VERSION,
+        .ring_ops_exponent = f.ctrl.cfg.ring_ops_exponent,
         .source_ok = true,
     });
     try testing.expectEqual(cluster_transport.LinkState.parked, entry.candidate_state);
@@ -4160,6 +4233,7 @@ test "a timed-out probe installs the candidate at absolute zero" {
         .host_idx = 1,
         .index_idx = 0,
         .version = cluster_transport.VERSION,
+        .ring_ops_exponent = f.ctrl.cfg.ring_ops_exponent,
         .source_ok = true,
     });
     const predicate_task = entry.predicate_task orelse return error.MissingPredicateTimer;
@@ -4387,6 +4461,7 @@ test "the drain closes every link and reaps the close completions" {
         .host_idx = 1,
         .index_idx = 0,
         .version = cluster_transport.VERSION,
+        .ring_ops_exponent = f.ctrl.cfg.ring_ops_exponent,
         .source_ok = true,
     });
     try testing.expectEqual(cluster_transport.LinkState.parked, entry.candidate_state);
@@ -4443,6 +4518,7 @@ test "a hand-over that raced the drain is closed, never greeted" {
         .host_idx = 1,
         .index_idx = 0,
         .version = cluster_transport.VERSION,
+        .ring_ops_exponent = f.ctrl.cfg.ring_ops_exponent,
         .source_ok = true,
     });
 

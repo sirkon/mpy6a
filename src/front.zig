@@ -73,7 +73,7 @@ const Ctx = struct {
 
 /// One slot of a front's peer-handshake table (§3.2).
 ///
-/// The entry owns the five greet bytes and the seven reply bytes, so no kernel
+/// The entry owns the six greet bytes and the eight reply bytes, so no kernel
 /// read or write ever targets a loop frame. It does not return to the table
 /// until every completion it armed has been consumed: the completion's
 /// `user_data` names the entry, so a reuse before that would misattribute a
@@ -90,6 +90,7 @@ const PeerHandshake = struct {
     filled: usize = 0,
     host_idx: u8 = 0,
     index_idx: u16 = 0,
+    ring_ops_exponent: u8 = 0,
     greet: [cluster_transport.GREET_LEN]u8 = @splat(0),
     reply: [cluster_transport.REPLY_LEN]u8 = @splat(0),
     source_ok: bool = false,
@@ -393,13 +394,15 @@ fn handlePeerAccept(ctx: *Ctx, cqe: zigring.CQE) void {
 }
 
 /// The verdicts a greet can earn before any address check. The order is fixed
-/// (§3.2): a foreign version makes the rest of the layout unknown, a bad host
-/// names no peer, and only then can an index number be judged.
+/// (§3.2): a foreign version makes the rest of the layout unknown, a foreign
+/// ring geometry is incompatible with the local logs, a bad host names no peer,
+/// and only then can an index number be judged.
 const GreetRoute = union(enum) {
     reject: cluster_transport.Verdict,
     route: struct {
         host_idx: u8,
         index_idx: u16,
+        ring_ops_exponent: u8,
     },
 };
 
@@ -408,9 +411,13 @@ fn classifyGreet(
     hosts: u32,
     own_host: u16,
     indexes: u16,
+    ring_ops_exponent: u8,
 ) GreetRoute {
     if (greet.version != cluster_transport.VERSION) {
         return .{ .reject = .version_mismatch };
+    }
+    if (greet.ring_ops_exponent != ring_ops_exponent) {
+        return .{ .reject = .ring_ops_mismatch };
     }
     if (@as(u32, greet.host_idx) >= hosts or @as(u16, greet.host_idx) == own_host) {
         return .{ .reject = .invalid_host };
@@ -418,7 +425,11 @@ fn classifyGreet(
     if (greet.index_idx >= indexes) {
         return .{ .reject = .unknown_index };
     }
-    return .{ .route = .{ .host_idx = greet.host_idx, .index_idx = greet.index_idx } };
+    return .{ .route = .{
+        .host_idx = greet.host_idx,
+        .index_idx = greet.index_idx,
+        .ring_ops_exponent = greet.ring_ops_exponent,
+    } };
 }
 
 /// Claims the first free handshake entry and arms the greet read plus its one
@@ -575,7 +586,7 @@ fn onGreetComplete(ctx: *Ctx, entry_idx: u32) void {
     const cfg = ctx.ctrl.cfg;
     const greet = cluster_transport.decodeGreet(&entry.greet);
 
-    switch (classifyGreet(greet, cfg.wal.hosts(), cfg.host_index, cfg.indexes)) {
+    switch (classifyGreet(greet, cfg.wal.hosts(), cfg.host_index, cfg.indexes, cfg.ring_ops_exponent)) {
         .reject => |verdict| {
             entry.state = .replying;
             cancelDeadline(ctx, entry);
@@ -584,6 +595,7 @@ fn onGreetComplete(ctx: *Ctx, entry_idx: u32) void {
         .route => |route| {
             entry.host_idx = route.host_idx;
             entry.index_idx = route.index_idx;
+            entry.ring_ops_exponent = route.ring_ops_exponent;
             entry.source_ok = peerSourceOk(ctx, ctx.ctrl.borrowSocket(&entry.fd), route.host_idx);
             entry.state = .posting;
             cancelDeadline(ctx, entry);
@@ -592,7 +604,7 @@ fn onGreetComplete(ctx: *Ctx, entry_idx: u32) void {
     }
 }
 
-/// Writes the seven-byte reject from the entry's own buffer and closes after
+/// Writes the eight-byte reject from the entry's own buffer and closes after
 /// that send's completion. The front names no target index: `0xFFFF` is the
 /// sentinel.
 fn beginReject(ctx: *Ctx, entry_idx: u32, verdict: cluster_transport.Verdict) void {
@@ -603,6 +615,7 @@ fn beginReject(ctx: *Ctx, entry_idx: u32, verdict: cluster_transport.Verdict) vo
         .version = cluster_transport.VERSION,
         .host_idx = @intCast(ctx.ctrl.cfg.host_index),
         .index_idx = sentinel,
+        .ring_ops_exponent = ctx.ctrl.cfg.ring_ops_exponent,
         .verdict = verdict,
     }, &entry.reply);
 
@@ -687,6 +700,7 @@ fn tryPost(ctx: *Ctx, entry_idx: u32) void {
             .host_idx = entry.host_idx,
             .index_idx = entry.index_idx,
             .version = cluster_transport.VERSION,
+            .ring_ops_exponent = entry.ring_ops_exponent,
             .source_ok = entry.source_ok,
         } };
         entry.post_slot = slot_idx;
@@ -953,14 +967,29 @@ test "children are addressed by ring offset" {
     try std.testing.expectEqual(@as(u16, 2), role.front.index_count);
 }
 
-test "the greet checks run version, host and index in that order" {
+test "the greet checks run version, ring geometry, host and index in that order" {
+    const exponent: u8 = 12;
+
     // A foreign version makes the rest of the layout unknown, so it wins even
     // when the host and index are also illegal.
     try std.testing.expectEqual(cluster_transport.Verdict.version_mismatch, switch (classifyGreet(
-        .{ .version = cluster_transport.VERSION + 1, .host_idx = 9, .index_idx = 9 },
+        .{ .version = cluster_transport.VERSION + 1, .host_idx = 9, .index_idx = 9, .ring_ops_exponent = 4 },
         2,
         0,
         4,
+        exponent,
+    )) {
+        .reject => |verdict| verdict,
+        .route => return error.TestUnexpectedResult,
+    });
+
+    // A foreign ring geometry is refused before the link exists.
+    try std.testing.expectEqual(cluster_transport.Verdict.ring_ops_mismatch, switch (classifyGreet(
+        .{ .version = cluster_transport.VERSION, .host_idx = 1, .index_idx = 0, .ring_ops_exponent = exponent + 1 },
+        2,
+        0,
+        4,
+        exponent,
     )) {
         .reject => |verdict| verdict,
         .route => return error.TestUnexpectedResult,
@@ -968,19 +997,21 @@ test "the greet checks run version, host and index in that order" {
 
     // `host_idx >= hosts` and the own host are both invalid hosts.
     try std.testing.expectEqual(cluster_transport.Verdict.invalid_host, switch (classifyGreet(
-        .{ .version = cluster_transport.VERSION, .host_idx = 2, .index_idx = 0 },
+        .{ .version = cluster_transport.VERSION, .host_idx = 2, .index_idx = 0, .ring_ops_exponent = exponent },
         2,
         0,
         4,
+        exponent,
     )) {
         .reject => |verdict| verdict,
         .route => return error.TestUnexpectedResult,
     });
     try std.testing.expectEqual(cluster_transport.Verdict.invalid_host, switch (classifyGreet(
-        .{ .version = cluster_transport.VERSION, .host_idx = 1, .index_idx = 0 },
+        .{ .version = cluster_transport.VERSION, .host_idx = 1, .index_idx = 0, .ring_ops_exponent = exponent },
         2,
         1,
         4,
+        exponent,
     )) {
         .reject => |verdict| verdict,
         .route => return error.TestUnexpectedResult,
@@ -988,26 +1019,60 @@ test "the greet checks run version, host and index in that order" {
 
     // A host that names no target ring is the front's `unknown_index`.
     try std.testing.expectEqual(cluster_transport.Verdict.unknown_index, switch (classifyGreet(
-        .{ .version = cluster_transport.VERSION, .host_idx = 1, .index_idx = 4 },
+        .{ .version = cluster_transport.VERSION, .host_idx = 1, .index_idx = 4, .ring_ops_exponent = exponent },
         2,
         0,
         4,
+        exponent,
     )) {
         .reject => |verdict| verdict,
         .route => return error.TestUnexpectedResult,
     });
 
     const route = switch (classifyGreet(
-        .{ .version = cluster_transport.VERSION, .host_idx = 1, .index_idx = 3 },
+        .{ .version = cluster_transport.VERSION, .host_idx = 1, .index_idx = 3, .ring_ops_exponent = exponent },
         2,
         0,
         4,
+        exponent,
     )) {
         .route => |route| route,
         .reject => return error.TestUnexpectedResult,
     };
     try std.testing.expectEqual(@as(u8, 1), route.host_idx);
     try std.testing.expectEqual(@as(u16, 3), route.index_idx);
+    try std.testing.expectEqual(exponent, route.ring_ops_exponent);
+}
+
+test "reply rejects a mismatched ring exponent" {
+    const local: u8 = 12;
+
+    // The acceptor's verdict for a peer of another geometry is carried in the
+    // reply, so the dialer reads it as an ordinary reject.
+    const route = classifyGreet(
+        .{ .version = cluster_transport.VERSION, .host_idx = 1, .index_idx = 0, .ring_ops_exponent = 8 },
+        2,
+        0,
+        4,
+        local,
+    );
+    const verdict = switch (route) {
+        .reject => |v| v,
+        .route => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqual(cluster_transport.Verdict.ring_ops_mismatch, verdict);
+
+    var bytes: [cluster_transport.REPLY_LEN]u8 = undefined;
+    cluster_transport.encodeReply(.{
+        .version = cluster_transport.VERSION,
+        .host_idx = 0,
+        .index_idx = 0xFFFF,
+        .ring_ops_exponent = local,
+        .verdict = verdict,
+    }, &bytes);
+    const reply = try cluster_transport.decodeReply(&bytes);
+    try std.testing.expectEqual(verdict, reply.verdict);
+    try std.testing.expectEqual(local, reply.ring_ops_exponent);
 }
 
 test "a handshake entry is settled only after its completions land" {

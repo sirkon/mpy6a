@@ -40,6 +40,9 @@ pub const Mib = zunit.Volume(.mib).Siggy;
 /// A duration written with a unit suffix, e.g. `8s` or `1h30m`.
 pub const Seconds = zunit.Duration(.secs).Siggy;
 
+/// A millisecond duration, e.g. `2000ms`.
+pub const Milliseconds = zunit.Duration(.millisecs).Siggy;
+
 /// Builds a `Bytes` value from a raw byte count for literals and defaults.
 pub inline fn bytes(n: u128) Bytes {
     return Bytes.fromBase(n) catch unreachable;
@@ -58,6 +61,12 @@ pub inline fn mib(n: u128) Mib {
 /// Builds a `Seconds` value from a count of seconds for literals and defaults.
 pub inline fn seconds(n: i64) Seconds {
     return Seconds.fromBase(n) catch unreachable;
+}
+
+/// Builds a `Milliseconds` value from a count of milliseconds for literals and
+/// defaults.
+pub inline fn milliseconds(n: i64) Milliseconds {
+    return Milliseconds.fromBase(n) catch unreachable;
 }
 
 /// Server config structure.
@@ -99,6 +108,16 @@ pub const Config = struct {
 
     index_inbox_capacity: u32 = 1024, // TODO: validation, must be a pow of 2.
     ring_slots_capacity: u32 = 4096, // TODO: validation, must a pow of 2.
+
+    /// Consensus parameters. The ring exponent sizes the per-log operation ring
+    /// (and the memory budget it implies); `base_interval` is the slice count
+    /// after which a `Base` is emitted; `isolation_window_ms` is how long an
+    /// isolation command waits for possible competitors; `compensation_delay`
+    /// is the delay before a captured session is compensated.
+    ring_ops_exponent: u8 = 12,
+    base_interval: u32 = 1024,
+    isolation_window_ms: Milliseconds = milliseconds(2000),
+    compensation_delay: Seconds = seconds(10),
 
     /// Write-ahead log parameters. Required: no valid document leaves the WAL
     /// module unopened, so there is no default and no `null` to fall back to.
@@ -415,6 +434,10 @@ pub const ParseError = error{
     InvalidShutdownTimeout,
     InvalidCrossTaskSlots,
     InvalidAcceptBacklog,
+    InvalidRingOpsExponent,
+    InvalidBaseInterval,
+    InvalidIsolationWindow,
+    InvalidCompensationDelay,
     InvalidFrontCoresMask,
     InvalidIndexCoresMask,
     InvalidLba,
@@ -481,6 +504,10 @@ pub const test_cpu_count: u16 = check_cpu_cores;
 /// - `shutdown_timeout > 0`
 /// - `cross_task_slots` is a power of two
 /// - `accept_backlog` is a power of two
+/// - `4 <= ring_ops_exponent <= 14`
+/// - `base_interval >= 1`
+/// - `isolation_window_ms > 0`
+/// - `compensation_delay > 0`
 ///
 /// Rules for `wal`:
 ///
@@ -511,6 +538,7 @@ pub const test_cpu_count: u16 = check_cpu_cores;
 /// - `1 <= inflight_frames <= reorder_window`
 /// - `handshake_slots >= 1`
 /// - `cross_task_slots >= fronts * handshake_slots`
+/// - `isolation_window_ms` is above `pulse_timeout`
 ///
 /// Rules for `front_cores` and `index_cores`:
 ///
@@ -643,6 +671,12 @@ fn validate(config: Config, cpu_cores: u16) ParseError!void {
     if (config.accept_backlog == 0 or !std.math.isPowerOfTwo(config.accept_backlog)) {
         return error.InvalidAcceptBacklog;
     }
+    if (config.ring_ops_exponent < 4 or config.ring_ops_exponent > 14) {
+        return error.InvalidRingOpsExponent;
+    }
+    if (config.base_interval < 1) return error.InvalidBaseInterval;
+    if (config.isolation_window_ms.value() <= 0) return error.InvalidIsolationWindow;
+    if (config.compensation_delay.value() <= 0) return error.InvalidCompensationDelay;
 
     try validateWal(config.wal, config.host_index);
     try validateSnapshots(config.snapshots);
@@ -747,6 +781,9 @@ fn validateCluster(config: Config) ParseError!void {
         return error.InvalidInflightFrames;
     }
     if (cluster.handshake_slots < 1) return error.InvalidHandshakeSlots;
+    if (config.isolation_window_ms.value() <= cluster.pulse_timeout.value()) {
+        return error.InvalidIsolationWindow;
+    }
 
     const handshakes: u32 = @as(u32, config.fronts) * cluster.handshake_slots;
     if (config.cross_task_slots < handshakes) return error.InvalidCrossTaskSlots;
@@ -1130,6 +1167,7 @@ test "cluster accepts the three-host example" {
         \\cluster = { peer_port = 7001 peers = { "" "10.0.0.2" "10.0.0.3" }
         \\    reorder_window = 32 inflight_frames = 16 handshake_slots = 4
         \\    handshake_timeout = 2s pulse_timeout = 2s keepalive_interval = 10s }
+        \\isolation_window_ms = 2500ms
     );
     const geometry = tuned.cluster.?;
     try testing.expectEqual(@as(u16, 32), geometry.reorder_window);
@@ -1138,6 +1176,7 @@ test "cluster accepts the three-host example" {
     try testing.expectEqual(2 * std.time.ns_per_s, geometry.handshake_timeout.value());
     try testing.expectEqual(2 * std.time.ns_per_s, geometry.pulse_timeout.value());
     try testing.expectEqual(10 * std.time.ns_per_s, geometry.keepalive_interval.value());
+    try testing.expectEqual(2500 * std.time.ns_per_ms, tuned.isolation_window_ms.value());
 
     // A single-host group carries no block.
     const solo = try manager.fromText(wal_doc);
@@ -1237,6 +1276,85 @@ test "cluster rules are enforced" {
         error.InvalidClusterMode,
         manager.fromText(wal_doc ++ "cluster = { peer_port = 7001 peers = { \"\" } }"),
     );
+}
+
+test "consensus keys default to the documented values" {
+    var manager = testManager();
+    defer manager.deinit();
+
+    const config = try manager.fromText(wal_doc);
+    try testing.expectEqual(@as(u8, 12), config.ring_ops_exponent);
+    try testing.expectEqual(@as(u32, 1024), config.base_interval);
+    try testing.expectEqual(2000 * std.time.ns_per_ms, config.isolation_window_ms.value());
+    try testing.expectEqual(10 * std.time.ns_per_s, config.compensation_delay.value());
+}
+
+test "config rejects an exponent outside 4..14" {
+    var manager = testManager();
+    defer manager.deinit();
+
+    try testing.expectError(
+        error.InvalidRingOpsExponent,
+        manager.fromText(wal_doc ++ "ring_ops_exponent = 3"),
+    );
+    try testing.expectError(
+        error.InvalidRingOpsExponent,
+        manager.fromText(wal_doc ++ "ring_ops_exponent = 15"),
+    );
+
+    const bottom = try manager.fromText(wal_doc ++ "ring_ops_exponent = 4");
+    try testing.expectEqual(@as(u8, 4), bottom.ring_ops_exponent);
+    const top = try manager.fromText(wal_doc ++ "ring_ops_exponent = 14");
+    try testing.expectEqual(@as(u8, 14), top.ring_ops_exponent);
+}
+
+test "config rejects a zero base interval" {
+    var manager = testManager();
+    defer manager.deinit();
+
+    try testing.expectError(
+        error.InvalidBaseInterval,
+        manager.fromText(wal_doc ++ "base_interval = 0"),
+    );
+    const one = try manager.fromText(wal_doc ++ "base_interval = 1");
+    try testing.expectEqual(@as(u32, 1), one.base_interval);
+}
+
+test "config rejects a non-positive compensation delay" {
+    var manager = testManager();
+    defer manager.deinit();
+
+    try testing.expectError(
+        error.InvalidCompensationDelay,
+        manager.fromText(wal_doc ++ "compensation_delay = 0s"),
+    );
+    try testing.expectError(
+        error.InvalidCompensationDelay,
+        manager.fromText(wal_doc ++ "compensation_delay = -1s"),
+    );
+    const one = try manager.fromText(wal_doc ++ "compensation_delay = 1s");
+    try testing.expectEqual(std.time.ns_per_s, one.compensation_delay.value());
+}
+
+test "config rejects an isolation window not above the pulse timeout" {
+    var manager = testManager();
+    defer manager.deinit();
+
+    const cluster = cluster_doc ++
+        \\cluster = { peer_port = 7001 peers = { "" "10.0.0.2" "10.0.0.3" } }
+    ;
+    // The default pulse timeout is one second, so one second is not above it.
+    try testing.expectError(
+        error.InvalidIsolationWindow,
+        manager.fromText(cluster ++ "isolation_window_ms = 1000ms"),
+    );
+    try testing.expectError(
+        error.InvalidIsolationWindow,
+        manager.fromText(wal_doc ++ "isolation_window_ms = 0ms"),
+    );
+
+    const tuned = try manager.fromText(cluster ++ "isolation_window_ms = 1001ms");
+    try testing.expectEqual(1001 * std.time.ns_per_ms, tuned.isolation_window_ms.value());
 }
 
 test "the rendered default document re-parses" {

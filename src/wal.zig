@@ -17,6 +17,7 @@
 const std = @import("std");
 const posix = std.posix;
 const blog = @import("blog");
+const binary = @import("binary.zig");
 const zigring = @import("zigring");
 const config = @import("config.zig");
 const resources = @import("resources.zig");
@@ -117,7 +118,7 @@ pub fn modeOf(wal_cfg: config.Wal) Mode {
 /// The framed length of a record carrying a `data_len`-byte op:
 /// `state_idx` (16 LE bytes) + `uvarint(data_len)` + `data_len`.
 pub fn framedLen(data_len: usize) usize {
-    return 16 + resources.uvarintLen(data_len) + data_len;
+    return 16 + binary.uvarintLen(data_len) + data_len;
 }
 
 /// Frames one record: `state_idx` as 16 little-endian bytes, the op's length as
@@ -132,7 +133,7 @@ pub fn encodeRecord(allocator: std.mem.Allocator, state_idx: u128, data: []const
     errdefer allocator.free(framed);
 
     std.mem.writeInt(u128, framed[0..16], state_idx, .little);
-    const len_len = try resources.putUvarint(framed[16..], data.len);
+    const len_len = try binary.putUvarint(framed[16..], data.len);
     @memcpy(framed[16 + len_len ..][0..data.len], data);
     return framed;
 }
@@ -151,7 +152,7 @@ pub fn decodeRecord(bytes: []const u8) !struct { state_idx: u128, op: []const u8
     const state_idx = std.mem.readInt(u128, bytes[0..16], .little);
     if (state_idx == 0) return error.InvalidStateIdx;
 
-    const op_len = try resources.readUvarint(bytes[16..]);
+    const op_len = try binary.getUvarint(bytes[16..]);
     const start = 16 + op_len.len;
     if (op_len.value > bytes.len - start) return error.CorruptInput;
 
@@ -1104,7 +1105,7 @@ pub const WalWriteFile = struct {
     ) void {
         var frame: [16 + 10]u8 = undefined;
         std.mem.writeInt(u128, frame[0..16], state_idx, .little);
-        const len_len = resources.putUvarint(frame[16..], data.len) catch unreachable;
+        const len_len = binary.putUvarint(frame[16..], data.len) catch unreachable;
         // A zero-length record ends on its own length byte.
         const frame_carry = if (data.len == 0) state_idx else self.head;
         self.append(frame[0 .. 16 + len_len], true, crc, start_ordinal, deferred, self.head, frame_carry);
@@ -1884,7 +1885,7 @@ test "the largest record a block holds is exactly BLOCK_CONTENT" {
     // 16 + uvarint + op == 1 MiB - 4: the op length that lands exactly, with
     // the three-byte uvarint such an op's length needs.
     const exact = BLOCK_CONTENT - 16 - 3;
-    try testing.expectEqual(@as(usize, 3), resources.uvarintLen(exact));
+    try testing.expectEqual(@as(usize, 3), binary.uvarintLen(exact));
     try testing.expectEqual(BLOCK_CONTENT, framedLen(exact));
     try testing.expectEqual(blockRemain(0), framedLen(exact));
 
@@ -4084,7 +4085,7 @@ test "a plain reopen drops the record straddling the flush frontier" {
     var expected: [op_len + 19]u8 = undefined;
     const frame = expected[0..framedLen(op_len)];
     std.mem.writeInt(u128, frame[0..16], 0x8003, .little);
-    const len_len = try resources.putUvarint(frame[16..], op_len);
+    const len_len = try binary.putUvarint(frame[16..], op_len);
     recordOp(&op, 0x8003, 0);
     @memcpy(frame[16 + len_len ..][0..op_len], &op);
 

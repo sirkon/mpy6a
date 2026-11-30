@@ -100,6 +100,7 @@ pub const CrossTask = union(enum) {
         host_idx: u8,
         index_idx: u16,
         version: u16,
+        ring_ops_exponent: u8,
         source_ok: bool,
     },
 
@@ -177,6 +178,7 @@ test "variants round-trip through a slot" {
         .host_idx = 2,
         .index_idx = 3,
         .version = @import("cluster_transport.zig").VERSION,
+        .ring_ops_exponent = 12,
         .source_ok = true,
     } };
     const link = slots.at(g).PeerLink;
@@ -184,6 +186,7 @@ test "variants round-trip through a slot" {
     try expectEqual(@as(u8, 2), link.host_idx);
     try expectEqual(@as(u16, 3), link.index_idx);
     try expectEqual(@import("cluster_transport.zig").VERSION, link.version);
+    try expectEqual(@as(u8, 12), link.ring_ops_exponent);
     try expect(link.source_ok);
 
     const h = try slots.acquire();

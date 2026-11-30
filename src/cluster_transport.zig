@@ -9,26 +9,27 @@
 
 const std = @import("std");
 const posix = std.posix;
-const blog = @import("blog");
+const binary = @import("binary.zig");
 const reorder_buffer = @import("reorder_buffer.zig");
 const res_handle = @import("resources_handle.zig");
 
 /// Bumped on any incompatible change of the greet or the frame layout.
 pub const VERSION: u16 = 1;
 
-/// The dialer's fixed greeting: `version: u16, host_idx: u8, index_idx: u16`.
-pub const GREET_LEN = 5;
+/// The dialer's fixed greeting: `version: u16, host_idx: u8, index_idx: u16,
+/// ring_ops_exponent: u8`.
+pub const GREET_LEN = 6;
 
 /// The acceptor's fixed reply: the greet fields plus the two-byte verdict.
-pub const REPLY_LEN = 7;
+pub const REPLY_LEN = 8;
 
 /// The smallest legal control or transport frame: prefix, vector clock, op and
 /// the empty payload length.
 pub const FRAME_MIN: usize = 23;
 
 /// The smallest legal consensus frame: the broad minimum plus the two state
-/// fields and the envelope length.
-pub const FRAME_MIN_CONSENSUS: usize = 56;
+/// fields, the payload length and the two-byte decision counter.
+pub const FRAME_MIN_CONSENSUS: usize = 57;
 
 /// The largest frame the v1 transport accepts.
 pub const FRAME_CAP = 4096;
@@ -80,7 +81,7 @@ pub const OP_DELIVER_SNAPSHOT: u8 = 0x13;
 pub const OP_DELIVER_SNAPSHOT_RESPONSE: u8 = 0x14;
 pub const OP_DELIVER_SNAPSHOT_COMMIT: u8 = 0x15;
 
-/// Consensus-wire ops. `0x2B..0x7F` are reserved.
+/// Consensus-wire ops. `0x2C..0x7F` are reserved.
 pub const OP_CREATE: u8 = 0x20;
 pub const OP_APPEND: u8 = 0x21;
 pub const OP_OVERWRITE: u8 = 0x22;
@@ -92,6 +93,7 @@ pub const OP_CAPTURE: u8 = 0x27;
 pub const OP_CAPTURE_COMPENSATE: u8 = 0x28;
 pub const OP_NOP: u8 = 0x29;
 pub const OP_CAPTURE_FINISH: u8 = 0x2A;
+pub const OP_BASE: u8 = 0x2B;
 
 /// The flat `Decision` kind byte. Tags `5..255` are reserved and malformed at
 /// decode.
@@ -110,46 +112,26 @@ pub const RETRY_MAX: u64 = 5 * std.time.ns_per_s;
 
 comptime {
     std.debug.assert(FRAME_MIN == 4 + 1 + 16 + 1 + 1);
-    std.debug.assert(FRAME_MIN_CONSENSUS == 4 + 1 + 16 + 1 + 16 + 16 + 1 + 1);
+    std.debug.assert(FRAME_MIN_CONSENSUS == 4 + 1 + 16 + 1 + 16 + 16 + 1 + 2);
     std.debug.assert(CHUNK_DATA_MAX == 4063);
 }
 
-/// The pinned `blog` exports only the varint half of its encoder, so the
-/// scalar shape is spelled out with the same little-endian wire form
-/// `blog.append` uses. Returns the bytes written.
+/// The pinned wire form: a little-endian scalar through the shared codec.
+/// Returns the bytes written.
 inline fn appendScalar(dst: [*]u8, value: anytype) usize {
-    const bits = @bitSizeOf(@TypeOf(value));
-
-    if (bits == 8) {
-        dst[0] = value;
-        return 1;
-    }
-
-    switch (bits) {
-        16 => std.mem.writeInt(u16, @ptrCast(dst), value, .little),
-        32 => std.mem.writeInt(u32, @ptrCast(dst), value, .little),
-        64 => std.mem.writeInt(u64, @ptrCast(dst), value, .little),
-        else => @compileError("unsupported scalar width"),
-    }
-
-    return bits / 8;
+    const width = @bitSizeOf(@TypeOf(value)) / 8;
+    _ = binary.putScalar(dst[0..width], value) catch unreachable;
+    return width;
 }
 
-/// Bytes `blog.appendVarint` writes for `value`, so the encoder can bound the
+/// Bytes the varint encoding of `value` occupies, so the encoder can bound the
 /// frame before touching it.
 fn varintSize(value: usize) usize {
-    var v: u64 = @intCast(value);
-    var n: usize = 1;
-
-    while (v >= 0x80) : (v >>= 7) {
-        n += 1;
-    }
-
-    return n;
+    return binary.uvarintLen(@intCast(value));
 }
 
-/// The handshake verdict codes. Values above `invalid_host` are reserved and a
-/// decoder rejects them; a peer speaking a later version is caught by
+/// The handshake verdict codes. Values above `ring_ops_mismatch` are reserved
+/// and a decoder rejects them; a peer speaking a later version is caught by
 /// `version_mismatch` first.
 pub const Verdict = enum(u8) {
     ok = 0,
@@ -160,6 +142,7 @@ pub const Verdict = enum(u8) {
     not_accepting = 5,
     peer_address_mismatch = 6,
     invalid_host = 7,
+    ring_ops_mismatch = 8,
 };
 
 /// The per-link lifecycle. A candidate is `parked` while the switch predicate
@@ -419,11 +402,14 @@ pub const LinkEntry = struct {
     }
 };
 
-/// The dialer's greeting, as the acceptor sees it.
+/// The dialer's greeting, as the acceptor sees it. The ring exponent is the
+/// log of the operation-ring size; a peer that sizes it differently is refused
+/// before a link exists.
 pub const Greet = struct {
     version: u16,
     host_idx: u8,
     index_idx: u16,
+    ring_ops_exponent: u8,
 };
 
 /// The acceptor's answer. A front-side reject carries `0xFFFF` in `index_idx`,
@@ -432,68 +418,67 @@ pub const Reply = struct {
     version: u16,
     host_idx: u8,
     index_idx: u16,
+    ring_ops_exponent: u8,
     verdict: Verdict,
 };
 
 pub const DecodeError = error{UnknownVerdict};
 
-/// Writes the five greet bytes, little endian and packed.
+/// Writes the six greet bytes, little endian and packed.
 pub fn encodeGreet(greet: Greet, dst: *[GREET_LEN]u8) void {
     var pos: usize = 0;
 
     pos += appendScalar(dst.ptr + pos, greet.version);
     pos += appendScalar(dst.ptr + pos, greet.host_idx);
     pos += appendScalar(dst.ptr + pos, greet.index_idx);
+    pos += appendScalar(dst.ptr + pos, greet.ring_ops_exponent);
 
     std.debug.assert(pos == GREET_LEN);
 }
 
 pub fn decodeGreet(src: *const [GREET_LEN]u8) Greet {
-    var pos: usize = 0;
+    var r = binary.Reader.init(src);
 
-    const version = std.mem.readInt(u16, src[pos..][0..2], .little);
-    pos += 2;
-    const host_idx = src[pos];
-    pos += 1;
-    const index_idx = std.mem.readInt(u16, src[pos..][0..2], .little);
-    pos += 2;
+    const version = r.getScalar(u16) catch unreachable;
+    const host_idx = r.getScalar(u8) catch unreachable;
+    const index_idx = r.getScalar(u16) catch unreachable;
+    const ring_ops_exponent = r.getScalar(u8) catch unreachable;
 
-    std.debug.assert(pos == GREET_LEN);
+    std.debug.assert(r.pos == GREET_LEN);
 
     return .{
         .version = version,
         .host_idx = host_idx,
         .index_idx = index_idx,
+        .ring_ops_exponent = ring_ops_exponent,
     };
 }
 
-/// Writes the seven reply bytes. The verdict is a two-byte code on the wire.
+/// Writes the eight reply bytes. The verdict is a two-byte code on the wire.
 pub fn encodeReply(reply: Reply, dst: *[REPLY_LEN]u8) void {
     var pos: usize = 0;
 
     pos += appendScalar(dst.ptr + pos, reply.version);
     pos += appendScalar(dst.ptr + pos, reply.host_idx);
     pos += appendScalar(dst.ptr + pos, reply.index_idx);
+    pos += appendScalar(dst.ptr + pos, reply.ring_ops_exponent);
     pos += appendScalar(dst.ptr + pos, @as(u16, @backingInt(reply.verdict)));
 
     std.debug.assert(pos == REPLY_LEN);
 }
 
 pub fn decodeReply(src: *const [REPLY_LEN]u8) DecodeError!Reply {
-    var pos: usize = 0;
+    var r = binary.Reader.init(src);
 
-    const version = std.mem.readInt(u16, src[pos..][0..2], .little);
-    pos += 2;
-    const host_idx = src[pos];
-    pos += 1;
-    const index_idx = std.mem.readInt(u16, src[pos..][0..2], .little);
-    pos += 2;
-    const verdict_code = std.mem.readInt(u16, src[pos..][0..2], .little);
-    pos += 2;
+    const version = r.getScalar(u16) catch unreachable;
+    const host_idx = r.getScalar(u8) catch unreachable;
+    const index_idx = r.getScalar(u16) catch unreachable;
+    const ring_ops_exponent = r.getScalar(u8) catch unreachable;
+    const verdict_code = r.getScalar(u16) catch unreachable;
 
-    std.debug.assert(pos == REPLY_LEN);
+    std.debug.assert(r.pos == REPLY_LEN);
 
-    if (verdict_code > @backingInt(Verdict.invalid_host)) {
+    if (verdict_code > @backingInt(Verdict.ring_ops_mismatch)) {
         return error.UnknownVerdict;
     }
 
@@ -501,6 +486,7 @@ pub fn decodeReply(src: *const [REPLY_LEN]u8) DecodeError!Reply {
         .version = version,
         .host_idx = host_idx,
         .index_idx = index_idx,
+        .ring_ops_exponent = ring_ops_exponent,
         .verdict = @fromBackingInt(@as(u8, @intCast(verdict_code))),
     };
 }
@@ -512,12 +498,25 @@ pub const VectorClockFrame = struct {
     state: u128,
 };
 
-/// The leader's aggregated decisions after the payload: the first decided
-/// state, and one bit per consecutive state, LSB-first inside a byte.
+/// The leader's aggregated decisions after the payload: the count of decided
+/// states, the first decided state, and one bit per consecutive state,
+/// LSB-first inside a byte.
+///
+/// `no_of_decisions` is what travels explicitly; the bitmap is always
+/// `ceil(no_of_decisions / 8)` bytes. A zero count means there is no envelope
+/// and nothing follows the counter. The unused high bits of the last bitmap
+/// byte are zero on the wire and ignored on decode, because without an explicit
+/// count they would be indistinguishable from future rejections.
 pub const CommitEnvelope = struct {
     start_state_idx: u128 = 0,
+    no_of_decisions: u16 = 0,
     decisions: []const u8 = &.{},
 };
+
+/// Bytes a bitmap of `count` decisions occupies.
+pub inline fn decisionBytes(count: u16) usize {
+    return (@as(usize, count) + 7) / 8;
+}
 
 /// A frame as the encoder consumes it. The frame has no index field: the link
 /// it travels on already names the `(index thread, peer host)` pair.
@@ -540,6 +539,7 @@ pub const EncodeError = error{
     FrameTooLarge,
     InvalidOpCode,
     FrameClassMismatch,
+    InvalidEnvelope,
 };
 
 /// Writes a `u128` low half first (§2.1). Returns the bytes written.
@@ -600,32 +600,46 @@ pub fn encodeFrame(dst: []u8, frame: Frame) EncodeError!usize {
         },
     }
 
-    // The payload is a slice through `blog.append`, so its own uvarint length
-    // precedes it; an empty payload is the single byte 0x00.
+    // The payload is length-prefixed by its own uvarint; an empty payload is
+    // the single byte 0x00.
     const payload_len = frame.op_payload.len;
     const payload_prefix = varintSize(payload_len);
     if (pos + payload_prefix + payload_len > cap) return error.FrameTooLarge;
-    _ = blog.appendVarint(dst.ptr + pos, @as(u64, @intCast(payload_len)));
+    _ = binary.putUvarint(dst[pos..cap], @intCast(payload_len)) catch unreachable;
     pos += payload_prefix;
     @memcpy(dst[pos .. pos + payload_len], frame.op_payload);
     pos += payload_len;
 
     if (class == .consensus) {
-        // The envelope is a consensus-only tail. A null envelope encodes as the
-        // single byte 0x00, exactly like an empty one (§2.4). The bitmap is a
-        // raw copy: the leading uvarint already carries its length.
+        // The envelope is a consensus-only tail: a `u16` decision counter,
+        // then the start state and the bitmap when the counter is non-zero. A
+        // null envelope and an empty one both encode as a zero counter with
+        // nothing after it (§2.4).
         const envelope = frame.commit_envelope orelse CommitEnvelope{};
+        const count = envelope.no_of_decisions;
         const decisions = envelope.decisions;
-        const decisions_prefix = varintSize(decisions.len);
-        const decisions_body: usize = if (decisions.len == 0) 0 else 16 + decisions.len;
-        if (pos + decisions_prefix + decisions_body > cap) return error.FrameTooLarge;
 
-        _ = blog.appendVarint(dst.ptr + pos, @as(u64, @intCast(decisions.len)));
-        pos += decisions_prefix;
+        if (count == 0) {
+            if (decisions.len != 0) return error.InvalidEnvelope;
+        } else if (decisions.len != decisionBytes(count)) {
+            return error.InvalidEnvelope;
+        }
 
-        if (decisions.len != 0) {
+        const tail: usize = if (count == 0) 0 else 16 + decisions.len;
+        if (pos + 2 + tail > cap) return error.FrameTooLarge;
+
+        _ = binary.putScalar(dst[pos..cap], count) catch unreachable;
+        pos += 2;
+
+        if (count != 0) {
             pos += appendU128(dst.ptr + pos, envelope.start_state_idx);
             @memcpy(dst[pos .. pos + decisions.len], decisions);
+            // Zero the unused high bits of the last byte: they are not
+            // decisions and a decoder must ignore them.
+            const used: u3 = @intCast(count % 8);
+            if (used != 0) {
+                dst[pos + decisions.len - 1] &= (@as(u8, 1) << used) - 1;
+            }
             pos += decisions.len;
         }
     }
@@ -634,7 +648,7 @@ pub fn encodeFrame(dst: []u8, frame: Frame) EncodeError!usize {
     std.debug.assert(pos <= cap);
 
     const len_field: *[2]u8 = @ptrCast(dst.ptr + 2);
-    std.mem.writeInt(u16, len_field, @intCast(pos), .little);
+    _ = binary.putScalar(len_field, @as(u16, @intCast(pos))) catch unreachable;
 
     return pos;
 }
@@ -651,6 +665,117 @@ pub fn frameLenValid(frame_len: usize) bool {
 pub fn frameLenValidFor(op: u8, frame_len: usize) bool {
     const class = frameClass(op) orelse return false;
     return frame_len >= frameMin(class) and frame_len <= FRAME_CAP;
+}
+
+/// A decoded consensus envelope: the decision count, the first decided state
+/// and the raw bitmap, which borrows the frame buffer.
+pub const EnvelopeView = struct {
+    no_of_decisions: u16,
+    start_state_idx: u128,
+    decisions: []const u8,
+};
+
+/// A frame split into its fields without copying or allocating. The payload
+/// and the envelope bitmap borrow the input bytes. Control and transport frames
+/// carry no state fields; both are zero there.
+pub const FrameView = struct {
+    op_code: u8,
+    state_id: u128,
+    prev_state_id: u128,
+    payload: []const u8,
+    envelope: ?EnvelopeView,
+};
+
+pub const DecodeFrameError = error{
+    FrameTooShort,
+    FrameTooLong,
+    FrameLengthMismatch,
+    InvalidOpCode,
+    TruncatedFrame,
+    TrailingBytes,
+};
+
+/// Splits one encoded frame without allocating. The class comes from the op
+/// code, so a frame shorter than its class minimum is refused; the length field
+/// must match the slice and the fields must tile it exactly. An envelope is
+/// present only when its decision counter is non-zero; the unused high bits of
+/// its last bitmap byte are ignored.
+pub fn decodeFrame(bytes: []const u8) DecodeFrameError!FrameView {
+    if (bytes.len < FRAME_MIN) return error.FrameTooShort;
+    if (bytes.len > FRAME_CAP) return error.FrameTooLong;
+
+    var r = binary.Reader.init(bytes);
+
+    _ = r.getScalar(u16) catch return error.TruncatedFrame;
+    const frame_len = r.getScalar(u16) catch return error.TruncatedFrame;
+    if (frame_len != bytes.len) return error.FrameLengthMismatch;
+
+    _ = r.getScalar(u8) catch return error.TruncatedFrame;
+    _ = r.getU128() catch return error.TruncatedFrame;
+
+    const op_code = r.getScalar(u8) catch return error.TruncatedFrame;
+    const class = frameClass(op_code) orelse return error.InvalidOpCode;
+    if (bytes.len < frameMin(class)) return error.FrameTooShort;
+
+    var state_id: u128 = 0;
+    var prev_state_id: u128 = 0;
+    if (class == .consensus) {
+        state_id = r.getU128() catch return error.TruncatedFrame;
+        prev_state_id = r.getU128() catch return error.TruncatedFrame;
+    }
+
+    const payload_len = r.getUvarint() catch return error.TruncatedFrame;
+    const payload_size = std.math.cast(usize, payload_len) orelse return error.TruncatedFrame;
+    const payload = r.take(payload_size) catch return error.TruncatedFrame;
+
+    if (class != .consensus) {
+        r.expectEnd() catch return error.TrailingBytes;
+        return .{
+            .op_code = op_code,
+            .state_id = 0,
+            .prev_state_id = 0,
+            .payload = payload,
+            .envelope = null,
+        };
+    }
+
+    const count = r.getScalar(u16) catch return error.TruncatedFrame;
+    if (count == 0) {
+        r.expectEnd() catch return error.TrailingBytes;
+        return .{
+            .op_code = op_code,
+            .state_id = state_id,
+            .prev_state_id = prev_state_id,
+            .payload = payload,
+            .envelope = null,
+        };
+    }
+
+    const start_state_idx = r.getU128() catch return error.TruncatedFrame;
+    const decisions = r.take(decisionBytes(count)) catch return error.TruncatedFrame;
+    r.expectEnd() catch return error.TrailingBytes;
+
+    return .{
+        .op_code = op_code,
+        .state_id = state_id,
+        .prev_state_id = prev_state_id,
+        .payload = payload,
+        .envelope = .{
+            .no_of_decisions = count,
+            .start_state_idx = start_state_idx,
+            .decisions = decisions,
+        },
+    };
+}
+
+/// The largest client payload a consensus carrier can put in one frame at a
+/// ring window of `2^ring_ops_exponent - 1` positions. The subtraction covers
+/// the 22-byte prefix, the two-byte payload length, the two state fields, the
+/// two-byte decision counter, the start state and the widest bitmap.
+pub fn maxPayload(ring_ops_exponent: u8) usize {
+    if (ring_ops_exponent > 14) return 0;
+    const window = (@as(usize, 1) << @intCast(ring_ops_exponent)) - 1;
+    return FRAME_CAP - 74 - (window + 7) / 8;
 }
 
 /// Lifts the 16-bit `seq_id` to its unique absolute index in
@@ -694,6 +819,7 @@ pub const PayloadError = error{
     SnapshotFinalViolation,
     ZeroStateId,
     ZeroCount,
+    BaseWidthMismatch,
 };
 
 /// The payload writer: little-endian scalars, a `uvarint` length before every
@@ -709,22 +835,18 @@ const PayloadWriter = struct {
     }
 
     fn putVarint(self: *PayloadWriter, value: usize) PayloadError!void {
-        const width = varintSize(value);
-        if (width > self.dst.len - self.pos) return error.PayloadTooLarge;
-        _ = blog.appendVarint(self.dst.ptr + self.pos, @as(u64, @intCast(value)));
-        self.pos += width;
+        self.pos += binary.putUvarint(self.dst[self.pos..], @intCast(value)) catch
+            return error.PayloadTooLarge;
     }
 
     fn putScalar(self: *PayloadWriter, value: anytype) PayloadError!void {
-        const width = @bitSizeOf(@TypeOf(value)) / 8;
-        if (width > self.dst.len - self.pos) return error.PayloadTooLarge;
-        _ = appendScalar(self.dst.ptr + self.pos, value);
-        self.pos += width;
+        self.pos += binary.putScalar(self.dst[self.pos..], value) catch
+            return error.PayloadTooLarge;
     }
 
     fn putU128(self: *PayloadWriter, value: u128) PayloadError!void {
-        try self.putScalar(@as(u64, @truncate(value)));
-        try self.putScalar(@as(u64, @truncate(value >> 64)));
+        self.pos += binary.putU128(self.dst[self.pos..], value) catch
+            return error.PayloadTooLarge;
     }
 
     fn putBool(self: *PayloadWriter, value: bool) PayloadError!void {
@@ -762,37 +884,20 @@ const PayloadReader = struct {
     }
 
     fn varint(self: *PayloadReader) PayloadError!usize {
-        var value: u64 = 0;
-        var shift: u32 = 0;
-        var i = self.pos;
-
-        while (i < self.src.len) : (i += 1) {
-            const byte = self.src[i];
-            if (shift >= 64) return error.TruncatedPayload;
-
-            const bits: u64 = byte & 0x7f;
-            if (shift == 63 and bits > 1) return error.TruncatedPayload;
-            value |= bits << @as(u6, @intCast(shift));
-
-            if (byte & 0x80 == 0) {
-                self.pos = i + 1;
-                return std.math.cast(usize, value) orelse error.TruncatedPayload;
-            }
-            shift += 7;
-        }
-
-        return error.TruncatedPayload;
+        const decoded = binary.getUvarint(self.src[self.pos..]) catch
+            return error.TruncatedPayload;
+        self.pos += decoded.len;
+        return std.math.cast(usize, decoded.value) orelse error.TruncatedPayload;
     }
 
     fn scalar(self: *PayloadReader, comptime T: type) PayloadError!T {
         const raw = try self.take(@sizeOf(T));
-        return std.mem.readInt(T, raw[0..@sizeOf(T)], .little);
+        return binary.getScalar(T, raw) catch unreachable;
     }
 
     fn getU128(self: *PayloadReader) PayloadError!u128 {
-        const low = try self.scalar(u64);
-        const high = try self.scalar(u64);
-        return @as(u128, low) | (@as(u128, high) << 64);
+        const raw = try self.take(16);
+        return binary.getU128(raw) catch unreachable;
     }
 
     fn boolean(self: *PayloadReader) PayloadError!bool {
@@ -866,7 +971,6 @@ pub const CapturePayload = struct {
     host_id: u8,
     host_state_id: u128,
     n: u32,
-    timeout_seconds: u32,
 };
 
 pub const CaptureCompensatePayload = struct {
@@ -998,7 +1102,6 @@ pub fn encodeCapture(dst: []u8, value: CapturePayload) PayloadError!usize {
     try w.putScalar(value.host_id);
     try w.putU128(value.host_state_id);
     try w.putScalar(value.n);
-    try w.putScalar(value.timeout_seconds);
     return w.pos;
 }
 
@@ -1008,7 +1111,6 @@ pub fn decodeCapture(src: []const u8) PayloadError!CapturePayload {
     const host_id = try r.scalar(u8);
     const host_state_id = try r.getU128();
     const n = try r.scalar(u32);
-    const timeout_seconds = try r.scalar(u32);
     try r.expectEnd();
 
     if (n == 0) return error.ZeroCount;
@@ -1018,7 +1120,6 @@ pub fn decodeCapture(src: []const u8) PayloadError!CapturePayload {
         .host_id = host_id,
         .host_state_id = host_state_id,
         .n = n,
-        .timeout_seconds = timeout_seconds,
     };
 }
 
@@ -1070,6 +1171,45 @@ pub fn decodeCaptureFinish(src: []const u8) PayloadError!CaptureFinishPayload {
         .host_id = host_id,
         .host_state_id = host_state_id,
     };
+}
+
+/// A `Base` marker's payload: one horizon per log, in host order. The codec is
+/// width-agnostic; the caller supplies `F` components and checks the decoded
+/// count against `F`.
+pub const BasePayload = struct {
+    frontier: []const u128,
+};
+
+pub fn encodeBase(dst: []u8, value: BasePayload) PayloadError!usize {
+    if (value.frontier.len > dst.len / 16) return error.PayloadTooLarge;
+
+    var w = PayloadWriter{ .dst = dst };
+    for (value.frontier) |component| try w.putU128(component);
+    return w.pos;
+}
+
+/// Decodes a `Base` payload into `dst` and returns the number of components.
+/// The decoder knows no `F`: it writes at most `dst.len` components and fails
+/// with `BaseWidthMismatch` when the payload is wider than the destination.
+pub fn decodeBase(src: []const u8, dst: []u128) PayloadError!usize {
+    if (src.len % 16 != 0) return error.TruncatedPayload;
+
+    const count = src.len / 16;
+    if (count > dst.len) return error.BaseWidthMismatch;
+
+    var pos: usize = 0;
+    for (dst[0..count]) |*component| {
+        component.* = binary.getU128(src[pos..][0..16]) catch return error.TruncatedPayload;
+        pos += 16;
+    }
+
+    return count;
+}
+
+/// Decodes a `Base` payload and requires exactly `expected` components.
+pub fn decodeBaseChecked(src: []const u8, dst: []u128, expected: usize) PayloadError!void {
+    const count = try decodeBase(src, dst);
+    if (count != expected) return error.BaseWidthMismatch;
 }
 
 /// Writes an op with no payload: zero bytes.
@@ -1418,6 +1558,7 @@ test "the verdict, op and link state numbers are the pinned ones" {
     try expectEqual(@as(u8, 5), @backingInt(Verdict.not_accepting));
     try expectEqual(@as(u8, 6), @backingInt(Verdict.peer_address_mismatch));
     try expectEqual(@as(u8, 7), @backingInt(Verdict.invalid_host));
+    try expectEqual(@as(u8, 8), @backingInt(Verdict.ring_ops_mismatch));
 
     try expectEqual(@as(u8, 0x00), OP_PULSE);
     try expectEqual(@as(u8, 0x01), OP_PULSE_ACK);
@@ -1442,6 +1583,7 @@ test "the verdict, op and link state numbers are the pinned ones" {
     try expectEqual(@as(u8, 0x28), OP_CAPTURE_COMPENSATE);
     try expectEqual(@as(u8, 0x29), OP_NOP);
     try expectEqual(@as(u8, 0x2A), OP_CAPTURE_FINISH);
+    try expectEqual(@as(u8, 0x2B), OP_BASE);
 
     try expectEqual(@as(u8, 0), @backingInt(DecisionKind.confirmed));
     try expectEqual(@as(u8, 1), @backingInt(DecisionKind.rejected_update_yourself));
@@ -1451,7 +1593,7 @@ test "the verdict, op and link state numbers are the pinned ones" {
 
     try expectEqual(@as(usize, 23), frameMin(.control));
     try expectEqual(@as(usize, 23), frameMin(.transport));
-    try expectEqual(@as(usize, 56), frameMin(.consensus));
+    try expectEqual(@as(usize, 57), frameMin(.consensus));
 
     try expectEqual(@as(u8, 0), @backingInt(LinkState.none));
     try expectEqual(@as(u8, 1), @backingInt(LinkState.greeting));
@@ -1483,13 +1625,14 @@ test "every op code maps to its wire class" {
     try expectEqual(@as(?FrameClass, .consensus), frameClass(OP_CAPTURE_COMPENSATE));
     try expectEqual(@as(?FrameClass, .consensus), frameClass(OP_NOP));
     try expectEqual(@as(?FrameClass, .consensus), frameClass(OP_CAPTURE_FINISH));
+    try expectEqual(@as(?FrameClass, .consensus), frameClass(OP_BASE));
 
     // Reserved values inside a valid range still belong to that class.
     try expectEqual(@as(?FrameClass, .control), frameClass(0x04));
     try expectEqual(@as(?FrameClass, .control), frameClass(0x0F));
     try expectEqual(@as(?FrameClass, .transport), frameClass(0x16));
     try expectEqual(@as(?FrameClass, .transport), frameClass(0x1F));
-    try expectEqual(@as(?FrameClass, .consensus), frameClass(0x2B));
+    try expectEqual(@as(?FrameClass, .consensus), frameClass(0x2C));
     try expectEqual(@as(?FrameClass, .consensus), frameClass(0x7F));
 
     // `0x80..0xFF` has no class.
@@ -1499,7 +1642,12 @@ test "every op code maps to its wire class" {
 
 test "greet and reply round-trip" {
     var greet_bytes: [GREET_LEN]u8 = undefined;
-    const greet = Greet{ .version = VERSION, .host_idx = 3, .index_idx = 0x1234 };
+    const greet = Greet{
+        .version = VERSION,
+        .host_idx = 3,
+        .index_idx = 0x1234,
+        .ring_ops_exponent = 12,
+    };
     encodeGreet(greet, &greet_bytes);
 
     try expectEqual(@as(u8, 0x01), greet_bytes[0]);
@@ -1507,6 +1655,7 @@ test "greet and reply round-trip" {
     try expectEqual(@as(u8, 3), greet_bytes[2]);
     try expectEqual(@as(u8, 0x34), greet_bytes[3]);
     try expectEqual(@as(u8, 0x12), greet_bytes[4]);
+    try expectEqual(@as(u8, 12), greet_bytes[5]);
     try expectEqual(greet, decodeGreet(&greet_bytes));
 
     var reply_bytes: [REPLY_LEN]u8 = undefined;
@@ -1514,13 +1663,31 @@ test "greet and reply round-trip" {
         .version = VERSION,
         .host_idx = 5,
         .index_idx = 2,
+        .ring_ops_exponent = 12,
         .verdict = .peer_address_mismatch,
     };
     encodeReply(reply, &reply_bytes);
 
-    try expectEqual(@as(u8, 6), reply_bytes[5]);
-    try expectEqual(@as(u8, 0), reply_bytes[6]);
+    try expectEqual(@as(u8, 12), reply_bytes[5]);
+    try expectEqual(@as(u8, 6), reply_bytes[6]);
+    try expectEqual(@as(u8, 0), reply_bytes[7]);
     try expectEqual(reply, try decodeReply(&reply_bytes));
+}
+
+test "greet roundtrips the ring exponent" {
+    var bytes: [GREET_LEN]u8 = undefined;
+
+    for ([_]u8{ 4, 12, 14 }) |exponent| {
+        const greet = Greet{
+            .version = VERSION,
+            .host_idx = 1,
+            .index_idx = 0,
+            .ring_ops_exponent = exponent,
+        };
+        encodeGreet(greet, &bytes);
+        try expectEqual(exponent, bytes[GREET_LEN - 1]);
+        try expectEqual(exponent, decodeGreet(&bytes).ring_ops_exponent);
+    }
 }
 
 test "a front-side reject carries the 0xFFFF index sentinel" {
@@ -1529,6 +1696,7 @@ test "a front-side reject carries the 0xFFFF index sentinel" {
         .version = VERSION,
         .host_idx = 0,
         .index_idx = 0xFFFF,
+        .ring_ops_exponent = 12,
         .verdict = .version_mismatch,
     }, &reply_bytes);
 
@@ -1541,8 +1709,8 @@ test "a front-side reject carries the 0xFFFF index sentinel" {
 test "an unknown verdict code is a decode error" {
     var reply_bytes: [REPLY_LEN]u8 = undefined;
     @memset(&reply_bytes, 0);
-    reply_bytes[5] = 8;
-    reply_bytes[6] = 0;
+    reply_bytes[6] = 9;
+    reply_bytes[7] = 0;
 
     try std.testing.expectError(error.UnknownVerdict, decodeReply(&reply_bytes));
 }
@@ -1559,11 +1727,13 @@ test "the length check accepts exactly the wire bounds" {
     try expect(frameLenValidFor(OP_PULSE, 23));
     try expect(!frameLenValidFor(OP_PULSE, 22));
     try expect(frameLenValidFor(OP_DELIVER_LOG, 23));
-    try expect(!frameLenValidFor(OP_NOP, 55));
-    try expect(frameLenValidFor(OP_NOP, 56));
+    try expect(!frameLenValidFor(OP_NOP, 56));
+    try expect(frameLenValidFor(OP_NOP, 57));
     try expect(frameLenValidFor(OP_NOP, 4096));
     try expect(!frameLenValidFor(OP_NOP, 4097));
-    try expect(!frameLenValidFor(0x80, 56));
+    try expect(!frameLenValidFor(OP_BASE, 56));
+    try expect(frameLenValidFor(OP_BASE, 57));
+    try expect(!frameLenValidFor(0x80, 57));
 }
 
 test "a consensus layout is state fields, payload, then the envelope" {
@@ -1579,15 +1749,19 @@ test "a consensus layout is state fields, payload, then the envelope" {
         .op_payload = &payload,
         .state_id = state,
         .prev_state_id = prev_state,
-        .commit_envelope = .{ .start_state_idx = prev_state, .decisions = &.{0x05} },
+        .commit_envelope = .{
+            .start_state_idx = prev_state,
+            .no_of_decisions = 5,
+            .decisions = &.{0x05},
+        },
     });
 
-    try expectEqual(@as(usize, 76), len);
+    try expectEqual(@as(usize, 77), len);
 
     // Prefix.
     try expectEqual(@as(u8, 0x34), dst[0]);
     try expectEqual(@as(u8, 0x12), dst[1]);
-    try expectEqual(@as(u16, 76), std.mem.readInt(u16, dst[2..4], .little));
+    try expectEqual(@as(u16, 77), std.mem.readInt(u16, dst[2..4], .little));
 
     // Vector clock: host byte, then the low and the high half, both little
     // endian.
@@ -1606,11 +1780,12 @@ test "a consensus layout is state fields, payload, then the envelope" {
     try expectEqual(@as(u8, 3), dst[54]);
     try expectEqualSlices(u8, &payload, dst[55..58]);
 
-    // Envelope: count, the start state as two halves, then the raw bitmap.
-    try expectEqual(@as(u8, 1), dst[58]);
-    try expectEqual(@as(u64, 0x3132_3334_3536_3738), std.mem.readInt(u64, dst[59..67], .little));
-    try expectEqual(@as(u64, 0x2122_2324_2526_2728), std.mem.readInt(u64, dst[67..75], .little));
-    try expectEqual(@as(u8, 0x05), dst[75]);
+    // Envelope: the two-byte count, the start state as two halves, then the
+    // raw bitmap.
+    try expectEqual(@as(u16, 5), std.mem.readInt(u16, dst[58..60], .little));
+    try expectEqual(@as(u64, 0x3132_3334_3536_3738), std.mem.readInt(u64, dst[60..68], .little));
+    try expectEqual(@as(u64, 0x2122_2324_2526_2728), std.mem.readInt(u64, dst[68..76], .little));
+    try expectEqual(@as(u8, 0x05), dst[76]);
 }
 
 test "a control frame is the broad minimum and ends after its payload" {
@@ -1637,17 +1812,20 @@ test "a consensus bitmap is a raw copy at the envelope tail" {
         .op_payload = &.{},
         .state_id = 1,
         .prev_state_id = 0,
-        .commit_envelope = .{ .decisions = &.{ 0x02, 0x00 } },
+        .commit_envelope = .{
+            .no_of_decisions = 9,
+            .decisions = &.{ 0x02, 0x00 },
+        },
     });
 
-    // 54 state fields + 1 empty payload + 1 count + 16 start + 2 bits.
-    try expectEqual(@as(usize, 74), len);
+    // 54 state fields + 1 empty payload + 2 count + 16 start + 2 bits.
+    try expectEqual(@as(usize, 75), len);
     try expectEqual(@as(u8, 0x00), dst[54]);
-    try expectEqual(@as(u8, 2), dst[55]);
-    try expectEqual(@as(u64, 0), std.mem.readInt(u64, dst[56..64], .little));
-    try expectEqual(@as(u64, 0), std.mem.readInt(u64, dst[64..72], .little));
-    try expectEqual(@as(u8, 0x02), dst[72]);
-    try expectEqual(@as(u8, 0x00), dst[73]);
+    try expectEqual(@as(u16, 9), std.mem.readInt(u16, dst[55..57], .little));
+    try expectEqual(@as(u64, 0), std.mem.readInt(u64, dst[57..65], .little));
+    try expectEqual(@as(u64, 0), std.mem.readInt(u64, dst[65..73], .little));
+    try expectEqual(@as(u8, 0x02), dst[73]);
+    try expectEqual(@as(u8, 0x00), dst[74]);
 }
 
 test "every encode back-patches its own validated length" {
@@ -1669,8 +1847,14 @@ test "every encode back-patches its own validated length" {
         try expectEqual(@as(u16, 9), std.mem.readInt(u16, dst[0..2], .little));
     }
 
+    const envelope_shapes = [_]struct { len: usize, count: u16 }{
+        .{ .len = 0, .count = 0 },
+        .{ .len = 1, .count = 5 },
+        .{ .len = 2, .count = 12 },
+    };
+
     for ([_]usize{ 0, 1, 127, 128, 1000 }) |payload_len| {
-        for ([_]usize{ 0, 1, 2 }) |decisions_len| {
+        for (envelope_shapes) |shape| {
             var decisions: [2]u8 = undefined;
             @memset(&decisions, 0x01);
 
@@ -1681,7 +1865,10 @@ test "every encode back-patches its own validated length" {
                 .op_payload = payload[0..payload_len],
                 .state_id = 0xDEAD_BEEF,
                 .prev_state_id = 1,
-                .commit_envelope = .{ .decisions = decisions[0..decisions_len] },
+                .commit_envelope = .{
+                    .no_of_decisions = shape.count,
+                    .decisions = decisions[0..shape.len],
+                },
             });
 
             try expect(frameLenValid(len));
@@ -1713,12 +1900,12 @@ test "the frame cap is exact and one byte over is refused" {
         .op_payload = payload[0..4073],
     }));
 
-    // Consensus: 54 prefix + 2 length + 4039 + 1 empty envelope = 4096.
+    // Consensus: 54 prefix + 2 length + 4038 + 2 empty envelope = 4096.
     const consensus_full = try encodeFrame(&dst, .{
         .seq_id = 0,
         .vector_clock_frame = .{ .host_idx = 0, .state = 0 },
         .op_code = OP_NOP,
-        .op_payload = payload[0..4039],
+        .op_payload = payload[0..4038],
         .state_id = 1,
         .prev_state_id = 0,
     });
@@ -1728,10 +1915,277 @@ test "the frame cap is exact and one byte over is refused" {
         .seq_id = 0,
         .vector_clock_frame = .{ .host_idx = 0, .state = 0 },
         .op_code = OP_NOP,
-        .op_payload = payload[0..4040],
+        .op_payload = payload[0..4039],
         .state_id = 1,
         .prev_state_id = 0,
     }));
+}
+
+test "base payload roundtrips for F = 1, 3, 7" {
+    var bytes: [7 * 16]u8 = undefined;
+    const seed: u128 = 0x0102_0304_0506_0708_1112_1314_1516_1718;
+
+    for ([_]usize{ 1, 3, 7 }) |f| {
+        var frontier: [7]u128 = undefined;
+        for (frontier[0..f], 0..) |*component, i| {
+            component.* = seed *% @as(u128, i + 1);
+        }
+
+        const len = try encodeBase(&bytes, .{ .frontier = frontier[0..f] });
+        try expectEqual(f * 16, len);
+
+        var decoded: [7]u128 = undefined;
+        const count = try decodeBase(bytes[0..len], &decoded);
+        try expectEqual(f, count);
+        try expectEqualSlices(u128, frontier[0..f], decoded[0..f]);
+    }
+}
+
+test "base payload rejects a width mismatch" {
+    const frontier = [_]u128{ 1, 2, 3, 4 };
+    var bytes: [4 * 16]u8 = undefined;
+    const len = try encodeBase(&bytes, .{ .frontier = &frontier });
+    try expectEqual(@as(usize, 64), len);
+
+    // A destination narrower than the payload cannot hold it.
+    var narrow: [3]u128 = undefined;
+    try std.testing.expectError(error.BaseWidthMismatch, decodeBase(bytes[0..len], &narrow));
+
+    // A destination wider than the payload fails the caller's width check.
+    var wide: [7]u128 = undefined;
+    try std.testing.expectError(error.BaseWidthMismatch, decodeBaseChecked(bytes[0..len], &wide, 7));
+    try decodeBaseChecked(bytes[0..len], &wide, 4);
+
+    // A payload that is not a whole number of components is malformed.
+    try std.testing.expectError(error.TruncatedPayload, decodeBase(bytes[0 .. len - 1], &wide));
+}
+
+test "an empty envelope encodes as a lone zero" {
+    var dst: [FRAME_CAP]u8 = undefined;
+    const len = try encodeFrame(&dst, .{
+        .seq_id = 0,
+        .vector_clock_frame = .{ .host_idx = 0, .state = 0 },
+        .op_code = OP_NOP,
+        .op_payload = &.{},
+        .state_id = 1,
+        .prev_state_id = 0,
+    });
+
+    try expectEqual(FRAME_MIN_CONSENSUS, len);
+    // The zero counter ends the frame's envelope: no start state, no bitmap.
+    try expectEqual(@as(u16, 0), std.mem.readInt(u16, dst[55..57], .little));
+
+    const view = try decodeFrame(dst[0..len]);
+    try expect(view.envelope == null);
+}
+
+test "an envelope rejects a bitmap of the wrong length" {
+    var dst: [FRAME_CAP]u8 = undefined;
+
+    // One byte cannot hold nine decisions.
+    try std.testing.expectError(error.InvalidEnvelope, encodeFrame(&dst, .{
+        .seq_id = 0,
+        .vector_clock_frame = .{ .host_idx = 0, .state = 0 },
+        .op_code = OP_NOP,
+        .op_payload = &.{},
+        .state_id = 1,
+        .prev_state_id = 0,
+        .commit_envelope = .{ .no_of_decisions = 9, .decisions = &.{0xFF} },
+    }));
+
+    // A zero counter means no envelope, so it carries no bitmap.
+    try std.testing.expectError(error.InvalidEnvelope, encodeFrame(&dst, .{
+        .seq_id = 0,
+        .vector_clock_frame = .{ .host_idx = 0, .state = 0 },
+        .op_code = OP_NOP,
+        .op_payload = &.{},
+        .state_id = 1,
+        .prev_state_id = 0,
+        .commit_envelope = .{ .no_of_decisions = 0, .decisions = &.{0xFF} },
+    }));
+
+    // A full byte covers at most eight decisions, not two bytes.
+    try std.testing.expectError(error.InvalidEnvelope, encodeFrame(&dst, .{
+        .seq_id = 0,
+        .vector_clock_frame = .{ .host_idx = 0, .state = 0 },
+        .op_code = OP_NOP,
+        .op_payload = &.{},
+        .state_id = 1,
+        .prev_state_id = 0,
+        .commit_envelope = .{ .no_of_decisions = 8, .decisions = &.{ 0xFF, 0xFF } },
+    }));
+}
+
+test "an envelope ignores the unused tail bits" {
+    var dst: [FRAME_CAP]u8 = undefined;
+    const len = try encodeFrame(&dst, .{
+        .seq_id = 0,
+        .vector_clock_frame = .{ .host_idx = 0, .state = 0 },
+        .op_code = OP_NOP,
+        .op_payload = &.{},
+        .state_id = 1,
+        .prev_state_id = 0,
+        .commit_envelope = .{
+            .start_state_idx = 1,
+            .no_of_decisions = 3,
+            .decisions = &.{0xFF},
+        },
+    });
+
+    // The encoder zeroes bits 3..7 of the only bitmap byte.
+    try expectEqual(@as(u8, 0x07), dst[len - 1]);
+
+    // A peer that leaves the unused high bits set is still understood.
+    dst[len - 1] = 0xFF;
+    const view = try decodeFrame(dst[0..len]);
+    const envelope = view.envelope.?;
+    try expectEqual(@as(u16, 3), envelope.no_of_decisions);
+    try expectEqual(@as(u128, 1), envelope.start_state_idx);
+    try expectEqualSlices(u8, &.{0xFF}, envelope.decisions);
+    try expectEqual(@as(u8, 0x07), envelope.decisions[0] & ((@as(u8, 1) << 3) - 1));
+}
+
+test "decodeFrame splits a consensus frame without allocating" {
+    var dst: [FRAME_CAP]u8 = undefined;
+    const payload = [_]u8{ 0xAA, 0xBB, 0xCC };
+    const state: u128 = 0x0102_0304_0506_0708_1112_1314_1516_1718;
+    const prev: u128 = 0x2122_2324_2526_2728_3132_3334_3536_3738;
+
+    const len = try encodeFrame(&dst, .{
+        .seq_id = 0x1234,
+        .vector_clock_frame = .{ .host_idx = 7, .state = state },
+        .op_code = OP_BASE,
+        .op_payload = &payload,
+        .state_id = state,
+        .prev_state_id = prev,
+        .commit_envelope = .{
+            .start_state_idx = prev,
+            .no_of_decisions = 9,
+            .decisions = &.{ 0x05, 0x01 },
+        },
+    });
+
+    const view = try decodeFrame(dst[0..len]);
+    try expectEqual(OP_BASE, view.op_code);
+    try expectEqual(state, view.state_id);
+    try expectEqual(prev, view.prev_state_id);
+    try expectEqualSlices(u8, &payload, view.payload);
+
+    const envelope = view.envelope.?;
+    try expectEqual(@as(u16, 9), envelope.no_of_decisions);
+    try expectEqual(prev, envelope.start_state_idx);
+    try expectEqualSlices(u8, &.{ 0x05, 0x01 }, envelope.decisions);
+
+    // A control frame has no state fields and no envelope.
+    const control_len = try encodeFrame(&dst, .{
+        .seq_id = 0,
+        .vector_clock_frame = .{ .host_idx = 0, .state = 0 },
+        .op_code = OP_PULSE,
+        .op_payload = &.{0x42},
+    });
+    const control = try decodeFrame(dst[0..control_len]);
+    try expectEqual(OP_PULSE, control.op_code);
+    try expectEqual(@as(u128, 0), control.state_id);
+    try expectEqual(@as(u128, 0), control.prev_state_id);
+    try expectEqualSlices(u8, &.{0x42}, control.payload);
+    try expect(control.envelope == null);
+}
+
+test "decodeFrame rejects a truncated envelope" {
+    var dst: [FRAME_CAP]u8 = undefined;
+    const len = try encodeFrame(&dst, .{
+        .seq_id = 0,
+        .vector_clock_frame = .{ .host_idx = 0, .state = 0 },
+        .op_code = OP_NOP,
+        .op_payload = &.{},
+        .state_id = 1,
+        .prev_state_id = 0,
+        .commit_envelope = .{
+            .start_state_idx = 1,
+            .no_of_decisions = 9,
+            .decisions = &.{ 0x01, 0x02 },
+        },
+    });
+
+    // Drop the last bitmap byte, keeping the header length consistent so the
+    // parser actually reaches the envelope and runs out inside it.
+    const short = len - 1;
+    _ = try binary.putScalar(dst[2..4], @as(u16, @intCast(short)));
+    try std.testing.expectError(error.TruncatedFrame, decodeFrame(dst[0..short]));
+
+    // Drop the start state too.
+    const shorter = len - 17;
+    _ = try binary.putScalar(dst[2..4], @as(u16, @intCast(shorter)));
+    try std.testing.expectError(error.TruncatedFrame, decodeFrame(dst[0..shorter]));
+
+    // A zero counter must end the frame; a trailing byte is malformed.
+    const empty_len = try encodeFrame(&dst, .{
+        .seq_id = 0,
+        .vector_clock_frame = .{ .host_idx = 0, .state = 0 },
+        .op_code = OP_NOP,
+        .op_payload = &.{},
+        .state_id = 1,
+        .prev_state_id = 0,
+    });
+    dst[empty_len] = 0;
+    _ = try binary.putScalar(dst[2..4], @as(u16, @intCast(empty_len + 1)));
+    try std.testing.expectError(error.TrailingBytes, decodeFrame(dst[0 .. empty_len + 1]));
+}
+
+test "a large F returns FrameTooLarge" {
+    var frontier: [400]u128 = undefined;
+    for (&frontier, 0..) |*component, i| component.* = i;
+
+    var payload: [400 * 16]u8 = undefined;
+    const payload_len = try encodeBase(&payload, .{ .frontier = &frontier });
+    try expectEqual(frontier.len * 16, payload_len);
+
+    var dst: [FRAME_CAP]u8 = undefined;
+    try std.testing.expectError(error.FrameTooLarge, encodeFrame(&dst, .{
+        .seq_id = 0,
+        .vector_clock_frame = .{ .host_idx = 0, .state = 0 },
+        .op_code = OP_BASE,
+        .op_payload = payload[0..payload_len],
+        .state_id = 1,
+        .prev_state_id = 0,
+    }));
+}
+
+test "the widest envelope at n = 14 roundtrips" {
+    var decisions: [2048]u8 = @splat(0);
+    decisions[0] = 0x01;
+    decisions[2047] = 0xFF;
+
+    var dst: [FRAME_CAP]u8 = undefined;
+    const len = try encodeFrame(&dst, .{
+        .seq_id = 0,
+        .vector_clock_frame = .{ .host_idx = 0, .state = 0 },
+        .op_code = OP_NOP,
+        .op_payload = &.{},
+        .state_id = 1,
+        .prev_state_id = 0,
+        .commit_envelope = .{
+            .start_state_idx = 5,
+            .no_of_decisions = 16383,
+            .decisions = &decisions,
+        },
+    });
+
+    try expectEqual(@as(usize, 2121), len);
+
+    const view = try decodeFrame(dst[0..len]);
+    const envelope = view.envelope.?;
+    try expectEqual(@as(u16, 16383), envelope.no_of_decisions);
+    try expectEqualSlices(u8, decisions[0..2047], envelope.decisions[0..2047]);
+    // 16383 = 2047 * 8 + 7, so bits 7 of the last byte are unused and zeroed.
+    try expectEqual(@as(u8, 0x7F), envelope.decisions[2047]);
+}
+
+test "the frame budget matches the documented windows" {
+    try expectEqual(@as(usize, 3510), maxPayload(12));
+    try expectEqual(@as(usize, 2998), maxPayload(13));
+    try expectEqual(@as(usize, 1974), maxPayload(14));
+    try expectEqual(@as(usize, 0), maxPayload(15));
 }
 
 test "a transport chunk carries at most 4063 data bytes" {
@@ -2093,16 +2547,14 @@ test "every consensus payload round-trips" {
             .host_id = 2,
             .host_state_id = 12,
             .n = 4,
-            .timeout_seconds = 5,
         };
         const len = try encodeCapture(&buf, value);
-        try expectEqual(@as(usize, 26), len);
+        try expectEqual(@as(usize, 22), len);
         const got = try decodeCapture(buf[0..len]);
         try expectEqual(value.lost_host_id, got.lost_host_id);
         try expectEqual(value.host_id, got.host_id);
         try expectEqual(value.host_state_id, got.host_state_id);
         try expectEqual(value.n, got.n);
-        try expectEqual(value.timeout_seconds, got.timeout_seconds);
     }
     {
         const value = CaptureCompensatePayload{
@@ -2431,10 +2883,9 @@ test "a zero capture count is malformed" {
         .host_id = 2,
         .host_state_id = 3,
         .n = 0,
-        .timeout_seconds = 5,
     }));
 
-    var capture_bytes: [26]u8 = @splat(0);
+    var capture_bytes: [22]u8 = @splat(0);
     try std.testing.expectError(error.ZeroCount, decodeCapture(&capture_bytes));
 
     try std.testing.expectError(error.ZeroCount, encodeCaptureCompensate(&buf, .{

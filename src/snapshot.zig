@@ -137,6 +137,10 @@ pub const Host = struct {
     ring_idx: u16,
     index_idx: u16,
     data_sets: []state.IndexState,
+    /// The thread's consensus log replicas. The snapshot clones the pair's
+    /// own log and every log's horizon; an empty slice keeps the sections
+    /// empty, which is what a thread without consensus has.
+    logs: []const state.Log = &.{},
 };
 
 /// The procedure's policy state: what the index frame's snapshot side owns.
@@ -242,6 +246,17 @@ pub const State = struct {
         // kept serving, so there is no pin. Rung 3 unwinds quietly.
         job.clone = host.ctrl.cloneIndexState(&host.data_sets[host_idx], job.arena.allocator()) catch |err| {
             log.warn("snapshot clone allocation failed; unwinding", .{
+                .ring_idx = host.ring_idx,
+                .host_idx = host_idx,
+                .index_idx = index_idx,
+                .err = @errorName(err),
+            });
+            self.unwindA(host, job, .{ .mark_published = true, .writer_built = null });
+            return;
+        };
+
+        job.log = host.ctrl.cloneLogPersisted(host.logs, host_idx, job.arena.allocator()) catch |err| {
+            log.warn("snapshot consensus clone allocation failed; unwinding", .{
                 .ring_idx = host.ring_idx,
                 .host_idx = host_idx,
                 .index_idx = index_idx,
@@ -896,7 +911,7 @@ pub const Elephant = struct {
 
     fn writeSnapshotFile(self: *Elephant, job: *resources.SnapshotJob) !void {
         var out: std.ArrayList(u8) = .empty;
-        try self.ctrl.dumpIndexState(&job.clone, &out);
+        try self.ctrl.dumpIndexState(&job.clone, &job.log, &out);
         try self.ctrl.writeSnapshotDump(job.snapshot_path, out.items);
     }
 
@@ -1028,6 +1043,22 @@ pub fn recoverPair(
     host_idx: u8,
     st: *state.IndexState,
 ) !void {
+    return recoverPairInto(ctrl, ring, log, index_idx, host_idx, st, &.{});
+}
+
+/// The same cold startup sequence, with the thread's consensus replicas. The
+/// snapshot's consensus sections are installed into `logs` before they are
+/// released; an empty slice keeps them out, which is what a thread without a
+/// consensus driver does.
+pub fn recoverPairInto(
+    ctrl: *resources.Controller,
+    ring: *resources.RingStuff,
+    log: *logging.Logger,
+    index_idx: u16,
+    host_idx: u8,
+    st: *state.IndexState,
+    logs: []state.Log,
+) !void {
     // The INITIALIZED report left through a direct submission and moved the
     // ring's tail past the stream window captured at ring creation. Re-capture
     // it before this pair's first flush or read goes through the window.
@@ -1074,9 +1105,18 @@ pub fn recoverPair(
     // the thread's empty placeholder (§7.1 step 3).
     const snapshot_bytes = try ctrl.readWholeFile(winning.snapshot_path);
     defer ctrl.allocator.free(snapshot_bytes);
-    const loaded = try ctrl.loadIndexState(snapshot_bytes);
+    var loaded = try ctrl.loadIndexState(snapshot_bytes);
     ctrl.deinitIndexState(st);
-    st.* = loaded;
+    st.* = loaded.st;
+    ctrl.installLogPersisted(logs, host_idx, &loaded.log) catch |err| {
+        log.err("snapshot consensus sections are corrupt", .{
+            .index_idx = index_idx,
+            .host_idx = host_idx,
+            .err = @errorName(err),
+        });
+        return error.CorruptInput;
+    };
+    ctrl.freeLogPersisted(&loaded.log);
 
     // The writer: the walk supersedes the name tag's head (§7.1 step 4).
     const tag = wal.walTagFromPath(winning.wal_path) orelse {
@@ -2401,7 +2441,7 @@ test "startup recovers a snapshotted pair: snapshot, walked head and replay" {
     defer allocator.free(snapshot_path);
     var dump: std.ArrayList(u8) = .empty;
     defer dump.deinit(allocator);
-    try f.ctrl.dumpIndexState(&live, &dump);
+    try f.ctrl.dumpIndexState(&live, &.{}, &dump);
     try writeFileBytes(snapshot_path, dump.items);
 
     // The window's new writer: temp ring `k` over the new WAL file, named X
@@ -2520,7 +2560,7 @@ test "plain mode corrects an empty new WAL's tag with the registry's state" {
     defer f.ctrl.deinitIndexState(&empty);
     var dump: std.ArrayList(u8) = .empty;
     defer dump.deinit(allocator);
-    try f.ctrl.dumpIndexState(&empty, &dump);
+    try f.ctrl.dumpIndexState(&empty, &.{}, &dump);
 
     const snapshot_path = try wal.snapshotPath(allocator, dir, host, index, x);
     defer allocator.free(snapshot_path);
@@ -2653,7 +2693,7 @@ test "startup surfaces a missing WAL file raw" {
     defer f.ctrl.deinitIndexState(&empty);
     var dump: std.ArrayList(u8) = .empty;
     defer dump.deinit(std.testing.allocator);
-    try f.ctrl.dumpIndexState(&empty, &dump);
+    try f.ctrl.dumpIndexState(&empty, &.{}, &dump);
 
     const snapshot_path = try wal.snapshotPath(std.testing.allocator, dir, host, index, 0x10);
     defer std.testing.allocator.free(snapshot_path);
@@ -2912,9 +2952,9 @@ test "dump writes the final name, commits the registry line and replies" {
     const bytes = try readRawFile(job.snapshot_path);
     defer std.testing.allocator.free(bytes);
     var loaded = try f.ctrl.loadIndexState(bytes);
-    defer f.ctrl.deinitIndexState(&loaded);
-    try std.testing.expectEqual(@as(usize, 1), loaded.sessions.count());
-    try std.testing.expect(loaded.sessions.get(state_y) != null);
+    defer f.ctrl.deinitLoadedIndex(&loaded);
+    try std.testing.expectEqual(@as(usize, 1), loaded.st.sessions.count());
+    try std.testing.expect(loaded.st.sessions.get(state_y) != null);
 
     const entries = (try f.ctrl.loadRegistry(0)).?;
     defer f.ctrl.freeRegistry(entries);

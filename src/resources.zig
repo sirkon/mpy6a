@@ -24,6 +24,7 @@
 
 const std = @import("std");
 const posix = std.posix;
+const binary = @import("binary.zig");
 const config = @import("config.zig");
 const zigring = @import("zigring");
 const idxinbox = @import("index_inbox.zig");
@@ -61,6 +62,9 @@ pub const SnapshotJob = struct {
     /// elephant appends.
     arena: std.heap.ArenaAllocator,
     clone: state.IndexState,
+    /// The consensus sections cloned beside the data set: the registry and
+    /// chain history of the job's own log, and every log's last `Base`.
+    log: state.LogPersisted = .{},
     host_idx: u8,
     index_idx: u16,
     /// The requesting index ring: replies land there.
@@ -725,6 +729,14 @@ pub const Controller = struct {
         const pair = wal.areaIndex(host_idx, index_idx, self.cfg.wal.hosts());
         std.debug.assert(pair < self.wal_pairs);
         return pair;
+    }
+
+    /// The live writer of one pair. The consensus driver plans a record and
+    /// the caller writes it through this handle; a pair with no writer is
+    /// `error.WalOpen`, never an opened-on-demand file.
+    pub fn walWriterFor(self: *Self, host_idx: u8, index_idx: u16) !*wal.WalWriteFile {
+        const pair = self.walPairOf(host_idx, index_idx);
+        return self.wal_writers[pair] orelse error.WalOpen;
     }
 
     /// Opens an existing WAL file. Creation belongs to the elephant threads
@@ -1768,23 +1780,165 @@ pub const Controller = struct {
 
     /// Initializes one data set. The caller assigns `st.state` before the
     /// first op; the loader's caller does the same from the snapshot's
-    /// file-name tag.
+    /// file-name tag. The order list starts with spare capacity and grows by
+    /// doubling, so a create cannot fail once the allocator has room.
     pub fn initIndexState(self: *Self, st: *state.IndexState) !void {
+        const applied = try self.allocator.alloc(u128, self.cfg.wal.hosts());
+        errdefer self.allocator.free(applied);
+        @memset(applied, 0);
+
+        const order_cap: u32 = @max(4, self.cfg.wal.hosts());
+        var order: state.OrderList = undefined;
+        try order.init(self.allocator, order_cap);
+
         st.* = .{
             .state = 0,
             .sessions = state.SessionsMap.init(self.allocator),
             .replay_queue = replay_queue.ReplayQueue.init(self.allocator),
+            .order = order,
+            .applied = applied,
+            .terminal = 0,
         };
     }
 
-    /// Releases one data set: every active session, the map, and every blob
-    /// the replay queue still holds.
+    /// Releases one data set: every active session, the map, the order list,
+    /// the applied vector and every blob the replay queue still holds.
     pub fn deinitIndexState(self: *Self, st: *state.IndexState) void {
         var it = st.sessions.iterator();
         while (it.next()) |bucket| self.freeSession(bucket.val);
         st.sessions.deinit();
         st.replay_queue.deinit();
+        st.order.deinit();
+        self.allocator.free(st.applied);
         st.* = undefined;
+    }
+
+    // ========================================================================
+    // Consensus storage: the per-index logs, their rings and the op-buffer
+    // pool. One instance per index thread; no locks, because the index thread
+    // is its only user.
+    // ========================================================================
+
+    pub const Consensus = struct {
+        logs: []state.Log,
+        buffers: []u8,
+        free_slots: []u32,
+        free_len: usize,
+        exponent: u8,
+    };
+
+    pub const ConsensusError = error{
+        InvalidHostCount,
+        InvalidRingExponent,
+    };
+
+    /// Allocates the `F` logs of one index thread. Every log gets one operation
+    /// ring and one status ring of `2^exponent`, both starting at position 1
+    /// (position 0 is the WAL's padding sentinel). The op-buffer pool is one
+    /// slab of `F * 2^exponent * FRAME_CAP` bytes, handed out and returned
+    /// through `allocOpBuffer`/`freeOpBuffer`.
+    pub fn initConsensus(self: *Self, host_count: u32, exponent: u8) !Consensus {
+        if (host_count == 0) return error.InvalidHostCount;
+        if (exponent < 4 or exponent > 14) return error.InvalidRingExponent;
+
+        const size = @as(usize, 1) << @intCast(exponent);
+        const hosts: usize = @intCast(host_count);
+
+        const logs = try self.allocator.alloc(state.Log, hosts);
+        var initialized: usize = 0;
+        errdefer {
+            for (logs[0..initialized]) |*log| self.deinitLog(log);
+            self.allocator.free(logs);
+        }
+        while (initialized < hosts) : (initialized += 1) {
+            try self.initLog(&logs[initialized], size);
+        }
+
+        const buffer_count = try std.math.mul(usize, hosts, size);
+        const buffer_bytes = try std.math.mul(usize, buffer_count, cluster_transport.FRAME_CAP);
+        const buffers = try self.allocator.alloc(u8, buffer_bytes);
+        errdefer self.allocator.free(buffers);
+
+        const free_slots = try self.allocator.alloc(u32, buffer_count);
+        errdefer self.allocator.free(free_slots);
+        for (free_slots, 0..) |*slot, i| {
+            slot.* = @intCast(buffer_count - 1 - i);
+        }
+
+        return .{
+            .logs = logs,
+            .buffers = buffers,
+            .free_slots = free_slots,
+            .free_len = buffer_count,
+            .exponent = exponent,
+        };
+    }
+
+    pub fn deinitConsensus(self: *Self, consensus: *Consensus) void {
+        for (consensus.logs) |*log| self.deinitLog(log);
+        self.allocator.free(consensus.logs);
+        self.allocator.free(consensus.buffers);
+        self.allocator.free(consensus.free_slots);
+        consensus.* = undefined;
+    }
+
+    fn initLog(self: *Self, log: *state.Log, size: usize) !void {
+        const entries = try self.allocator.alloc(state.OpEntry, size);
+        errdefer self.allocator.free(entries);
+
+        const statuses = try self.allocator.alloc(state.StatusSlot, size);
+        errdefer self.allocator.free(statuses);
+        for (statuses) |*slot| slot.* = .{};
+
+        log.* = .{
+            .ring = try state.Ring(state.OpEntry).init(entries, 1),
+            .status = try state.Ring(state.StatusSlot).init(statuses, 1),
+            .registry = state.IsolationRegistry.init(self.allocator),
+            .chains = state.ChainMap.init(self.allocator),
+        };
+    }
+
+    fn deinitLog(self: *Self, log: *state.Log) void {
+        if (log.base) |base| self.allocator.free(base.frontier);
+
+        var it = log.chains.iterator();
+        while (it.nextMut(&log.chains)) |bucket| {
+            bucket.val.members.deinit(self.allocator);
+            bucket.val.parked.deinit(self.allocator);
+        }
+        log.chains.deinit();
+        log.registry.deinit();
+
+        self.allocator.free(log.ring.slots);
+        self.allocator.free(log.status.slots);
+    }
+
+    /// One `FRAME_CAP`-byte body buffer, or `OutOfMemory` when the pool is
+    /// exhausted. The place check runs before this call, so an exhausted pool
+    /// means the ring arithmetic is out of step with the pool budget.
+    pub fn allocOpBuffer(self: *Self, consensus: *Consensus) ![]u8 {
+        _ = self;
+        if (consensus.free_len == 0) return error.OutOfMemory;
+        consensus.free_len -= 1;
+        const idx: usize = consensus.free_slots[consensus.free_len];
+        const at = idx * cluster_transport.FRAME_CAP;
+        return consensus.buffers[at..][0..cluster_transport.FRAME_CAP];
+    }
+
+    pub fn freeOpBuffer(self: *Self, consensus: *Consensus, buffer: []u8) void {
+        _ = self;
+        const base = @intFromPtr(consensus.buffers.ptr);
+        const addr = @intFromPtr(buffer.ptr);
+        std.debug.assert(addr >= base and buffer.len <= cluster_transport.FRAME_CAP);
+
+        const offset = addr - base;
+        std.debug.assert(offset % cluster_transport.FRAME_CAP == 0);
+        const idx = offset / cluster_transport.FRAME_CAP;
+        std.debug.assert(idx < consensus.free_slots.len);
+        std.debug.assert(consensus.free_len < consensus.free_slots.len);
+
+        consensus.free_slots[consensus.free_len] = @intCast(idx);
+        consensus.free_len += 1;
     }
 
     /// Applies one accepted op. The caller (the consensus driver) has already
@@ -1802,10 +1956,10 @@ pub const Controller = struct {
                 const compensator = try self.allocator.dupe(u8, create.compensator);
                 errdefer self.allocator.free(compensator);
 
-                const chunk_len = uvarintLen(create.payload.len) + create.payload.len;
+                const chunk_len = binary.uvarintLen(create.payload.len) + create.payload.len;
                 const backing = try self.allocator.alloc(u8, chunk_len);
                 errdefer self.allocator.free(backing);
-                const written = putUvarint(backing, create.payload.len) catch unreachable;
+                const written = binary.putUvarint(backing, create.payload.len) catch unreachable;
                 @memcpy(backing[written..][0..create.payload.len], create.payload);
 
                 const session = try self.allocator.create(state.Session);
@@ -1816,7 +1970,6 @@ pub const Controller = struct {
                     .upgrade_idx = id,
                     .wheel_idx = 0,
                     .state = .ExpectOp,
-                    .consensus_progress = .{},
                     .data = .{
                         .original_id = id,
                         .compensator = compensator,
@@ -1825,13 +1978,15 @@ pub const Controller = struct {
                     },
                 };
 
+                session.order_idx = try st.order.push(id);
+                errdefer st.order.remove(session.order_idx);
                 try st.sessions.put(id, session);
             },
             .append => |append| {
                 const session = st.sessions.get(append.session_id) orelse
                     return error.UnknownSession;
 
-                const chunk_len = uvarintLen(append.payload.len) + append.payload.len;
+                const chunk_len = binary.uvarintLen(append.payload.len) + append.payload.len;
                 const new_len = session.data.data.len + chunk_len;
 
                 if (new_len > session.data.data.backing.len) {
@@ -1846,7 +2001,7 @@ pub const Controller = struct {
                 }
 
                 const at = session.data.data.len;
-                const written = putUvarint(session.data.data.backing[at..], append.payload.len) catch unreachable;
+                const written = binary.putUvarint(session.data.data.backing[at..], append.payload.len) catch unreachable;
                 @memcpy(session.data.data.backing[at + written ..][0..append.payload.len], append.payload);
                 session.data.data.len = new_len;
             },
@@ -1854,10 +2009,10 @@ pub const Controller = struct {
                 const session = st.sessions.get(overwrite.session_id) orelse
                     return error.UnknownSession;
 
-                const chunk_len = uvarintLen(overwrite.payload.len) + overwrite.payload.len;
+                const chunk_len = binary.uvarintLen(overwrite.payload.len) + overwrite.payload.len;
                 const backing = try self.allocator.alloc(u8, chunk_len);
                 errdefer self.allocator.free(backing);
-                const written = putUvarint(backing, overwrite.payload.len) catch unreachable;
+                const written = binary.putUvarint(backing, overwrite.payload.len) catch unreachable;
                 @memcpy(backing[written..][0..overwrite.payload.len], overwrite.payload);
 
                 self.allocator.free(session.data.data.backing);
@@ -1865,6 +2020,7 @@ pub const Controller = struct {
             },
             .close => |close| {
                 if (st.sessions.get(close.session_id)) |session| {
+                    if (session.order_idx != 0) st.order.remove(session.order_idx);
                     _ = st.sessions.remove(close.session_id);
                     self.freeSession(session);
                 } else if (try st.replay_queue.removeSessionId(close.session_id)) |blob| {
@@ -1888,6 +2044,7 @@ pub const Controller = struct {
                 try st.replay_queue.push(blob);
 
                 // The session's content lives in the blob now.
+                if (session.order_idx != 0) st.order.remove(session.order_idx);
                 _ = st.sessions.remove(restart.session_id);
                 self.freeSession(session);
             },
@@ -1901,11 +2058,67 @@ pub const Controller = struct {
     /// same state yield the same result.
     pub fn popReplayHead(self: *Self, st: *state.IndexState) !?Reactivated {
         const blob = (try st.replay_queue.pop()) orelse return null;
+        const reactivated = try self.installReplayBlob(st, blob, st.state);
+        return reactivated;
+    }
+
+    /// The compensation apply: takes the blob of `original_id` out of the
+    /// queue and installs it under `new_id`, the slice of the applying record.
+    /// A missing blob is not a duplicate to ignore: the record was committed
+    /// exactly once, so its session must still be waiting.
+    pub fn compensateSession(
+        self: *Self,
+        st: *state.IndexState,
+        new_id: u128,
+        original_id: u128,
+    ) !?Reactivated {
+        const blob = (try st.replay_queue.removeSessionId(original_id)) orelse return null;
+        const reactivated = try self.installReplayBlob(st, blob, new_id);
+        return reactivated;
+    }
+
+    /// Parking: the first `count` sessions of `source`'s order list move into
+    /// `dest`'s replay queue with the configured compensation delay. The
+    /// session order is the order list's, and every session of one call gets
+    /// the same due time. Membership and payload are copied into the blob, so
+    /// the runtime session is freed here.
+    pub fn parkSessions(
+        self: *Self,
+        source: *state.IndexState,
+        dest: *state.IndexState,
+        count: u32,
+    ) !void {
+        const delay: u64 = @intCast(self.cfg.compensation_delay.value());
+        const retry_time = nowRealtimeNs() + delay;
+
+        var i: u32 = 0;
+        while (i < count) : (i += 1) {
+            const id = source.order.front() orelse return error.UnknownSession;
+            const session = source.sessions.get(id) orelse return error.UnknownSession;
+
+            const sd_bytes = try self.encodeSessionData(&session.data);
+            defer self.allocator.free(sd_bytes);
+
+            const blob = try self.makeReplayBlob(retry_time, session.id, sd_bytes);
+            defer self.allocator.free(blob);
+
+            try dest.replay_queue.push(blob);
+
+            if (session.order_idx != 0) source.order.remove(session.order_idx);
+            _ = source.sessions.remove(id);
+            self.freeSession(session);
+        }
+    }
+
+    /// Decodes one owned blob, creates the active session under `new_id` and
+    /// inserts it into the map and the order list. Ownership of the blob is
+    /// the caller's; this method frees it.
+    fn installReplayBlob(self: *Self, st: *state.IndexState, blob: []u8, new_id: u128) !Reactivated {
         defer self.allocator.free(blob);
 
         if (blob.len < replay_queue.BLOB_HEAD + 1) return error.CorruptInput;
 
-        const sd_len_res = try readUvarint(blob[replay_queue.BLOB_HEAD..]);
+        const sd_len_res = try binary.getUvarint(blob[replay_queue.BLOB_HEAD..]);
         const sd_len = std.math.cast(usize, sd_len_res.value) orelse return error.CorruptInput;
         const body_off = replay_queue.BLOB_HEAD + sd_len_res.len;
         if (body_off > blob.len or blob.len - body_off != sd_len) return error.CorruptInput;
@@ -1916,7 +2129,6 @@ pub const Controller = struct {
             self.allocator.free(sd.data.backing);
         }
 
-        const new_id = st.state;
         const session = try self.allocator.create(state.Session);
         errdefer self.allocator.destroy(session);
         session.* = .{
@@ -1925,19 +2137,25 @@ pub const Controller = struct {
             .upgrade_idx = new_id,
             .wheel_idx = 0,
             .state = .ExpectOp,
-            .consensus_progress = .{},
             .data = sd,
         };
 
+        session.order_idx = try st.order.push(new_id);
+        errdefer st.order.remove(session.order_idx);
         try st.sessions.put(new_id, session);
         return .{ .new_id = new_id, .session = session };
     }
 
     /// The whole-state dump. Sessions come in map iteration order; the queue
-    /// is emitted in `(retry_time, session_id)` order.
+    /// is emitted in `(retry_time, session_id)` order. After the queue the
+    /// consensus sections follow in the fixed layout of the format version:
+    /// the order list, the terminal slice, the author log's isolation
+    /// registry, its chain history, the applied horizons and the last `Base`
+    /// of every log.
     pub fn dumpIndexState(
         self: *Self,
         st: *const state.IndexState,
+        persisted: *const state.LogPersisted,
         out: *std.ArrayList(u8),
     ) !void {
         // The output rides the dump's own allocator: for a clone that is the
@@ -1949,7 +2167,7 @@ pub const Controller = struct {
         try out.appendSlice(output_allocator, &version);
 
         var count_buf: [10]u8 = undefined;
-        const count_len = try putUvarint(&count_buf, st.sessions.count());
+        const count_len = try binary.putUvarint(&count_buf, st.sessions.count());
         try out.appendSlice(output_allocator, count_buf[0..count_len]);
 
         var it = st.sessions.iterator();
@@ -1957,12 +2175,10 @@ pub const Controller = struct {
             const sd_bytes = try self.encodeSessionData(&bucket.val.data);
             defer self.allocator.free(sd_bytes);
 
-            var id_buf: [16]u8 = undefined;
-            std.mem.writeInt(u128, &id_buf, bucket.key, .little);
-            try out.appendSlice(output_allocator, &id_buf);
+            try appendU128(out, output_allocator, bucket.key);
 
             var len_buf: [10]u8 = undefined;
-            const len_len = try putUvarint(&len_buf, sd_bytes.len);
+            const len_len = try binary.putUvarint(&len_buf, sd_bytes.len);
             try out.appendSlice(output_allocator, len_buf[0..len_len]);
             try out.appendSlice(output_allocator, sd_bytes);
         }
@@ -1973,28 +2189,142 @@ pub const Controller = struct {
         std.mem.sort([]u8, handles, {}, blobLessThan);
 
         var queue_count_buf: [10]u8 = undefined;
-        const queue_count_len = try putUvarint(&queue_count_buf, handles.len);
+        const queue_count_len = try binary.putUvarint(&queue_count_buf, handles.len);
         try out.appendSlice(output_allocator, queue_count_buf[0..queue_count_len]);
         for (handles) |blob| try out.appendSlice(output_allocator, blob);
+
+        // 1. The order list, head first.
+        const order_len = try binary.putUvarint(&count_buf, st.order.len());
+        try out.appendSlice(output_allocator, count_buf[0..order_len]);
+        var order_it = st.order.iterator();
+        while (order_it.next()) |id| try appendU128(out, output_allocator, id);
+
+        // 2. The terminal slice of the initial isolation.
+        try appendU128(out, output_allocator, st.terminal);
+
+        // 3. The registry of the dumped data set's author log.
+        const registry_len = try binary.putUvarint(&count_buf, persisted.registry.len);
+        try out.appendSlice(output_allocator, count_buf[0..registry_len]);
+        for (persisted.registry) |record| {
+            var host_buf: [1]u8 = undefined;
+            _ = try binary.putScalar(&host_buf, record.host);
+            try out.appendSlice(output_allocator, &host_buf);
+
+            var epoch_buf: [4]u8 = undefined;
+            _ = try binary.putScalar(&epoch_buf, record.epoch);
+            try out.appendSlice(output_allocator, &epoch_buf);
+
+            try appendU128(out, output_allocator, record.slice);
+
+            var decided_buf: [1]u8 = undefined;
+            _ = try binary.putScalar(&decided_buf, @as(u8, @intFromBool(record.decided)));
+            try out.appendSlice(output_allocator, &decided_buf);
+        }
+
+        // 4. The chain history of the dumped data set's author log.
+        const chain_len = try binary.putUvarint(&count_buf, persisted.chains.len);
+        try out.appendSlice(output_allocator, count_buf[0..chain_len]);
+        for (persisted.chains) |chain| {
+            var key_buf: [1]u8 = undefined;
+            _ = try binary.putScalar(&key_buf, chain.key.lost_host);
+            try out.appendSlice(output_allocator, &key_buf);
+
+            var epoch_buf: [4]u8 = undefined;
+            _ = try binary.putScalar(&epoch_buf, chain.key.epoch);
+            try out.appendSlice(output_allocator, &epoch_buf);
+
+            try appendU128(out, output_allocator, chain.terminal);
+
+            var position_buf: [4]u8 = undefined;
+            _ = try binary.putScalar(&position_buf, chain.position);
+            try out.appendSlice(output_allocator, &position_buf);
+
+            var last_host_buf: [1]u8 = undefined;
+            _ = try binary.putScalar(&last_host_buf, chain.last_host);
+            try out.appendSlice(output_allocator, &last_host_buf);
+
+            try appendU128(out, output_allocator, chain.last_state);
+
+            var finished_buf: [1]u8 = undefined;
+            _ = try binary.putScalar(&finished_buf, @as(u8, @intFromBool(chain.finished)));
+            try out.appendSlice(output_allocator, &finished_buf);
+
+            const members_len = try binary.putUvarint(&count_buf, chain.members.len);
+            try out.appendSlice(output_allocator, count_buf[0..members_len]);
+            for (chain.members) |slice| try appendU128(out, output_allocator, slice);
+
+            const parked_len = try binary.putUvarint(&count_buf, chain.parked.len);
+            try out.appendSlice(output_allocator, count_buf[0..parked_len]);
+            for (chain.parked) |point| {
+                var host_buf: [1]u8 = undefined;
+                _ = try binary.putScalar(&host_buf, point.host);
+                try out.appendSlice(output_allocator, &host_buf);
+                try appendU128(out, output_allocator, point.slice);
+            }
+        }
+
+        // 5. The applied horizons, `F` entries. A clone of an all-zero vector
+        // carries no allocation, so the zeros are written here.
+        const hosts = self.cfg.wal.hosts();
+        if (st.applied.len == hosts) {
+            for (st.applied) |slice| try appendU128(out, output_allocator, slice);
+        } else {
+            var i: u32 = 0;
+            while (i < hosts) : (i += 1) try appendU128(out, output_allocator, 0);
+        }
+
+        // 6. The last `Base` of every log, the horizon map.
+        const base_len = try binary.putUvarint(&count_buf, persisted.bases.len);
+        try out.appendSlice(output_allocator, count_buf[0..base_len]);
+        for (persisted.bases) |entry| {
+            var host_buf: [1]u8 = undefined;
+            _ = try binary.putScalar(&host_buf, entry.host);
+            try out.appendSlice(output_allocator, &host_buf);
+
+            try appendU128(out, output_allocator, entry.base.slice);
+
+            const frontier_len = try binary.putUvarint(&count_buf, entry.base.frontier.len);
+            try out.appendSlice(output_allocator, count_buf[0..frontier_len]);
+            for (entry.base.frontier) |component| try appendU128(out, output_allocator, component);
+        }
     }
 
+    /// One loaded snapshot: the data set and the consensus sections that
+    /// belong to the pair that wrote it. The caller installs the consensus
+    /// part into the live logs with `installLogPersisted`.
+    pub const LoadedIndex = struct {
+        st: state.IndexState,
+        log: state.LogPersisted = .{},
+    };
+
     /// The inverse of `dumpIndexState`. Rejects unknown versions with
-    /// `error.UnsupportedVersion` and malformed bytes with
+    /// `error.UnsupportedVersion` and every malformed byte sequence with
     /// `error.CorruptInput`, including a queue section that is not in queue
-    /// order. The caller sets `st.state` afterwards from the snapshot file's
-    /// name tag.
-    pub fn loadIndexState(self: *Self, bytes: []const u8) !state.IndexState {
+    /// order and a missing tail. The caller sets `st.state` afterwards from
+    /// the snapshot file's name tag.
+    pub fn loadIndexState(self: *Self, bytes: []const u8) !LoadedIndex {
+        return self.loadIndexStateInner(bytes) catch |err| switch (err) {
+            error.UnsupportedVersion, error.OutOfMemory => err,
+            else => error.CorruptInput,
+        };
+    }
+
+    fn loadIndexStateInner(self: *Self, bytes: []const u8) !LoadedIndex {
         if (bytes.len < 2) return error.CorruptInput;
         const version = std.mem.readInt(u16, bytes[0..2], .little);
         if (version != state.SNAPSHOT_VERSION) return error.UnsupportedVersion;
 
-        var st: state.IndexState = undefined;
-        try self.initIndexState(&st);
-        errdefer self.deinitIndexState(&st);
+        var loaded: LoadedIndex = .{
+            .st = undefined,
+            .log = .{},
+        };
+        try self.initIndexState(&loaded.st);
+        errdefer self.deinitIndexState(&loaded.st);
+        errdefer self.freeLogPersisted(&loaded.log);
 
         var pos: usize = 2;
 
-        const count_res = try readUvarint(bytes[pos..]);
+        const count_res = try binary.getUvarint(bytes[pos..]);
         pos += count_res.len;
         const count = std.math.cast(usize, count_res.value) orelse return error.CorruptInput;
 
@@ -2004,7 +2334,7 @@ pub const Controller = struct {
             const id = std.mem.readInt(u128, bytes[pos..][0..16], .little);
             pos += 16;
 
-            const len_res = try readUvarint(bytes[pos..]);
+            const len_res = try binary.getUvarint(bytes[pos..]);
             pos += len_res.len;
             const sd_len = std.math.cast(usize, len_res.value) orelse return error.CorruptInput;
             if (bytes.len - pos < sd_len) return error.CorruptInput;
@@ -2016,17 +2346,16 @@ pub const Controller = struct {
             errdefer self.allocator.destroy(session);
             session.* = .{
                 .id = id,
-                .index_idx = 0,
-                .upgrade_idx = 0,
+                .index_idx = id,
+                .upgrade_idx = id,
                 .wheel_idx = 0,
                 .state = .ExpectOp,
-                .consensus_progress = .{},
                 .data = sd,
             };
-            try st.sessions.put(id, session);
+            try loaded.st.sessions.put(id, session);
         }
 
-        const queue_count_res = try readUvarint(bytes[pos..]);
+        const queue_count_res = try binary.getUvarint(bytes[pos..]);
         pos += queue_count_res.len;
         const queue_count = std.math.cast(usize, queue_count_res.value) orelse return error.CorruptInput;
 
@@ -2035,7 +2364,7 @@ pub const Controller = struct {
         while (q < queue_count) : (q += 1) {
             if (bytes.len - pos < replay_queue.BLOB_HEAD + 1) return error.CorruptInput;
 
-            const sd_len_res = try readUvarint(bytes[pos + replay_queue.BLOB_HEAD ..]);
+            const sd_len_res = try binary.getUvarint(bytes[pos + replay_queue.BLOB_HEAD ..]);
             const sd_len = std.math.cast(usize, sd_len_res.value) orelse return error.CorruptInput;
             const blob_len = replay_queue.BLOB_HEAD + sd_len_res.len + sd_len;
             if (bytes.len - pos < blob_len) return error.CorruptInput;
@@ -2047,13 +2376,200 @@ pub const Controller = struct {
                 }
             }
 
-            try st.replay_queue.push(blob);
+            try loaded.st.replay_queue.push(blob);
             previous = blob;
             pos += blob_len;
         }
 
+        // 1. The order list. Every key names a session of this set, and the
+        // list holds exactly the active sessions: a missing key or a repeat is
+        // corruption, not a session outside the list.
+        const order_res = try binary.getUvarint(bytes[pos..]);
+        pos += order_res.len;
+        const order_count = std.math.cast(usize, order_res.value) orelse return error.CorruptInput;
+        if (order_count != count) return error.CorruptInput;
+        if (!regionFits(bytes.len, pos, order_count, 16)) return error.CorruptInput;
+        i = 0;
+        while (i < order_count) : (i += 1) {
+            const id = try binary.getU128(bytes[pos..]);
+            pos += 16;
+
+            const session = loaded.st.sessions.get(id) orelse return error.CorruptInput;
+            if (session.order_idx != 0) return error.CorruptInput;
+            const idx = try loaded.st.order.push(id);
+            session.order_idx = idx;
+        }
+
+        // 2. The terminal slice.
+        loaded.st.terminal = try binary.getU128(bytes[pos..]);
+        pos += 16;
+
+        // 3. The isolation registry.
+        const registry_res = try binary.getUvarint(bytes[pos..]);
+        pos += registry_res.len;
+        const registry_count = std.math.cast(usize, registry_res.value) orelse return error.CorruptInput;
+        if (registry_count != 0) {
+            if (!regionFits(bytes.len, pos, registry_count, 22)) return error.CorruptInput;
+            const registry = try self.allocator.alloc(state.IsolationRecord, registry_count);
+            loaded.log.registry = registry;
+
+            i = 0;
+            while (i < registry_count) : (i += 1) {
+                const host = try binary.getScalar(u8, bytes[pos..]);
+                pos += 1;
+                const epoch = try binary.getScalar(u32, bytes[pos..]);
+                pos += 4;
+                const slice = try binary.getU128(bytes[pos..]);
+                pos += 16;
+                const decided = try binary.getScalar(u8, bytes[pos..]);
+                pos += 1;
+                if (decided > 1) return error.CorruptInput;
+
+                registry[i] = .{
+                    .host = host,
+                    .epoch = epoch,
+                    .slice = slice,
+                    .decided = decided != 0,
+                };
+            }
+        }
+
+        // 4. The chain history.
+        const chain_res = try binary.getUvarint(bytes[pos..]);
+        pos += chain_res.len;
+        const chain_count = std.math.cast(usize, chain_res.value) orelse return error.CorruptInput;
+        if (chain_count != 0) {
+            if (!regionFits(bytes.len, pos, chain_count, 27)) return error.CorruptInput;
+
+            var chains = try self.allocator.alloc(state.ChainPersisted, chain_count);
+            @memset(chains, .{ .key = .{ .lost_host = 0, .epoch = 0 } });
+            loaded.log.chains = chains;
+
+            i = 0;
+            while (i < chain_count) : (i += 1) {
+                const lost_host = try binary.getScalar(u8, bytes[pos..]);
+                pos += 1;
+                const epoch = try binary.getScalar(u32, bytes[pos..]);
+                pos += 4;
+                const terminal = try binary.getU128(bytes[pos..]);
+                pos += 16;
+                const position = try binary.getScalar(u32, bytes[pos..]);
+                pos += 4;
+                const last_host = try binary.getScalar(u8, bytes[pos..]);
+                pos += 1;
+                const last_state = try binary.getU128(bytes[pos..]);
+                pos += 16;
+                const finished = try binary.getScalar(u8, bytes[pos..]);
+                pos += 1;
+                if (finished > 1) return error.CorruptInput;
+
+                chains[i] = .{
+                    .key = .{ .lost_host = lost_host, .epoch = epoch },
+                    .terminal = terminal,
+                    .position = position,
+                    .last_host = last_host,
+                    .last_state = last_state,
+                    .finished = finished != 0,
+                };
+
+                const members_res = try binary.getUvarint(bytes[pos..]);
+                pos += members_res.len;
+                const members_count = std.math.cast(usize, members_res.value) orelse return error.CorruptInput;
+                if (!regionFits(bytes.len, pos, members_count, 16)) return error.CorruptInput;
+                if (members_count != 0) {
+                    const members = try self.allocator.alloc(u128, members_count);
+                    var m: usize = 0;
+                    while (m < members_count) : (m += 1) {
+                        members[m] = try binary.getU128(bytes[pos..]);
+                        pos += 16;
+                    }
+                    chains[i].members = members;
+                }
+
+                const parked_res = try binary.getUvarint(bytes[pos..]);
+                pos += parked_res.len;
+                const parked_count = std.math.cast(usize, parked_res.value) orelse return error.CorruptInput;
+                if (!regionFits(bytes.len, pos, parked_count, 17)) return error.CorruptInput;
+                if (parked_count != 0) {
+                    const parked = try self.allocator.alloc(state.ChainMember, parked_count);
+                    var p: usize = 0;
+                    while (p < parked_count) : (p += 1) {
+                        const host = try binary.getScalar(u8, bytes[pos..]);
+                        pos += 1;
+                        const slice = try binary.getU128(bytes[pos..]);
+                        pos += 16;
+                        parked[p] = .{ .host = host, .slice = slice };
+                    }
+                    chains[i].parked = parked;
+                }
+            }
+        }
+
+        // 5. The applied horizons, `F` entries.
+        const hosts = self.cfg.wal.hosts();
+        if (bytes.len - pos < hosts * 16) return error.CorruptInput;
+        std.debug.assert(loaded.st.applied.len == hosts);
+        for (loaded.st.applied) |*slice| {
+            slice.* = try binary.getU128(bytes[pos..]);
+            pos += 16;
+        }
+
+        // 6. The last `Base` of every log.
+        const base_res = try binary.getUvarint(bytes[pos..]);
+        pos += base_res.len;
+        const base_count = std.math.cast(usize, base_res.value) orelse return error.CorruptInput;
+        if (base_count > hosts) return error.CorruptInput;
+        if (base_count != 0) {
+            const bases = try self.allocator.alloc(state.BaseEntry, base_count);
+            @memset(bases, .{ .host = 0, .base = .{ .slice = 0, .frontier = &.{} } });
+            loaded.log.bases = bases;
+
+            i = 0;
+            while (i < base_count) : (i += 1) {
+                const host = try binary.getScalar(u8, bytes[pos..]);
+                pos += 1;
+                if (host >= hosts) return error.CorruptInput;
+                const slice = try binary.getU128(bytes[pos..]);
+                pos += 16;
+
+                const frontier_res = try binary.getUvarint(bytes[pos..]);
+                pos += frontier_res.len;
+                const frontier_count = std.math.cast(usize, frontier_res.value) orelse return error.CorruptInput;
+                if (frontier_count != hosts) return error.CorruptInput;
+                if (!regionFits(bytes.len, pos, frontier_count, 16)) return error.CorruptInput;
+
+                const frontier = try self.allocator.alloc(u128, frontier_count);
+                var f: usize = 0;
+                while (f < frontier_count) : (f += 1) {
+                    frontier[f] = try binary.getU128(bytes[pos..]);
+                    pos += 16;
+                }
+                bases[i] = .{ .host = host, .base = .{ .slice = slice, .frontier = frontier } };
+            }
+        }
+
         if (pos != bytes.len) return error.CorruptInput;
-        return st;
+        loaded.st.state = 0;
+        return loaded;
+    }
+
+    /// Releases the consensus sections a loaded snapshot owns.
+    pub fn freeLogPersisted(self: *Self, persisted: *state.LogPersisted) void {
+        for (persisted.bases) |entry| self.allocator.free(@constCast(entry.base.frontier));
+        if (persisted.bases.len != 0) self.allocator.free(persisted.bases);
+        for (persisted.chains) |chain| {
+            if (chain.members.len != 0) self.allocator.free(@constCast(chain.members));
+            if (chain.parked.len != 0) self.allocator.free(@constCast(chain.parked));
+        }
+        if (persisted.chains.len != 0) self.allocator.free(persisted.chains);
+        if (persisted.registry.len != 0) self.allocator.free(@constCast(persisted.registry));
+        persisted.* = .{};
+    }
+
+    /// Frees both halves of a loaded snapshot.
+    pub fn deinitLoadedIndex(self: *Self, loaded: *LoadedIndex) void {
+        self.deinitIndexState(&loaded.st);
+        self.freeLogPersisted(&loaded.log);
     }
 
     /// The snapshot seam: deep-copies the own data set into the caller's
@@ -2072,6 +2588,9 @@ pub const Controller = struct {
             .state = st.state,
             .sessions = state.SessionsMap.init(arena),
             .replay_queue = replay_queue.ReplayQueue.init(arena),
+            .order = state.OrderList.empty,
+            .applied = &.{},
+            .terminal = st.terminal,
         };
 
         var it = st.sessions.iterator();
@@ -2084,12 +2603,159 @@ pub const Controller = struct {
             try clone.sessions.put(bucket.key, session);
         }
 
+        // An empty order list and an all-zero applied vector carry no
+        // information, so an empty data set stays allocation-free here; the
+        // adopt failure paths depend on that.
+        if (st.order.len() != 0) {
+            try clone.order.init(arena, @max(4, st.order.len() + 1));
+            var order_it = st.order.iterator();
+            while (order_it.next()) |key| {
+                const idx = try clone.order.push(key);
+                if (clone.sessions.get(key)) |session| session.order_idx = idx;
+            }
+        }
+
+        if (appliedHasData(st.applied)) clone.applied = try arena.dupe(u128, st.applied);
+
         const source_allocator = st.replay_queue.allocator;
         const handles = try @constCast(&st.replay_queue).snapshotHandles();
         defer source_allocator.free(handles);
         for (handles) |blob| try clone.replay_queue.push(blob);
 
         return clone;
+    }
+
+    fn appliedHasData(applied: []const u128) bool {
+        for (applied) |slice| {
+            if (slice != 0) return true;
+        }
+        return false;
+    }
+
+    /// Deep-copies the consensus sections one pair's snapshot carries into the
+    /// caller's arena: the registry and chain history of the pair's own log
+    /// and the last `Base` of every log. The clone shares no allocation with
+    /// the live logs.
+    pub fn cloneLogPersisted(
+        self: *Self,
+        logs: []const state.Log,
+        host_idx: u8,
+        arena: std.mem.Allocator,
+    ) !state.LogPersisted {
+        _ = self;
+        if (logs.len == 0 or host_idx >= logs.len) return .{};
+        const log = &logs[host_idx];
+
+        var persisted: state.LogPersisted = .{};
+
+        if (log.registry.count() != 0) {
+            const registry = try arena.alloc(state.IsolationRecord, log.registry.count());
+            var it = log.registry.iterator();
+            var i: usize = 0;
+            while (it.next()) |bucket| : (i += 1) registry[i] = bucket.val;
+            persisted.registry = registry;
+        }
+
+        if (log.chains.count() != 0) {
+            const chains = try arena.alloc(state.ChainPersisted, log.chains.count());
+            var it = log.chains.iterator();
+            var i: usize = 0;
+            while (it.next()) |bucket| : (i += 1) {
+                const chain = bucket.val;
+                chains[i] = .{
+                    .key = bucket.key,
+                    .terminal = chain.terminal,
+                    .position = chain.position,
+                    .last_host = chain.last_host,
+                    .last_state = chain.last_state,
+                    .finished = chain.finished,
+                    .members = try arena.dupe(u128, chain.members.items),
+                    .parked = try arena.dupe(state.ChainMember, chain.parked.items),
+                };
+            }
+            persisted.chains = chains;
+        }
+
+        var base_count: usize = 0;
+        for (logs) |*other| {
+            if (other.base != null) base_count += 1;
+        }
+        if (base_count != 0) {
+            const bases = try arena.alloc(state.BaseEntry, base_count);
+            var i: usize = 0;
+            for (logs, 0..) |*other, host| {
+                const base = other.base orelse continue;
+                bases[i] = .{
+                    .host = @intCast(host),
+                    .base = .{
+                        .slice = base.slice,
+                        .frontier = try arena.dupe(u128, base.frontier),
+                    },
+                };
+                i += 1;
+            }
+            persisted.bases = bases;
+        }
+
+        return persisted;
+    }
+
+    /// Installs a loaded snapshot's consensus sections into the live logs.
+    /// The pair's own log takes the registry and the chain history; every
+    /// log named by a `Base` entry gets its horizon map. The loader's memory
+    /// stays its own: everything is copied here.
+    pub fn installLogPersisted(
+        self: *Self,
+        logs: []state.Log,
+        host_idx: u8,
+        persisted: *const state.LogPersisted,
+    ) !void {
+        if (logs.len == 0 or host_idx >= logs.len) return;
+        const log = &logs[host_idx];
+
+        for (persisted.registry) |record| {
+            if (record.host >= logs.len) return error.CorruptInput;
+            const got = try log.registry.getOrPut(.{ .host = record.host, .epoch = record.epoch });
+            got.value_ptr.* = record;
+        }
+
+        for (persisted.chains) |chain| {
+            if (chain.key.lost_host >= logs.len) return error.CorruptInput;
+            const got = try log.chains.getOrPut(chain.key);
+            if (!got.found_existing) {
+                got.value_ptr.* = .{
+                    .terminal = chain.terminal,
+                    .position = chain.position,
+                    .last_host = chain.last_host,
+                    .last_state = chain.last_state,
+                    .finished = chain.finished,
+                };
+            }
+            try got.value_ptr.members.appendSlice(self.allocator, chain.members);
+            try got.value_ptr.parked.appendSlice(self.allocator, chain.parked);
+        }
+
+        for (persisted.bases) |entry| {
+            if (entry.host >= logs.len) return error.CorruptInput;
+            if (entry.base.frontier.len != logs.len) return error.CorruptInput;
+            try self.installBase(&logs[entry.host], entry.base.slice, entry.base.frontier);
+        }
+    }
+
+    /// Replaces one log's horizon map with a copy of `frontier`.
+    pub fn installBase(
+        self: *Self,
+        log: *state.Log,
+        slice: u128,
+        frontier: []const u128,
+    ) !void {
+        if (log.base) |old| {
+            if (slice <= old.slice) return;
+        }
+        const copy = try self.allocator.dupe(u128, frontier);
+        if (log.base) |old| self.allocator.free(old.frontier);
+        log.base = .{ .slice = slice, .frontier = copy };
+        log.base_seq = slice;
     }
 
     /// Mints one snapshot procedure's job: the shell, its arena, and the two
@@ -2170,8 +2836,8 @@ pub const Controller = struct {
     /// `uvarint(compensator.len) || compensator`, `retry_count`, and
     /// `uvarint(data.len) || data`.
     pub fn encodeSessionData(self: *Self, sd: *const state.SessionData) ![]u8 {
-        const comp_len = uvarintLen(sd.compensator.len);
-        const data_len = uvarintLen(sd.data.len);
+        const comp_len = binary.uvarintLen(sd.compensator.len);
+        const data_len = binary.uvarintLen(sd.data.len);
         const total = 16 + comp_len + sd.compensator.len + 4 + data_len + sd.data.len;
 
         const buf = try self.allocator.alloc(u8, total);
@@ -2181,14 +2847,14 @@ pub const Controller = struct {
         std.mem.writeInt(u128, buf[pos..][0..16], sd.original_id, .little);
         pos += 16;
 
-        pos += putUvarint(buf[pos..], sd.compensator.len) catch unreachable;
+        pos += binary.putUvarint(buf[pos..], sd.compensator.len) catch unreachable;
         @memcpy(buf[pos..][0..sd.compensator.len], sd.compensator);
         pos += sd.compensator.len;
 
         std.mem.writeInt(u32, buf[pos..][0..4], sd.retry_count, .little);
         pos += 4;
 
-        pos += putUvarint(buf[pos..], sd.data.len) catch unreachable;
+        pos += binary.putUvarint(buf[pos..], sd.data.len) catch unreachable;
         @memcpy(buf[pos..][0..sd.data.len], sd.data.backing[0..sd.data.len]);
         pos += sd.data.len;
 
@@ -2205,7 +2871,7 @@ pub const Controller = struct {
         const original_id = std.mem.readInt(u128, bytes[pos..][0..16], .little);
         pos += 16;
 
-        const comp_res = try readUvarint(bytes[pos..]);
+        const comp_res = try binary.getUvarint(bytes[pos..]);
         pos += comp_res.len;
         const comp_len = std.math.cast(usize, comp_res.value) orelse return error.CorruptInput;
         if (bytes.len - pos < comp_len) return error.CorruptInput;
@@ -2217,7 +2883,7 @@ pub const Controller = struct {
         const retry_count = std.mem.readInt(u32, bytes[pos..][0..4], .little);
         pos += 4;
 
-        const data_res = try readUvarint(bytes[pos..]);
+        const data_res = try binary.getUvarint(bytes[pos..]);
         pos += data_res.len;
         const data_len = std.math.cast(usize, data_res.value) orelse return error.CorruptInput;
         if (bytes.len - pos < data_len) return error.CorruptInput;
@@ -2243,14 +2909,14 @@ pub const Controller = struct {
         session_id: u128,
         sd_bytes: []const u8,
     ) ![]u8 {
-        const total = replay_queue.BLOB_HEAD + uvarintLen(sd_bytes.len) + sd_bytes.len;
+        const total = replay_queue.BLOB_HEAD + binary.uvarintLen(sd_bytes.len) + sd_bytes.len;
         const blob = try self.allocator.alloc(u8, total);
         errdefer self.allocator.free(blob);
 
         std.mem.writeInt(u64, blob[replay_queue.RETRY_TIME_OFF..][0..8], retry_time, .little);
         std.mem.writeInt(u128, blob[replay_queue.SESSION_ID_OFF..][0..16], session_id, .little);
 
-        const written = putUvarint(blob[replay_queue.BLOB_HEAD..], sd_bytes.len) catch unreachable;
+        const written = binary.putUvarint(blob[replay_queue.BLOB_HEAD..], sd_bytes.len) catch unreachable;
         const body = replay_queue.BLOB_HEAD + written;
         @memcpy(blob[body..][0..sd_bytes.len], sd_bytes);
 
@@ -2268,55 +2934,6 @@ pub const Controller = struct {
     }
 };
 
-/// Writes a base-128 varint into `buf` and returns its length.
-///
-/// This is the one uvarint implementation in the tree: the index-state codecs
-/// and the WAL record framing (`src/wal.zig`) both come through it.
-pub fn putUvarint(buf: []u8, v: u64) !usize {
-    var value = v;
-    var i: usize = 0;
-    while (value >= 0x80) {
-        if (i >= buf.len) return error.BufferTooSmall;
-        buf[i] = @as(u8, @truncate(value)) | 0x80;
-        value >>= 7;
-        i += 1;
-    }
-    if (i >= buf.len) return error.BufferTooSmall;
-    buf[i] = @truncate(value);
-    return i + 1;
-}
-
-/// Reads one base-128 varint and returns its value and encoded length.
-pub fn readUvarint(buf: []const u8) !struct { value: u64, len: usize } {
-    var value: u64 = 0;
-    var shift: u32 = 0;
-    var i: usize = 0;
-
-    while (i < buf.len) : (i += 1) {
-        const byte = buf[i];
-        if (shift >= 64) return error.CorruptInput;
-
-        const bits: u64 = byte & 0x7f;
-        if (shift == 63 and bits > 1) return error.CorruptInput;
-        value |= bits << @as(u6, @intCast(shift));
-
-        if (byte & 0x80 == 0) {
-            return .{ .value = value, .len = i + 1 };
-        }
-        shift += 7;
-    }
-
-    return error.CorruptInput;
-}
-
-/// The encoded length of `v` as a base-128 varint.
-pub fn uvarintLen(v: u64) usize {
-    var value = v;
-    var len: usize = 1;
-    while (value >= 0x80) : (value >>= 7) len += 1;
-    return len;
-}
-
 /// CLOCK_REALTIME nanoseconds. The queue's due times must survive a dump and
 /// reload across a restart, so monotonic is wrong here; zigring's
 /// `monotonicNs()` is deliberately not used.
@@ -2325,6 +2942,22 @@ pub fn nowRealtimeNs() u64 {
     const res = std.os.linux.clock_gettime(.REALTIME, &ts);
     if (res != 0) return 0;
     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+/// Appends one little-endian `u128` to a dump.
+fn appendU128(out: *std.ArrayList(u8), allocator: std.mem.Allocator, value: u128) !void {
+    var buf: [16]u8 = undefined;
+    _ = try binary.putU128(&buf, value);
+    try out.appendSlice(allocator, &buf);
+}
+
+/// Whether `count` fixed-width records of `stride` bytes fit in `bytes` from
+/// `pos`. A count read from a corrupted snapshot must fail as `CorruptInput`,
+/// not overflow the span computation and trap.
+fn regionFits(bytes_len: usize, pos: usize, count: usize, stride: usize) bool {
+    if (pos > bytes_len) return false;
+    const span = std.math.mul(usize, count, stride) catch return false;
+    return bytes_len - pos >= span;
 }
 
 /// Fixed context of one working thread, handed to it at spawn time. The role
@@ -2776,21 +3409,37 @@ fn freeSessionData(sd: state.SessionData) void {
     std.testing.allocator.free(sd.data.backing);
 }
 
-test "uvarint round trips its edges" {
-    const values = [_]u64{ 0, 1, 127, 128, 255, 1 << 14, std.math.maxInt(u64) };
-    for (values) |value| {
-        var buf: [10]u8 = undefined;
-        const written = try putUvarint(&buf, value);
-        const read = try readUvarint(buf[0..written]);
-        try std.testing.expectEqual(value, read.value);
-        try std.testing.expectEqual(written, read.len);
-    }
+test "consensus memory is released by deinitConsensus" {
+    var ctx: TestController = .{};
+    try ctx.init();
+    defer ctx.deinit();
 
-    var empty: [0]u8 = .{};
-    try std.testing.expectError(error.BufferTooSmall, putUvarint(&empty, 1));
-    try std.testing.expectError(error.CorruptInput, readUvarint(&.{}));
-    const overlong: [11]u8 = @splat(0x80);
-    try std.testing.expectError(error.CorruptInput, readUvarint(&overlong));
+    var consensus = try ctx.ctrl.initConsensus(3, 4);
+    defer ctx.ctrl.deinitConsensus(&consensus);
+
+    try std.testing.expectEqual(@as(usize, 3), consensus.logs.len);
+    try std.testing.expectEqual(@as(u64, 16), consensus.logs[0].status.capacity());
+    try std.testing.expectEqual(@as(u64, 15), consensus.logs[0].status.window());
+
+    const first = try ctx.ctrl.allocOpBuffer(&consensus);
+    const second = try ctx.ctrl.allocOpBuffer(&consensus);
+    try std.testing.expectEqual(cluster_transport.FRAME_CAP, first.len);
+    try std.testing.expectEqual(cluster_transport.FRAME_CAP, second.len);
+    ctx.ctrl.freeOpBuffer(&consensus, first);
+    ctx.ctrl.freeOpBuffer(&consensus, second);
+
+    const key = state.IsolationKey{ .host = 1, .epoch = 0 };
+    try consensus.logs[0].registry.put(key, .{
+        .host = 1,
+        .epoch = 0,
+        .slice = 7,
+        .decided = true,
+    });
+
+    const chain_key = state.ChainKey{ .lost_host = 1, .epoch = 0 };
+    const chain = try consensus.logs[0].chains.getOrPut(chain_key);
+    chain.value_ptr.* = .{};
+    try chain.value_ptr.members.append(ctx.ctrl.allocator, 9);
 }
 
 test "session data codec matches the field table" {
@@ -2916,7 +3565,8 @@ test "create restart and drain preserve identity and retry count" {
     try std.testing.expectEqual(@as(u32, 7), reactivated.session.data.retry_count);
     try std.testing.expectEqual(state.Session.State.ExpectOp, reactivated.session.state);
     try std.testing.expectEqual(st.state, reactivated.session.index_idx);
-    try std.testing.expectEqual(@as(u16, 0), reactivated.session.consensus_progress.accepted);
+    try std.testing.expectEqual(@as(u32, 1), st.order.len());
+    try std.testing.expectEqual(@as(?u128, st.state), st.order.front());
     try std.testing.expectEqual(@as(usize, 1), st.sessions.count());
     try std.testing.expectEqual(@as(usize, 0), st.replay_queue.count());
 }
@@ -3040,18 +3690,18 @@ test "dump and load round trip the whole data set" {
 
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(std.testing.allocator);
-    try ctx.ctrl.dumpIndexState(&st, &out);
+    try ctx.ctrl.dumpIndexState(&st, &.{}, &out);
 
     var loaded = try ctx.ctrl.loadIndexState(out.items);
-    defer ctx.ctrl.deinitIndexState(&loaded);
+    defer ctx.ctrl.deinitLoadedIndex(&loaded);
 
-    try std.testing.expectEqual(@as(u128, 0), loaded.state);
-    try std.testing.expectEqual(st.sessions.count(), loaded.sessions.count());
-    try std.testing.expectEqual(st.replay_queue.count(), loaded.replay_queue.count());
+    try std.testing.expectEqual(@as(u128, 0), loaded.st.state);
+    try std.testing.expectEqual(st.sessions.count(), loaded.st.sessions.count());
+    try std.testing.expectEqual(st.replay_queue.count(), loaded.st.replay_queue.count());
 
     var it = st.sessions.iterator();
     while (it.next()) |bucket| {
-        const restored = loaded.sessions.get(bucket.key).?;
+        const restored = loaded.st.sessions.get(bucket.key).?;
         try std.testing.expectEqual(bucket.val.data.original_id, restored.data.original_id);
         try std.testing.expectEqualStrings(bucket.val.data.compensator, restored.data.compensator);
         try std.testing.expectEqual(bucket.val.data.retry_count, restored.data.retry_count);
@@ -3074,12 +3724,12 @@ test "an empty data set round trips and a future version is rejected" {
 
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(std.testing.allocator);
-    try ctx.ctrl.dumpIndexState(&st, &out);
+    try ctx.ctrl.dumpIndexState(&st, &.{}, &out);
 
     var loaded = try ctx.ctrl.loadIndexState(out.items);
-    defer ctx.ctrl.deinitIndexState(&loaded);
-    try std.testing.expectEqual(@as(usize, 0), loaded.sessions.count());
-    try std.testing.expectEqual(@as(usize, 0), loaded.replay_queue.count());
+    defer ctx.ctrl.deinitLoadedIndex(&loaded);
+    try std.testing.expectEqual(@as(usize, 0), loaded.st.sessions.count());
+    try std.testing.expectEqual(@as(usize, 0), loaded.st.replay_queue.count());
 
     const future = [_]u8{ 0x02, 0x00, 0x00 };
     try std.testing.expectError(error.UnsupportedVersion, ctx.ctrl.loadIndexState(&future));
@@ -3102,7 +3752,7 @@ test "the dump never contains the runtime state" {
 
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(std.testing.allocator);
-    try ctx.ctrl.dumpIndexState(&st, &out);
+    try ctx.ctrl.dumpIndexState(&st, &.{}, &out);
 
     var needle: [16]u8 = undefined;
     std.mem.writeInt(u128, &needle, st.state, .little);
@@ -3163,7 +3813,7 @@ test "cloneIndexState is a deep copy" {
 
     // The clone's dump bytes ride the arena too; the arena releases both.
     var out: std.ArrayList(u8) = .empty;
-    try ctx.ctrl.dumpIndexState(&clone, &out);
+    try ctx.ctrl.dumpIndexState(&clone, &.{}, &out);
     try std.testing.expect(out.items.len > 0);
 }
 
@@ -3235,13 +3885,13 @@ test "dump and load preserve the queue order" {
 
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(std.testing.allocator);
-    try ctx.ctrl.dumpIndexState(&st, &out);
+    try ctx.ctrl.dumpIndexState(&st, &.{}, &out);
 
     var loaded = try ctx.ctrl.loadIndexState(out.items);
-    defer ctx.ctrl.deinitIndexState(&loaded);
-    try std.testing.expectEqual(@as(usize, 2), loaded.replay_queue.count());
+    defer ctx.ctrl.deinitLoadedIndex(&loaded);
+    try std.testing.expectEqual(@as(usize, 2), loaded.st.replay_queue.count());
 
-    const head = (try loaded.replay_queue.pop()).?;
+    const head = (try loaded.st.replay_queue.pop()).?;
     defer std.testing.allocator.free(head);
     try std.testing.expectEqual(
         @as(u128, 81),
@@ -3249,6 +3899,185 @@ test "dump and load preserve the queue order" {
     );
 }
 
+test "dump and load roundtrip every new section" {
+    var ctx: TestController = .{};
+    try ctx.init();
+    defer ctx.deinit();
+
+    var st: state.IndexState = undefined;
+    try ctx.ctrl.initIndexState(&st);
+    defer ctx.ctrl.deinitIndexState(&st);
+
+    st.state = 10;
+    try ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "marker", .payload = "a" } });
+    st.state = 11;
+    try ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "marker", .payload = "b" } });
+    st.terminal = 0x55;
+    st.applied[0] = 11;
+
+    var frontier = [_]u128{11};
+    const registry = [_]state.IsolationRecord{.{
+        .host = 1,
+        .epoch = 2,
+        .slice = 0x77,
+        .decided = true,
+    }};
+    const members = [_]u128{ 20, 21 };
+    const parked = [_]state.ChainMember{.{ .host = 1, .slice = 22 }};
+    const chains = [_]state.ChainPersisted{.{
+        .key = .{ .lost_host = 1, .epoch = 2 },
+        .terminal = 0x77,
+        .position = 2,
+        .last_host = 0,
+        .last_state = 21,
+        .finished = true,
+        .members = &members,
+        .parked = &parked,
+    }};
+    const bases = [_]state.BaseEntry{.{
+        .host = 0,
+        .base = .{ .slice = 11, .frontier = &frontier },
+    }};
+    const persisted = state.LogPersisted{
+        .registry = &registry,
+        .chains = &chains,
+        .bases = &bases,
+    };
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+    try ctx.ctrl.dumpIndexState(&st, &persisted, &out);
+
+    var loaded = try ctx.ctrl.loadIndexState(out.items);
+    defer ctx.ctrl.deinitLoadedIndex(&loaded);
+
+    try std.testing.expectEqual(@as(u128, 0x55), loaded.st.terminal);
+    try std.testing.expectEqual(@as(u128, 11), loaded.st.applied[0]);
+
+    var order_it = loaded.st.order.iterator();
+    try std.testing.expectEqual(@as(?u128, 10), order_it.next());
+    try std.testing.expectEqual(@as(?u128, 11), order_it.next());
+    try std.testing.expectEqual(@as(?u128, null), order_it.next());
+    try std.testing.expectEqual(@as(u32, 1), loaded.st.sessions.get(10).?.order_idx);
+    try std.testing.expectEqual(@as(u32, 2), loaded.st.sessions.get(11).?.order_idx);
+
+    try std.testing.expectEqual(@as(usize, 1), loaded.log.registry.len);
+    try std.testing.expectEqual(@as(u8, 1), loaded.log.registry[0].host);
+    try std.testing.expectEqual(@as(u32, 2), loaded.log.registry[0].epoch);
+    try std.testing.expectEqual(@as(u128, 0x77), loaded.log.registry[0].slice);
+    try std.testing.expect(loaded.log.registry[0].decided);
+
+    try std.testing.expectEqual(@as(usize, 1), loaded.log.chains.len);
+    const chain = loaded.log.chains[0];
+    try std.testing.expectEqual(@as(u8, 1), chain.key.lost_host);
+    try std.testing.expectEqual(@as(u32, 2), chain.key.epoch);
+    try std.testing.expectEqual(@as(u128, 0x77), chain.terminal);
+    try std.testing.expectEqual(@as(u32, 2), chain.position);
+    try std.testing.expectEqual(@as(u8, 0), chain.last_host);
+    try std.testing.expectEqual(@as(u128, 21), chain.last_state);
+    try std.testing.expect(chain.finished);
+    try std.testing.expectEqualSlices(u128, &members, chain.members);
+    try std.testing.expectEqualSlices(state.ChainMember, &parked, chain.parked);
+
+    try std.testing.expectEqual(@as(usize, 1), loaded.log.bases.len);
+    try std.testing.expectEqual(@as(u8, 0), loaded.log.bases[0].host);
+    try std.testing.expectEqual(@as(u128, 11), loaded.log.bases[0].base.slice);
+    try std.testing.expectEqualSlices(u128, &frontier, loaded.log.bases[0].base.frontier);
+}
+
+test "a snapshot without the new tail is rejected as corrupt" {
+    var ctx: TestController = .{};
+    try ctx.init();
+    defer ctx.deinit();
+
+    var st: state.IndexState = undefined;
+    try ctx.ctrl.initIndexState(&st);
+    defer ctx.ctrl.deinitIndexState(&st);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+    try ctx.ctrl.dumpIndexState(&st, &.{}, &out);
+
+    // The version, the session count and the queue count are the whole old
+    // layout: a reader looking for the appended sections must refuse it.
+    try std.testing.expect(out.items.len > 4);
+    try std.testing.expectError(error.CorruptInput, ctx.ctrl.loadIndexState(out.items[0..4]));
+}
+
+test "a corrupted section count is rejected instead of overflowing" {
+    var ctx: TestController = .{};
+    try ctx.init();
+    defer ctx.deinit();
+
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+
+    var version: [2]u8 = undefined;
+    std.mem.writeInt(u16, &version, state.SNAPSHOT_VERSION, .little);
+    try bytes.appendSlice(std.testing.allocator, &version);
+
+    var buf: [10]u8 = undefined;
+    var len = try binary.putUvarint(&buf, 0); // sessions
+    try bytes.appendSlice(std.testing.allocator, buf[0..len]);
+    len = try binary.putUvarint(&buf, 0); // replay queue
+    try bytes.appendSlice(std.testing.allocator, buf[0..len]);
+    len = try binary.putUvarint(&buf, 0); // order list
+    try bytes.appendSlice(std.testing.allocator, buf[0..len]);
+
+    var terminal: [16]u8 = undefined;
+    _ = try binary.putU128(&terminal, 0);
+    try bytes.appendSlice(std.testing.allocator, &terminal);
+
+    // A count whose byte span would overflow `usize` must fail as corruption,
+    // not trap in the span check.
+    len = try binary.putUvarint(&buf, std.math.maxInt(u64));
+    try bytes.appendSlice(std.testing.allocator, buf[0..len]);
+
+    try std.testing.expectError(error.CorruptInput, ctx.ctrl.loadIndexState(bytes.items));
+}
+
+test "cloneLogPersisted and installLogPersisted roundtrip the live logs" {
+    var ctx: TestController = .{};
+    try ctx.init();
+    defer ctx.deinit();
+
+    var source = try ctx.ctrl.initConsensus(2, 4);
+    defer ctx.ctrl.deinitConsensus(&source);
+
+    const registry = try source.logs[0].registry.getOrPut(.{ .host = 1, .epoch = 2 });
+    registry.value_ptr.* = .{ .host = 1, .epoch = 2, .slice = 30, .decided = true };
+
+    const got = try source.logs[0].chains.getOrPut(.{ .lost_host = 1, .epoch = 2 });
+    got.value_ptr.* = .{ .terminal = 30, .last_host = 0, .last_state = 31 };
+    try got.value_ptr.members.append(ctx.ctrl.allocator, 31);
+    try got.value_ptr.parked.append(ctx.ctrl.allocator, .{ .host = 1, .slice = 32 });
+
+    var frontier = [_]u128{ 40, 41 };
+    try ctx.ctrl.installBase(&source.logs[1], 41, &frontier);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const clone = try ctx.ctrl.cloneLogPersisted(source.logs, 0, arena.allocator());
+
+    var dest = try ctx.ctrl.initConsensus(2, 4);
+    defer ctx.ctrl.deinitConsensus(&dest);
+    try ctx.ctrl.installLogPersisted(dest.logs, 0, &clone);
+
+    const installed = dest.logs[0].registry.get(.{ .host = 1, .epoch = 2 }).?;
+    try std.testing.expectEqual(@as(u128, 30), installed.slice);
+    try std.testing.expect(installed.decided);
+
+    const chain = dest.logs[0].chains.getPtr(.{ .lost_host = 1, .epoch = 2 }).?;
+    try std.testing.expectEqual(@as(u128, 30), chain.terminal);
+    try std.testing.expectEqual(@as(u32, 0), chain.position);
+    try std.testing.expectEqual(@as(u128, 31), chain.last_state);
+    try std.testing.expectEqualSlices(u128, &.{31}, chain.members.items);
+    try std.testing.expectEqualSlices(state.ChainMember, &.{.{ .host = 1, .slice = 32 }}, chain.parked.items);
+
+    const base = dest.logs[1].base.?;
+    try std.testing.expectEqual(@as(u128, 41), base.slice);
+    try std.testing.expectEqualSlices(u128, &frontier, base.frontier);
+}
 // ============================================================================
 // WAL seam tests
 // ============================================================================
@@ -4008,6 +4837,12 @@ test "mint renders the pinned names and the teardown releases the job" {
         .state = tag,
         .sessions = state.SessionsMap.init(job.arena.allocator()),
         .replay_queue = replay_queue.ReplayQueue.init(job.arena.allocator()),
+        .order = blk: {
+            var order: state.OrderList = undefined;
+            try order.init(job.arena.allocator(), 4);
+            break :blk order;
+        },
+        .applied = &.{},
     }, job.arena.allocator());
     job.clone = clone;
     try std.testing.expectEqual(tag, job.clone.state);
@@ -4719,6 +5554,7 @@ const watched_sources = [_]struct { name: []const u8, text: []const u8 }{
     .{ .name = "elephant.zig", .text = @embedFile("elephant.zig") },
     .{ .name = "main.zig", .text = @embedFile("main.zig") },
     .{ .name = "cluster_transport.zig", .text = @embedFile("cluster_transport.zig") },
+    .{ .name = "consensus_driver.zig", .text = @embedFile("consensus_driver.zig") },
 };
 
 /// Acquire, release and commit calls that belong to this file. Using a

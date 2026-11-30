@@ -920,12 +920,13 @@ fn readAll(fd: posix.fd_t, dst: []u8, timeout_ms: i32) !void {
     }
 }
 
-fn sendGreet(fd: posix.fd_t, host_idx: u8, index_idx: u16) !void {
+fn sendGreet(fd: posix.fd_t, host_idx: u8, index_idx: u16, ring_ops_exponent: u8) !void {
     var bytes: [cluster_transport.GREET_LEN]u8 = undefined;
     cluster_transport.encodeGreet(.{
         .version = cluster_transport.VERSION,
         .host_idx = host_idx,
         .index_idx = index_idx,
+        .ring_ops_exponent = ring_ops_exponent,
     }, &bytes);
     try writeAll(fd, &bytes, 5000);
 }
@@ -1025,7 +1026,7 @@ test "stage K: a duplicate greet while the link is up is answered host_index_squ
 
     const intruder = try connectTcp(pair.node1.bind, pair.node1.peer_port);
     defer _ = std.os.linux.close(intruder);
-    try sendGreet(intruder, 0, 0);
+    try sendGreet(intruder, 0, 0, config.canonical.ring_ops_exponent);
 
     const reply = try readReply(intruder);
     try std.testing.expectEqual(cluster_transport.Verdict.host_index_squatting, reply.verdict);
@@ -1062,7 +1063,7 @@ test "stage K: a timed-out probe promotes the candidate at absolute zero" {
 
     const live = try connectTcp(node.bind, node.peer_port);
     defer _ = std.os.linux.close(live);
-    try sendGreet(live, 0, 0);
+    try sendGreet(live, 0, 0, config.canonical.ring_ops_exponent);
     const first = try readReply(live);
     try std.testing.expectEqual(cluster_transport.Verdict.ok, first.verdict);
 
@@ -1071,7 +1072,7 @@ test "stage K: a timed-out probe promotes the candidate at absolute zero" {
 
     const candidate = try connectTcp(node.bind, node.peer_port);
     defer _ = std.os.linux.close(candidate);
-    try sendGreet(candidate, 0, 0);
+    try sendGreet(candidate, 0, 0, config.canonical.ring_ops_exponent);
 
     // The dialer's side stops reading: `SHUT_RD` acknowledges nothing to the
     // peer and sends no FIN, so the parked candidate has no receive arm and
