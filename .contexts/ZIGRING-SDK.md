@@ -1,4 +1,4 @@
-# AGENTS.md
+# AGENTS-SDK.md
 
 Public API usage guide for `zigring`. For the internals, build commands and
 maintenance conventions, see `AGENTS.md`.
@@ -35,11 +35,11 @@ exe.root_module.link_libc = true;
 Re-exported from `src/root.zig` (`file:line` is where the alias lives):
 
 | Symbol                                           | Kind              | Purpose                                                   |
-|--------------------------------------------------|-------------------|-----------------------------------------------------------|
+| ------------------------------------------------ | ----------------- | --------------------------------------------------------- |
 | `Ring`                                           | struct            | The io_uring itself: submit, complete, park.              |
 | `Factory`                                        | struct            | Thread-safe ring allocator over bounded kernel pollers.   |
 | `CQE`                                            | extern struct     | A completion; byte-for-byte layout of `io_uring_cqe`.     |
-| `TaskFlags`                                      | packed struct(u8) | Per-SQE flags (`link`, `drain`, `skip_success`, ...).      |
+| `TaskFlags`                                      | packed struct(u8) | Per-SQE flags (`link`, `drain`, `skip_success`, ...).     |
 | `BufferSizeClass`                                | enum(u16)         | Size classes for registered / provided buffers.           |
 | `BatchSQ`                                        | struct            | Batched submission window (`Ring.batchedSQ`).             |
 | `StreamSQ`                                       | struct            | Reusable submission window (`Ring.streamedSQ`).           |
@@ -119,34 +119,34 @@ Every `push*` returns an error union; `push*` on a full ring returns
 `push*` are read by the kernel **asynchronously**: they must stay valid and
 unchanged until the matching completion is consumed.
 
-| Signature                                                                | Operation              | Notes                                      |
-|--------------------------------------------------------------------------|------------------------|--------------------------------------------|
-| `pushWrite(targetFd, taskIdx, dataPtr, len, flags, rw_flags)`                 | `WRITE`                | Short writes possible; check `res`.        |
-| `pushWriteOffset(targetFd, taskIdx, fileOffset, dataPtr, len, flags, rw_flags)` | `WRITE` at `fileOffset` | Leaves the file position untouched.       |
-| `pushWritev(targetFd, taskIdx, iovecs, flags, rw_flags)`                   | `WRITEV`               | Gathers `iovecs`; short writes possible.   |
-| `pushRead(targetFd, taskIdx, dst, flags)`                                | `READ`                 | Short reads possible; check `res`.         |
-| `pushReadv(targetFd, taskIdx, iovecs, flags)`                            | `READV`                | Scatters into `iovecs`; short reads possible. |
-| `pushSend(targetFd, taskIdx, dataPtr, len, flags)`                       | `SEND`                 | Copied send.                               |
-| `pushRecv(targetFd, taskIdx, buf, flags)`                                | `RECV`                 | Caller buffer.                             |
-| `pushSendZC(targetFd, taskIdx, dataPtr, len, bufIndex, msgFlags, flags)` | `SEND_ZC`              | Two CQEs; needs `registerBuffers`.         |
-| `pushReadZC(targetFd, taskIdx, size, flags)`                             | `READ` + buffer select | Needs a registered pool.                   |
-| `pushRecvZC(targetFd, taskIdx, size, flags)`                             | `RECV` + buffer select | Needs a registered pool.                   |
-| `pushRecvMultishotZC(targetFd, taskIdx, size, flags)`                    | multishot `RECV`       | One per fd; keeps emitting CQEs.           |
-| `pushAcceptMultishot(listenFd, taskIdx, flags)`                          | multishot `ACCEPT`     | One per fd; keeps emitting CQEs.           |
-| `pushAccept(listenFd, taskIdx, flags)`                                   | `ACCEPT`               | One-shot; `res` is a new fd.               |
-| `pushOpenDir(taskIdx, baseDirFd, subPath, flags)`                        | `OPENAT` `O_PATH`      | `subPath` is NUL-terminated.               |
-| `pushOpenFile(taskIdx, dirFd, fileName, opts, flags)`                    | `OPENAT`               | `O_CLOEXEC` forced; `opts` is `linux.O`.   |
-| `pushClose(taskIdx, targetFd, flags)`                                    | `CLOSE`                | Do not use `targetFd` after pushing.       |
-| `pushRename(taskIdx, baseDirFd, oldName, newName, flags)`                | `RENAMEAT`             | Both names NUL-terminated.                 |
-| `pushListen(socketFd, taskIdx, backlog, flags)`                          | `LISTEN`               | Socket must be bound.                      |
-| `pushBindIp4(fd, user_data, ip_str, port, flags)`                        | `BIND`                 | `ip_str` parsed for you, e.g. `"0.0.0.0"`. |
-| `pushConnectIp4(fd, user_data, ip_str, port, flags)`                     | `CONNECT`              | `ip_str` parsed for you.                   |
-| `pushBindIp6(fd, user_data, ip_str, port, flags)`                        | `BIND`                 | e.g. `"::1"`, `"::"`.                      |
-| `pushConnectIp6(fd, user_data, ip_str, port, flags)`                     | `CONNECT`              | e.g. `"::1"`.                              |
-| `pushMsgRing(targetRing, taskIdx, msgResult, flags)`                     | `MSG_RING`             | Wakes another ring; no local CQE.          |
-| `pushMsgRingFd(targetRingFd, taskIdx, msgResult, flags)`                 | `MSG_RING`             | Same, but takes the target ring fd.        |
-| `pushTimeout(taskIdx, timespecPtr, flags)`                               | `TIMEOUT`              | Standalone timer.                          |
-| `pushTimeoutForOp(timespecPtr, taskIdx, flags)`                          | `LINK_TIMEOUT`         | Must share a batch with its op.            |
+| Signature                                                                       | Operation               | Notes                                         |
+| ------------------------------------------------------------------------------- | ----------------------- | --------------------------------------------- |
+| `pushWrite(targetFd, taskIdx, dataPtr, len, flags, rw_flags)`                   | `WRITE`                 | Short writes possible; check `res`.           |
+| `pushWriteOffset(targetFd, taskIdx, fileOffset, dataPtr, len, flags, rw_flags)` | `WRITE` at `fileOffset` | Leaves the file position untouched.           |
+| `pushWritev(targetFd, taskIdx, iovecs, flags, rw_flags)`                        | `WRITEV`                | Gathers `iovecs`; short writes possible.      |
+| `pushRead(targetFd, taskIdx, dst, flags)`                                       | `READ`                  | Short reads possible; check `res`.            |
+| `pushReadv(targetFd, taskIdx, iovecs, flags)`                                   | `READV`                 | Scatters into `iovecs`; short reads possible. |
+| `pushSend(targetFd, taskIdx, dataPtr, len, flags)`                              | `SEND`                  | Copied send.                                  |
+| `pushRecv(targetFd, taskIdx, buf, flags)`                                       | `RECV`                  | Caller buffer.                                |
+| `pushSendZC(targetFd, taskIdx, dataPtr, len, bufIndex, msgFlags, flags)`        | `SEND_ZC`               | Two CQEs; needs `registerBuffers`.            |
+| `pushReadZC(targetFd, taskIdx, size, flags)`                                    | `READ` + buffer select  | Needs a registered pool.                      |
+| `pushRecvZC(targetFd, taskIdx, size, flags)`                                    | `RECV` + buffer select  | Needs a registered pool.                      |
+| `pushRecvMultishotZC(targetFd, taskIdx, size, flags)`                           | multishot `RECV`        | One per fd; keeps emitting CQEs.              |
+| `pushAcceptMultishot(listenFd, taskIdx, flags)`                                 | multishot `ACCEPT`      | One per fd; keeps emitting CQEs.              |
+| `pushAccept(listenFd, taskIdx, flags)`                                          | `ACCEPT`                | One-shot; `res` is a new fd.                  |
+| `pushOpenDir(taskIdx, baseDirFd, subPath, flags)`                               | `OPENAT` `O_PATH`       | `subPath` is NUL-terminated.                  |
+| `pushOpenFile(taskIdx, dirFd, fileName, opts, flags)`                           | `OPENAT`                | `O_CLOEXEC` forced; `opts` is `linux.O`.      |
+| `pushClose(taskIdx, targetFd, flags)`                                           | `CLOSE`                 | Do not use `targetFd` after pushing.          |
+| `pushRename(taskIdx, baseDirFd, oldName, newName, flags)`                       | `RENAMEAT`              | Both names NUL-terminated.                    |
+| `pushListen(socketFd, taskIdx, backlog, flags)`                                 | `LISTEN`                | Socket must be bound.                         |
+| `pushBindIp4(fd, user_data, ip_str, port, flags)`                               | `BIND`                  | `ip_str` parsed for you, e.g. `"0.0.0.0"`.    |
+| `pushConnectIp4(fd, user_data, ip_str, port, flags)`                            | `CONNECT`               | `ip_str` parsed for you.                      |
+| `pushBindIp6(fd, user_data, ip_str, port, flags)`                               | `BIND`                  | e.g. `"::1"`, `"::"`.                         |
+| `pushConnectIp6(fd, user_data, ip_str, port, flags)`                            | `CONNECT`               | e.g. `"::1"`.                                 |
+| `pushMsgRing(targetRing, taskIdx, msgResult, flags)`                            | `MSG_RING`              | Wakes another *ring; no local CQE.            |
+| `pushMsgRingFd(targetRingFd, taskIdx, msgResult, flags)`                        | `MSG_RING`              | Same, but takes the target ring fd.           |
+| `pushTimeout(taskIdx, timespecPtr, flags)`                                      | `TIMEOUT`               | Standalone timer.                             |
+| `pushTimeoutForOp(timespecPtr, taskIdx, flags)`                                 | `LINK_TIMEOUT`          | Must share a batch with its op.               |
 
 Gotchas:
 
@@ -162,7 +162,7 @@ Gotchas:
 - **`pushTimeout`** reports expiry as success (`IORING_TIMEOUT_ETIME_SUCCESS`),
   so `res == 0`, not `-ETIME`.
 - **`pushTimeoutForOp`** guards the operation submitted immediately before it.
-  Push both in the *same* `batchedSQ` batch, otherwise the kernel rejects the
+  Push both in the _same_ `batchedSQ` batch, otherwise the kernel rejects the
   SQE with `-EINVAL`. See "Linked timeout" below.
 - **`pushMsgRing`/`pushMsgRingFd`** never produce a local completion
   (`skip_success`); the target ring sees a CQE whose `res` is `msgResult` and
@@ -399,7 +399,7 @@ pub const BufferSizeClass = enum(u16) { tiny, small, net, page, big, huge };
 ```
 
 | Class   | Bytes |
-|---------|-------|
+| ------- | ----- |
 | `tiny`  | 128   |
 | `small` | 512   |
 | `net`   | 2048  |
@@ -538,7 +538,7 @@ helper does close on that path.
 ## Error reference
 
 | Error                                                                                                                                 | Raised by                       |
-|---------------------------------------------------------------------------------------------------------------------------------------|---------------------------------|
+| ------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
 | `error.ZigRingRequiresDepthPowOf2`                                                                                                    | `Ring.init`                     |
 | `error.ZigRingSetupFailed`                                                                                                            | `Ring.init`                     |
 | `error.RegisterBuffersFailed`                                                                                                         | `Ring.registerBuffers`          |
