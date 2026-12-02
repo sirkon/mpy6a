@@ -11,12 +11,12 @@
 //! bind = "localhost"
 //! port = 7000
 //! logging = pretty { dark }
-//! front_cores = { 0 1 4..9 }
+//! index_cores = { 4 5 6 7 }
 //! ```
 //!
-//! `front_cores` and `index_cores` are `CoresMask` values: a block of cores and
-//! inclusive ranges (`{ 0 1 4..9 }`), expanded into the flat, sorted, deduped
-//! `[]const u16` exposed through `CoresMask.cores`.
+//! `index_cores` is a `CoresMask` value: a block of cores and inclusive ranges
+//! (`{ 4..7 }`), expanded into the flat, sorted, deduped `[]const u16` exposed
+//! through `CoresMask.cores`.
 //!
 //! Memory: `Config` is plain data and owns nothing it allocates. The manager
 //! holds one arena that backs `bind`, the mask core lists and a `.file`
@@ -78,11 +78,7 @@ pub const Config = struct {
     bind: []const u8 = "localhost",
     port: u16 = 60006,
 
-    /// How many front threads and how they are bound into CPU cores.
-    fronts: u16 = 2,
-    front_cores: CoresMask = .{ .cores = &.{ 2, 3 } },
-
-    /// How many index threads and core distribution as well.
+    /// How many index threads and how they are bound into CPU cores.
     indexes: u16 = 4,
     index_cores: CoresMask = .{ .cores = &.{ 4, 5, 6, 7 } },
 
@@ -104,9 +100,13 @@ pub const Config = struct {
     shutdown_timeout: Seconds = seconds(8),
     cross_task_slots: u32 = 4096,
     accept_backlog: u32 = 1024,
+
+    /// Client handoff table size. `0` means "as `accept_backlog`"; use
+    /// `pendingHandoffs` instead of reading the raw value.
+    pending_handoffs: u32 = 0,
+
     sqpoll_threads: u32 = 1,
 
-    index_inbox_capacity: u32 = 1024, // TODO: validation, must be a pow of 2.
     ring_slots_capacity: u32 = 4096, // TODO: validation, must a pow of 2.
 
     /// Consensus parameters. The ring exponent sizes the per-log operation ring
@@ -129,7 +129,16 @@ pub const Config = struct {
     /// Cluster transport parameters. Absent exactly when the WAL group spans
     /// a single host.
     cluster: ?Cluster = null,
+
+    /// Client handoff table size, resolving the `0` default to the accept
+    /// backlog. The field itself keeps the raw document value.
+    pub fn pendingHandoffs(self: Config) u32 {
+        return if (self.pending_handoffs == 0) self.accept_backlog else self.pending_handoffs;
+    }
 };
+
+/// Upper bound for the number of working threads in one process.
+pub const max_threads: u16 = 4096;
 
 /// Snapshot procedure parameters.
 ///
@@ -425,20 +434,19 @@ const ConfigParser = siggy.parser(Config);
 /// token rendered by the siggy diagnostics.
 pub const ParseError = error{
     InvalidPort,
-    InvalidFronts,
     InvalidIndexes,
     InvalidElephants,
-    InvalidCoreCount,
+    InvalidThreadCount,
     InvalidQueueDepth,
     InvalidInitTimeout,
     InvalidShutdownTimeout,
     InvalidCrossTaskSlots,
     InvalidAcceptBacklog,
+    InvalidPendingHandoffs,
     InvalidRingOpsExponent,
     InvalidBaseInterval,
     InvalidIsolationWindow,
     InvalidCompensationDelay,
-    InvalidFrontCoresMask,
     InvalidIndexCoresMask,
     InvalidLba,
     InvalidBuffers,
@@ -495,15 +503,16 @@ pub const test_cpu_count: u16 = check_cpu_cores;
 /// Scalar rules:
 ///
 /// - `port > 0`
-/// - `fronts` is a power of two and less than `cpu_cores`
-/// - `indexes` is a power of two, less than `cpu_cores` and at least `fronts`
-/// - `elephants > 0` and less than `cpu_cores`
-/// - `fronts + indexes + elephants < cpu_cores` (strictly, no equality)
+/// - `1 <= indexes <= cpu_cores`
+/// - `elephants >= 1`
+/// - `1 + indexes + elephants <= max_threads`
 /// - `queue_depth` is a power of two
 /// - `init_timeout > 0`
 /// - `shutdown_timeout > 0`
-/// - `cross_task_slots` is a power of two
+/// - `cross_task_slots` is a power of two and covers
+///   `pendingHandoffs() + handshake_slots`
 /// - `accept_backlog` is a power of two
+/// - `1 <= pendingHandoffs() <= accept_backlog`
 /// - `4 <= ring_ops_exponent <= 14`
 /// - `base_interval >= 1`
 /// - `isolation_window_ms > 0`
@@ -537,15 +546,13 @@ pub const test_cpu_count: u16 = check_cpu_cores;
 /// - `reorder_window` is a power of two in `[2, 65535]`
 /// - `1 <= inflight_frames <= reorder_window`
 /// - `handshake_slots >= 1`
-/// - `cross_task_slots >= fronts * handshake_slots`
 /// - `isolation_window_ms` is above `pulse_timeout`
 ///
-/// Rules for `front_cores` and `index_cores`:
+/// Rules for `index_cores`:
 ///
 /// - every core is less than `cpu_cores`
-/// - no core repeats inside one set
-/// - the two sets must not intersect
-/// - the expanded length of each set matches `fronts` / `indexes` respectively
+/// - no core repeats
+/// - the expanded length matches `indexes`
 pub fn Manager() type {
     comptime {
         validate(canonical, check_cpu_cores) catch |err| {
@@ -640,37 +647,39 @@ const max_config_bytes: usize = 32768;
 fn validate(config: Config, cpu_cores: u16) ParseError!void {
     if (config.port == 0) return error.InvalidPort;
 
-    if (config.fronts == 0 or
-        !std.math.isPowerOfTwo(config.fronts) or
-        config.fronts >= cpu_cores)
-    {
-        return error.InvalidFronts;
-    }
-    if (config.indexes == 0 or
-        !std.math.isPowerOfTwo(config.indexes) or
-        config.indexes >= cpu_cores or
-        config.indexes < config.fronts)
-    {
+    if (config.indexes == 0 or config.indexes > cpu_cores) {
         return error.InvalidIndexes;
     }
-    if (config.elephants == 0 or config.elephants >= cpu_cores) {
-        return error.InvalidElephants;
-    }
+    if (config.elephants == 0) return error.InvalidElephants;
 
-    const busy: u32 = @as(u32, config.fronts) + config.indexes + config.elephants;
-    if (busy >= cpu_cores) return error.InvalidCoreCount;
+    // The subjects are the front, every index and every elephant; the sum is
+    // counted wide so it is checked before anything narrows it to `u16`.
+    const subjects: u32 = 1 + @as(u32, config.indexes) + config.elephants;
+    if (subjects > max_threads) return error.InvalidThreadCount;
 
     if (config.queue_depth == 0 or !std.math.isPowerOfTwo(config.queue_depth)) {
         return error.InvalidQueueDepth;
     }
     if (config.init_timeout.value() <= 0) return error.InvalidInitTimeout;
     if (config.shutdown_timeout.value() <= 0) return error.InvalidShutdownTimeout;
-    if (config.cross_task_slots == 0 or !std.math.isPowerOfTwo(config.cross_task_slots)) {
+
+    // The pool carries every pending client handoff plus the peer handshake
+    // slots the front keeps in flight.
+    const handshakes: u32 = if (config.cluster) |cluster| cluster.handshake_slots else 0;
+    if (config.cross_task_slots == 0 or
+        !std.math.isPowerOfTwo(config.cross_task_slots) or
+        config.cross_task_slots < config.pendingHandoffs() + handshakes)
+    {
         return error.InvalidCrossTaskSlots;
     }
+
     if (config.accept_backlog == 0 or !std.math.isPowerOfTwo(config.accept_backlog)) {
         return error.InvalidAcceptBacklog;
     }
+    if (config.pendingHandoffs() > config.accept_backlog) {
+        return error.InvalidPendingHandoffs;
+    }
+
     if (config.ring_ops_exponent < 4 or config.ring_ops_exponent > 14) {
         return error.InvalidRingOpsExponent;
     }
@@ -683,21 +692,11 @@ fn validate(config: Config, cpu_cores: u16) ParseError!void {
     try validateCluster(config);
 
     try validateCores(
-        config.front_cores.cores,
-        config.fronts,
-        cpu_cores,
-        error.InvalidFrontCoresMask,
-    );
-    try validateCores(
         config.index_cores.cores,
         config.indexes,
         cpu_cores,
         error.InvalidIndexCoresMask,
     );
-
-    if (setsIntersect(config.front_cores.cores, config.index_cores.cores)) {
-        return error.InvalidIndexCoresMask;
-    }
 }
 
 /// The 1 MiB WAL block every `lba` has to divide.
@@ -739,9 +738,9 @@ fn validateSnapshots(snapshots: Snapshots) ParseError!void {
 }
 
 /// Cluster transport rules: the peer endpoint, the replication-group sized
-/// peer table, the link geometry and the handshake pool the fronts draw from.
-/// The block is present exactly when the group spans more than one host. No
-/// allocation, so it serves both the comptime check and the runtime `fromText`.
+/// peer table and the link geometry. The block is present exactly when the
+/// group spans more than one host. No allocation, so it serves both the
+/// comptime check and the runtime `fromText`.
 fn validateCluster(config: Config) ParseError!void {
     const hosts = config.wal.hosts();
     const cluster = config.cluster orelse {
@@ -784,9 +783,6 @@ fn validateCluster(config: Config) ParseError!void {
     if (config.isolation_window_ms.value() <= cluster.pulse_timeout.value()) {
         return error.InvalidIsolationWindow;
     }
-
-    const handshakes: u32 = @as(u32, config.fronts) * cluster.handshake_slots;
-    if (config.cross_task_slots < handshakes) return error.InvalidCrossTaskSlots;
 }
 
 /// Parses one peer table entry: an IPv4 literal, or `localhost` folded to the
@@ -815,16 +811,6 @@ fn validateCores(
     }
 }
 
-/// Whether two core sets share at least one core.
-fn setsIntersect(a: []const u16, b: []const u16) bool {
-    for (a) |ca| {
-        for (b) |cb| {
-            if (ca == cb) return true;
-        }
-    }
-    return false;
-}
-
 const testing = std.testing;
 const ManagerType = Manager();
 
@@ -834,10 +820,14 @@ fn silentPrinter(allocator: std.mem.Allocator, diag: *siggy.Diagnostics) anyerro
     _ = diag;
 }
 
-fn testManager() ManagerType {
-    var manager = ManagerType.init(testing.allocator, testing.io, test_cpu_count);
+fn testManagerWithCores(cpu_cores: u16) ManagerType {
+    var manager = ManagerType.init(testing.allocator, testing.io, cpu_cores);
     manager.printer = silentPrinter;
     return manager;
+}
+
+fn testManager() ManagerType {
+    return testManagerWithCores(test_cpu_count);
 }
 
 /// `wal` is a required key, so every test document carries it; prepending the
@@ -852,15 +842,12 @@ test "core masks accept blocks of cores and ranges" {
     defer manager.deinit();
 
     const text = wal_doc ++
-        \\fronts = 2
-        \\front_cores = { 0..1 }
         \\indexes = 2
-        \\index_cores = { 2, 3 }
+        \\index_cores = { 4, 5 }
     ;
     const config = try manager.fromText(text);
 
-    try testing.expectEqualSlices(u16, &.{ 0, 1 }, config.front_cores.cores);
-    try testing.expectEqualSlices(u16, &.{ 2, 3 }, config.index_cores.cores);
+    try testing.expectEqualSlices(u16, &.{ 4, 5 }, config.index_cores.cores);
 }
 
 test "core masks serialize back into a compressed core block" {
@@ -875,56 +862,192 @@ test "core masks normalize order and duplicates" {
     defer manager.deinit();
 
     const config = try manager.fromText(wal_doc ++
-        \\fronts = 2
-        \\front_cores = { 3 2 2..3 }
+        \\indexes = 2
+        \\index_cores = { 5 4 4..5 }
     );
 
-    try testing.expectEqualSlices(u16, &.{ 2, 3 }, config.front_cores.cores);
+    try testing.expectEqualSlices(u16, &.{ 4, 5 }, config.index_cores.cores);
 }
 
-test "scalar and core rules are enforced" {
+test "scalar rules are enforced" {
     var manager = testManager();
     defer manager.deinit();
 
     try testing.expectError(error.InvalidPort, manager.fromText(wal_doc ++ "port = 0"));
 
-    // fronts must be a power of two below the core count.
-    try testing.expectError(
-        error.InvalidFronts,
-        manager.fromText(wal_doc ++ "fronts = 3"),
-    );
-
     // Malformed masks are parse errors, not validation errors.
     try testing.expectError(
         error.ParseSiggy,
-        manager.fromText(wal_doc ++ "fronts = 1\nfront_cores = { 5..3 }"),
+        manager.fromText(wal_doc ++ "indexes = 2\nindex_cores = { 5..3 }"),
     );
     try testing.expectError(
         error.ParseSiggy,
-        manager.fromText(wal_doc ++ "fronts = 1\nfront_cores = { abc }"),
+        manager.fromText(wal_doc ++ "indexes = 2\nindex_cores = { abc }"),
     );
     try testing.expectError(
         error.ParseSiggy,
-        manager.fromText(wal_doc ++ "fronts = 1\nfront_cores = { 70000 }"),
+        manager.fromText(wal_doc ++ "indexes = 2\nindex_cores = { 70000 }"),
     );
 
-    // Front and index sets must not intersect. The default fronts sit on
-    // {2, 3} and the index set below includes 2.
+    // Elephants are not tied to the core count, only to the thread bound.
+    try testing.expectError(
+        error.InvalidElephants,
+        manager.fromText(wal_doc ++ "elephants = 0"),
+    );
+}
+
+test "indexes accepts three on a four-core host" {
+    var manager = testManagerWithCores(4);
+    defer manager.deinit();
+
+    const config = try manager.fromText(wal_doc ++
+        \\indexes = 3
+        \\index_cores = { 1 2 3 }
+    );
+    try testing.expectEqual(@as(u16, 3), config.indexes);
+}
+
+test "indexes accepts the whole core count" {
+    var manager = testManagerWithCores(4);
+    defer manager.deinit();
+
+    const config = try manager.fromText(wal_doc ++
+        \\indexes = 4
+        \\index_cores = { 0..3 }
+    );
+    try testing.expectEqual(@as(u16, 4), config.indexes);
+}
+
+test "indexes above the core count is refused" {
+    var manager = testManagerWithCores(4);
+    defer manager.deinit();
+
+    try testing.expectError(
+        error.InvalidIndexes,
+        manager.fromText(wal_doc ++ "indexes = 5"),
+    );
+    try testing.expectError(
+        error.InvalidIndexes,
+        manager.fromText(wal_doc ++ "indexes = 0"),
+    );
+}
+
+test "index_cores is required and matched to indexes" {
+    var manager = testManager();
+    defer manager.deinit();
+
+    // Without the key the default set is used, and it fits four indexes.
+    const defaults = try manager.fromText(wal_doc ++ "indexes = 4");
+    try testing.expectEqualSlices(u16, &.{ 4, 5, 6, 7 }, defaults.index_cores.cores);
     try testing.expectError(
         error.InvalidIndexCoresMask,
-        manager.fromText(wal_doc ++ "indexes = 2\nindex_cores = { 2 5 }"),
+        manager.fromText(wal_doc ++ "indexes = 3"),
     );
 
-    // The expanded length has to match the thread count.
+    // The expanded length has to match the index count.
     try testing.expectError(
-        error.InvalidFrontCoresMask,
-        manager.fromText(wal_doc ++ "fronts = 2\nfront_cores = { 0 }"),
+        error.InvalidIndexCoresMask,
+        manager.fromText(wal_doc ++ "indexes = 2\nindex_cores = { 4 }"),
     );
 
     // Cores must exist on the host.
     try testing.expectError(
-        error.InvalidFrontCoresMask,
-        manager.fromText(wal_doc ++ "fronts = 2\nfront_cores = { 8..9 }"),
+        error.InvalidIndexCoresMask,
+        manager.fromText(wal_doc ++ "indexes = 2\nindex_cores = { 8..9 }"),
+    );
+}
+
+test "the thread bound covers the front, indexes and elephants" {
+    var manager = testManager();
+    defer manager.deinit();
+
+    // `1 + 1 + 4094` is exactly the bound.
+    const edge = try manager.fromText(wal_doc ++
+        \\indexes = 1
+        \\index_cores = { 0 }
+        \\elephants = 4094
+    );
+    try testing.expectEqual(@as(u16, 4094), edge.elephants);
+
+    try testing.expectError(
+        error.InvalidThreadCount,
+        manager.fromText(wal_doc ++
+            \\indexes = 1
+            \\index_cores = { 0 }
+            \\elephants = 4095
+        ),
+    );
+}
+
+test "pending_handoffs defaults to accept_backlog" {
+    var manager = testManager();
+    defer manager.deinit();
+
+    const defaults = try manager.fromText(wal_doc);
+    try testing.expectEqual(@as(u32, 0), defaults.pending_handoffs);
+    try testing.expectEqual(defaults.accept_backlog, defaults.pendingHandoffs());
+
+    const tuned = try manager.fromText(wal_doc ++ "pending_handoffs = 64");
+    try testing.expectEqual(@as(u32, 64), tuned.pendingHandoffs());
+
+    const backlog = try manager.fromText(wal_doc ++ "accept_backlog = 512");
+    try testing.expectEqual(@as(u32, 512), backlog.pendingHandoffs());
+}
+
+test "pending_handoffs above accept_backlog is refused" {
+    var manager = testManager();
+    defer manager.deinit();
+
+    try testing.expectError(
+        error.InvalidPendingHandoffs,
+        manager.fromText(wal_doc ++ "pending_handoffs = 2048"),
+    );
+    try testing.expectError(
+        error.InvalidPendingHandoffs,
+        manager.fromText(wal_doc ++ "accept_backlog = 512\npending_handoffs = 1024"),
+    );
+}
+
+test "cross_task_slots must cover handoffs and handshakes" {
+    var manager = testManager();
+    defer manager.deinit();
+
+    // The pending client handoffs alone.
+    try testing.expectError(
+        error.InvalidCrossTaskSlots,
+        manager.fromText(wal_doc ++ "cross_task_slots = 64\npending_handoffs = 128"),
+    );
+    // Plus the peer handshake slots once the group spans hosts.
+    try testing.expectError(
+        error.InvalidCrossTaskSlots,
+        manager.fromText(cluster_doc ++
+            \\cluster = { peer_port = 7001 peers = { "" "10.0.0.2" "10.0.0.3" } }
+            \\pending_handoffs = 1
+            \\cross_task_slots = 64
+        ),
+    );
+}
+
+test "the removed front keys are parse errors" {
+    var manager = testManager();
+    defer manager.deinit();
+
+    try testing.expectError(error.ParseSiggy, manager.fromText(wal_doc ++ "fronts = 2"));
+    try testing.expectError(
+        error.ParseSiggy,
+        manager.fromText(wal_doc ++ "front_cores = { 2 3 }"),
+    );
+}
+
+test "a config with index_inbox_capacity is a parse error" {
+    var manager = testManager();
+    defer manager.deinit();
+
+    // The index no longer has an inbound queue, so the key that sized it is
+    // gone from the document instead of being silently accepted.
+    try testing.expectError(
+        error.ParseSiggy,
+        manager.fromText(wal_doc ++ "index_inbox_capacity = 1024"),
     );
 }
 
@@ -960,8 +1083,6 @@ test "the dev document parses" {
     const dev =
         \\bind = "localhost"
         \\port = 60006
-        \\fronts = 2
-        \\front_cores = { 2 3 }
         \\indexes = 4
         \\index_cores = { 4..7 }
         \\elephants = 1
@@ -972,8 +1093,8 @@ test "the dev document parses" {
         \\shutdown_timeout = 8s
         \\cross_task_slots = 4096
         \\accept_backlog = 1024
+        \\pending_handoffs = 256
         \\sqpoll_threads = 1
-        \\index_inbox_capacity = 1024
         \\ring_slots_capacity = 4096
         \\wal = plain { dir = "wal" buffers = 32 hosts = 1 lba = 4KiB }
         \\snapshots = { interval = 60s size_barrier = 256MiB slots = 8 registry_keep = 8 }
@@ -990,6 +1111,8 @@ test "the dev document parses" {
     try testing.expectEqual(@as(u128, 268435456), config.snapshots.size_barrier.value());
     try testing.expectEqual(@as(u32, 8), config.snapshots.slots);
     try testing.expectEqual(@as(u32, 8), config.snapshots.registry_keep);
+    try testing.expectEqual(@as(u16, 4), config.indexes);
+    try testing.expectEqual(@as(u32, 256), config.pendingHandoffs());
 }
 
 test "wal geometry defaults to the documented values" {
@@ -1254,18 +1377,18 @@ test "cluster rules are enforced" {
         manager.fromText(cluster_doc ++
             "cluster = { peer_port = 7001 peers = { \"\" \"10.0.0.2\" \"10.0.0.3\" } inflight_frames = 17 }"),
     );
-    // At least one handshake slot per front.
+    // At least one handshake slot per peer link.
     try testing.expectError(
         error.InvalidHandshakeSlots,
         manager.fromText(cluster_doc ++
             "cluster = { peer_port = 7001 peers = { \"\" \"10.0.0.2\" \"10.0.0.3\" } handshake_slots = 0 }"),
     );
-    // The cross-task pool covers every front's handshake table.
+    // The cross-task pool covers the handoff table plus the handshake slots.
     try testing.expectError(
         error.InvalidCrossTaskSlots,
         manager.fromText(cluster_doc ++
             "cluster = { peer_port = 7001 peers = { \"\" \"10.0.0.2\" \"10.0.0.3\" } }" ++
-            "\ncross_task_slots = 64"),
+            "\npending_handoffs = 1\ncross_task_slots = 64"),
     );
     // A multi-host group requires the block, a single-host one forbids it.
     try testing.expectError(
@@ -1369,6 +1492,13 @@ test "the rendered default document re-parses" {
     try testing.expect(std.mem.indexOf(u8, text, "lba = 4KiB") != null);
     try testing.expect(std.mem.indexOf(u8, text, "pool_frame_size = 512") != null);
     try testing.expect(std.mem.indexOf(u8, text, "size_barrier = 256MiB") != null);
+    // `index_cores` stays in the rendered document even though it has a
+    // default, while the removed keys are gone.
+    try testing.expect(std.mem.indexOf(u8, text, "index_cores = { 4..7 }") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "pending_handoffs = 0") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "fronts") == null);
+    try testing.expect(std.mem.indexOf(u8, text, "front_cores") == null);
+    try testing.expect(std.mem.indexOf(u8, text, "index_inbox_capacity") == null);
     // The canonical document keeps a single host, so no cluster block is
     // rendered.
     try testing.expect(std.mem.indexOf(u8, text, "cluster") == null);

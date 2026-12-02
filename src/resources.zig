@@ -2,7 +2,7 @@
 //! on, and the single entry point working threads start from.
 //!
 //! `Controller` owns everything that is not thread-local: the array of rings,
-//! the array of index inboxes, the cross-thread task slots, the ring factory,
+//! the cross-thread task slots, the ring factory,
 //! the init ring, the thread handles and every descriptor or mapping the shard
 //! holds. Descriptor ownership transitions live on `resources_handle.zig`;
 //! this file wraps them in resource methods, so logic files acquire and
@@ -27,8 +27,6 @@ const posix = std.posix;
 const binary = @import("binary.zig");
 const config = @import("config.zig");
 const zigring = @import("zigring");
-const idxinbox = @import("index_inbox.zig");
-const indexmod = @import("index.zig");
 const cross_slots = @import("cross_task_slots.zig");
 const cross_task = @import("cross_task.zig");
 const logging = @import("logging.zig");
@@ -203,11 +201,18 @@ pub const StopGuard = struct {
     signal_fd: res_handle.OwnedFd,
 };
 
+/// A value padded to a whole cache line, so neighbouring flags of one array
+/// never share a line and one index's update does not invalidate another's
+/// (designs/front-singleton-impl.md §6).
+pub fn Padded(comptime T: type) type {
+    return struct {
+        value: T align(std.atomic.cache_line),
+    };
+}
+
 /// The controller that owns all shared process resources.
 pub const Controller = struct {
     const Self = @This();
-
-    pub const IndexInbox = idxinbox.IndexInbox(indexmod.FrontMessage);
 
     allocator: std.mem.Allocator,
 
@@ -218,8 +223,13 @@ pub const Controller = struct {
     rolling_role_idx: u32 align(std.atomic.cache_line),
     /// One slot per thread, indexed exactly as the role numbering.
     rings: []RingStuff,
-    /// One inbox per index thread, indexed by the index's own inbox index.
-    inboxes: []IndexInbox,
+
+    /// One accept gate per index, indexed by the index's `inbox_idx`. Each
+    /// flag sits on its own cache line. An index opens its gate once, right
+    /// before its `INITIALIZED` report, and the gate closes for good on a soft
+    /// drain or on any transition out of `.serving`; the front reads the flags
+    /// when it routes a connection (§6).
+    accepting: []Padded(std.atomic.Value(bool)),
 
     /// Ring of the main controller thread.
     ring_factory: zigring.Factory,
@@ -294,26 +304,25 @@ pub const Controller = struct {
     /// never sets it.
     test_fail_registry_rename: bool = false,
 
-    /// Allocates the shared arrays. Rings and inboxes stay `undefined` here:
-    /// each thread publishes its own ring, and each index creates its own
-    /// inbox, during its initialization.
+    /// Allocates the shared arrays. Rings stay `undefined` here: each thread
+    /// publishes its own ring during its initialization.
     pub fn init(self: *Self, allocator: std.mem.Allocator, cfg: *const config.Config) !void {
-        const subjects: usize = @intCast(cfg.fronts + cfg.indexes + cfg.elephants);
+        const subjects: usize = 1 + @as(usize, cfg.indexes) + cfg.elephants;
 
         const rings = try allocator.alloc(RingStuff, subjects);
         errdefer allocator.free(rings);
-
-        const inboxes = try allocator.alloc(IndexInbox, cfg.indexes);
-        // Inboxes are created by their index threads; marking the slots clean
-        // keeps `deinit` safe for slots that were never initialized.
-        for (inboxes) |*inbox| inbox.initialized = false;
-        errdefer allocator.free(inboxes);
 
         const threads = try allocator.alloc(zigring.Thread, subjects);
         errdefer allocator.free(threads);
 
         const thread_ctx = try allocator.alloc(ThreadContext, subjects);
         errdefer allocator.free(thread_ctx);
+
+        // The accept gates: one closed flag per index until its thread opens
+        // it before reporting `INITIALIZED`.
+        const accepting = try allocator.alloc(Padded(std.atomic.Value(bool)), cfg.indexes);
+        errdefer allocator.free(accepting);
+        for (accepting) |*gate| gate.* = .{ .value = std.atomic.Value(bool).init(false) };
 
         // WAL geometry is pure config arithmetic; the battery itself is only
         // acquired once an index thread starts or a file is opened.
@@ -342,7 +351,7 @@ pub const Controller = struct {
             .cfg = cfg,
             .rolling_role_idx = 0,
             .rings = rings,
-            .inboxes = inboxes,
+            .accepting = accepting,
             .ring_factory = undefined,
             .init_ring = undefined,
             .cross_slots = undefined,
@@ -378,13 +387,9 @@ pub const Controller = struct {
     /// Releases the shared containers and the resources the init thread owns.
     ///
     /// Worker rings are owned by their threads and torn down there, so the
-    /// caller must have joined all working threads first. Index inboxes are
-    /// shared with the parent fronts and are released here, after every thread
-    /// has stopped; uninitialized slots are skipped. The init ring goes last
-    /// because it may be the poller master every worker ring attaches to.
+    /// caller must have joined all working threads first. The init ring goes
+    /// last because it may be the poller master every worker ring attaches to.
     pub fn deinit(self: *Self) void {
-        for (self.inboxes) |*inbox| inbox.deinit();
-
         // Live WAL writers outlive their index thread only in a failed
         // shutdown; release whichever are still registered. Their thread rings
         // are already gone, so nothing is drained here: only the descriptor is
@@ -407,8 +412,8 @@ pub const Controller = struct {
 
         self.allocator.free(self.thread_ctx);
         self.allocator.free(self.threads);
-        self.allocator.free(self.inboxes);
         self.allocator.free(self.rings);
+        self.allocator.free(self.accepting);
 
         self.compensators.deinit();
         self.cross_slots.deinit();
@@ -417,16 +422,16 @@ pub const Controller = struct {
         self.ring_factory.deinit();
     }
 
-    /// Spawns every working thread in role order, pinning fronts and indexes to
-    /// their configured cores. Elephants have no configured mask and are left
-    /// unpinned.
+    /// Spawns every working thread in role order, pinning the indexes to their
+    /// configured cores. The front and the elephants have no configured mask
+    /// and are left unpinned.
     pub fn spawnThreads(self: *Self) !void {
         const cfg = self.cfg;
 
         // The role is decided by the atomic counter inside each thread, so the
         // spawner cannot pin by slot. Every thread pins itself once it knows its
         // role; spawn order only has to match the role ranges in the counter.
-        const total: usize = @as(usize, cfg.fronts) + cfg.indexes + cfg.elephants;
+        const total: usize = 1 + @as(usize, cfg.indexes) + cfg.elephants;
         for (0..total) |i| {
             self.thread_ctx[i] = .{ .ctrl = self, .spawn_idx = @intCast(i) };
             try self.threads[i].spawn(&self.thread_ctx[i], runThread);
@@ -468,15 +473,13 @@ pub const Controller = struct {
         defer self.releaseLogger(logger);
 
         switch (role) {
-            // An index creates its LLQ and publishes it before reporting.
-            // The inbox is shared with the parent front, which may push into
-            // it until it stops, so the controller releases it after every
-            // thread has been joined; the index thread must not free it here.
+            // The battery belongs to the index threads: the first one to start
+            // acquires it for every pair, the rest find it there. The accept
+            // gate opens only once the WAL is ready and before the report, so
+            // the front never routes to an index that is not serving yet.
             .index => |r| {
-                self.initIndexInbox(r.inbox_idx, ring_idx) catch |err| fatal("index inbox initialization", ring_idx, err);
-                // The battery belongs to the index threads: the first one to
-                // start acquires it for every pair, the rest find it there.
                 self.acquireWalBattery() catch |err| fatal("WAL battery acquisition", ring_idx, err);
+                self.setAccepting(r.inbox_idx, true);
             },
             .front, .elephant => {},
         }
@@ -499,7 +502,7 @@ pub const Controller = struct {
     /// is reported but not fatal: an unpinned thread still works correctly.
     fn pinSelf(self: *Self, role: Role) void {
         const core: u16 = switch (role) {
-            .front => |r| self.cfg.front_cores.cores[r.ring_idx],
+            .front => return,
             .index => |r| self.cfg.index_cores.cores[r.inbox_idx],
             .elephant => return,
         };
@@ -1427,14 +1430,15 @@ pub const Controller = struct {
         Overflow,
     };
 
-    /// Returns the `ring_idx` this thread takes from the rolling counter. This
-    /// distribution does as follows:
+    /// Returns the `ring_idx` this thread takes from the rolling counter. The
+    /// layout is flat: ring zero is the front, the next `indexes` rings are the
+    /// indexes and the tail belongs to the elephants.
     ///
     /// ```
     /// when ring_idx {
-    ///   [0..fronts) => .front
-    ///   [fronts, fronts + indexes) => .index
-    ///   [fronts + indexes, fronts + indexes + elephants) => .elephant
+    ///   0 => .front
+    ///   [1, 1 + indexes) => .index
+    ///   [1 + indexes, 1 + indexes + elephants) => .elephant
     /// }
     /// ```
     ///
@@ -1448,7 +1452,7 @@ pub const Controller = struct {
     }
 
     fn subjectCount(self: *const Self) u16 {
-        return self.cfg.fronts + self.cfg.indexes + self.cfg.elephants;
+        return 1 + self.cfg.indexes + self.cfg.elephants;
     }
 
     /// Returns the role of the thread owning `ring_idx`. Every subject has a
@@ -1456,43 +1460,27 @@ pub const Controller = struct {
     /// spawning side and `getRingIdx` guarantee it. Public so the process
     /// thread can name its workers without reading anything back from them.
     pub fn roleOf(self: *const Self, ring_idx: u16) Role {
-        const idx = ring_idx;
-
-        const index_per_front = self.cfg.indexes / self.cfg.fronts;
-        if (idx < self.cfg.fronts) {
-            return .{
-                .front = .{
-                    .ring_idx = idx,
-                    .first_index = .{
-                        .ring_idx = idx * index_per_front + self.cfg.fronts,
-                        .inbox_idx = idx * index_per_front,
-                    },
-                    .index_count = index_per_front,
-                },
-            };
+        if (ring_idx == 0) return .{ .front = .{ .ring_idx = 0 } };
+        if (ring_idx <= self.cfg.indexes) {
+            return .{ .index = .{ .ring_idx = ring_idx, .inbox_idx = ring_idx - 1 } };
         }
-
-        var domain_idx = idx - self.cfg.fronts;
-        if (domain_idx < self.cfg.indexes) {
-            return .{
-                .index = .{
-                    .ring_idx = idx,
-                    .inbox_idx = domain_idx,
-                    .front_idx = domain_idx / index_per_front,
-                },
-            };
+        const first_elephant: u32 = 1 + self.cfg.indexes;
+        if (ring_idx < first_elephant + self.cfg.elephants) {
+            return .{ .elephant = .{ .ring_idx = ring_idx } };
         }
-
-        domain_idx -= self.cfg.indexes;
-        if (domain_idx < self.cfg.elephants) {
-            return .{
-                .elephant = .{
-                    .ring_idx = idx,
-                },
-            };
-        }
-
         unreachable;
+    }
+
+    /// Whether the index at `index_idx` takes new connections (§6). The read
+    /// takes no lock: the flag is one store away from the index thread, and a
+    /// stale `true` only routes one connection that the receiver refuses.
+    pub fn accepts(self: *const Self, index_idx: u16) bool {
+        return self.accepting[index_idx].value.load(.acquire);
+    }
+
+    /// Sets the accept gate of one index. Called by the index's own thread.
+    pub fn setAccepting(self: *Self, index_idx: u16, value: bool) void {
+        self.accepting[index_idx].value.store(value, .release);
     }
 
     /// Initializes a ring and its related stuff for a thread with the given ring index.
@@ -1743,16 +1731,6 @@ pub const Controller = struct {
         _ = self;
         _ = res_handle.close(&guard.signal_fd);
         posix.sigprocmask(posix.SIG.SETMASK, &guard.mask, null);
-    }
-
-    /// Initializes an input inbox for the given index thread. The producer ring
-    /// is attached later by the owning front, after the startup barrier.
-    pub fn initIndexInbox(self: *Self, inbox_idx: u32, ring_idx: u32) !void {
-        try self.inboxes[inbox_idx].init(
-            self.allocator,
-            self.cfg.index_inbox_capacity,
-            &self.rings[ring_idx].ring,
-        );
     }
 
     // ========================================================================
@@ -2823,7 +2801,7 @@ pub const Controller = struct {
     /// (§2.1). With one elephant there is no choice.
     pub fn nextElephantRing(self: *Self) u16 {
         std.debug.assert(self.cfg.elephants > 0);
-        const first: u32 = @as(u32, self.cfg.fronts) + self.cfg.indexes;
+        const first: u32 = 1 + self.cfg.indexes;
         const cursor = self.elephant_cursor.fetchAdd(1, .monotonic);
         return @intCast(first + cursor % self.cfg.elephants);
     }
@@ -2972,22 +2950,17 @@ pub const ThreadContext = struct {
 
 /// Thread role description.
 pub const Role = union(enum) {
-    /// Ring and inbox index of one index thread. Rings for indexes go right
-    /// after the rings for fronts, and inboxes exist for index threads only.
-    pub const IndexIdx = struct {
-        ring_idx: u16,
-        inbox_idx: u16,
-    };
-
+    /// The single front, always at ring zero.
     front: struct {
         ring_idx: u16,
-        first_index: Role.IndexIdx,
-        index_count: u16,
     },
+    /// One index thread. `inbox_idx` is its protocol number, not its array
+    /// position: it is the `index_idx` of `PeerLink`, the WAL batch key and
+    /// the `IndexState` slot. It equals `ring_idx - 1`, but receivers match on
+    /// this field.
     index: struct {
         ring_idx: u16,
         inbox_idx: u16,
-        front_idx: u16,
     },
     elephant: struct {
         ring_idx: u16,
@@ -3032,6 +3005,29 @@ pub const RingStuff = struct {
         self.ring.deinit();
         self.ready = false;
     }
+
+    /// Submits what a direct `pushMsgRing*` left in the queue and wakes the
+    /// poller.
+    ///
+    /// A direct push enters the kernel only when the SQ was empty; with entries
+    /// still in flight the new SQE waits for the poller, which may already be
+    /// asleep. A thread whose next move is `return` - every shutdown report is
+    /// such a thread - would then exit with its message unsent. Publishing the
+    /// live tail again through a batch and committing it is the wakeup those
+    /// pushes miss.
+    pub fn submitPending(self: *Self) void {
+        const ring = &self.ring;
+        while (true) {
+            const head = @atomicLoad(u32, ring.sq_head, .acquire);
+            if (ring.sq_tail.* == head) return;
+
+            var batch = ring.batchedSQ() orelse {
+                std.atomic.spinLoopHint();
+                continue;
+            };
+            batch.commit() catch return;
+        }
+    }
 };
 
 /// Logger and its buffer pool.
@@ -3049,10 +3045,12 @@ pub const LoggerStuff = struct {
     }
 };
 
-test "role distribution" {
+/// The minimal config the layout tests need: a controller that allocates the
+/// shared arrays without spawning anything or touching the disk.
+fn layoutFixture() config.Config {
     var cfg: config.Config = undefined;
-    cfg.fronts = 2;
-    cfg.indexes = 4;
+    // The key still parses until P0b, but no layout arithmetic reads it.
+    cfg.indexes = 3;
     cfg.elephants = 1;
     cfg.queue_depth = 64;
     cfg.cross_task_slots = 16;
@@ -3066,81 +3064,103 @@ test "role distribution" {
         .pool_capacity = 64,
         .pool_frame_size = config.bytes(1024),
     };
+    return cfg;
+}
 
+test "role layout covers every ring index" {
+    var cfg = layoutFixture();
     var ctrl: Controller = undefined;
     try ctrl.init(std.testing.allocator, &cfg);
     defer ctrl.deinit();
 
-    const expected = [_]Role{
-        .{
-            .front = .{
-                .ring_idx = 0,
-                .first_index = Role.IndexIdx{
-                    .ring_idx = 2,
-                    .inbox_idx = 0,
-                },
-                .index_count = 2,
-            },
-        },
-        .{
-            .front = .{
-                .ring_idx = 1,
-                .first_index = Role.IndexIdx{
-                    .ring_idx = 4,
-                    .inbox_idx = 2,
-                },
-                .index_count = 2,
-            },
-        },
-        .{
-            .index = .{
-                .ring_idx = 2,
-                .inbox_idx = 0,
-                .front_idx = 0,
-            },
-        },
-        .{
-            .index = .{
-                .ring_idx = 3,
-                .inbox_idx = 1,
-                .front_idx = 0,
-            },
-        },
-        .{
-            .index = .{
-                .ring_idx = 4,
-                .inbox_idx = 2,
-                .front_idx = 1,
-            },
-        },
-        .{
-            .index = .{
-                .ring_idx = 5,
-                .inbox_idx = 3,
-                .front_idx = 1,
-            },
-        },
-        .{
-            .elephant = .{
-                .ring_idx = 6,
-            },
-        },
-    };
+    // Three indexes are not a power of two; the layout does not care.
+    try std.testing.expectEqual(@as(u16, 5), ctrl.subjectCount());
 
-    for (expected, 0..) |want, i| {
-        const ring_idx = try ctrl.getRingIdx();
-        try std.testing.expectEqual(@as(u16, @intCast(i)), ring_idx);
-        const role = ctrl.roleOf(ring_idx);
-        try std.testing.expectEqual(want, role);
-        try std.testing.expectEqual(ring_idx, role.ringIdx());
+    // Ring zero is the front.
+    {
+        const role = ctrl.roleOf(0);
+        try std.testing.expectEqualStrings("front", role.name());
+        try std.testing.expectEqual(@as(u16, 0), role.ringIdx());
+        try std.testing.expectEqual(@as(u16, 0), role.front.ring_idx);
     }
 
+    // `1..indexes` are the indexes, in `inbox_idx` order.
+    var k: u16 = 0;
+    while (k < cfg.indexes) : (k += 1) {
+        const ring_idx: u16 = 1 + k;
+        const role = ctrl.roleOf(ring_idx);
+        try std.testing.expectEqualStrings("index", role.name());
+        try std.testing.expectEqual(ring_idx, role.ringIdx());
+        try std.testing.expectEqual(k, role.index.inbox_idx);
+    }
+
+    // The tail is the elephant.
+    {
+        const role = ctrl.roleOf(1 + cfg.indexes);
+        try std.testing.expectEqualStrings("elephant", role.name());
+        try std.testing.expectEqual(@as(u16, 4), role.ringIdx());
+    }
+
+    // `getRingIdx` walks exactly the same set, once.
+    var i: u16 = 0;
+    while (i < ctrl.subjectCount()) : (i += 1) {
+        try std.testing.expectEqual(i, try ctrl.getRingIdx());
+    }
+}
+
+test "the front is ring zero" {
+    var cfg = layoutFixture();
+    var ctrl: Controller = undefined;
+    try ctrl.init(std.testing.allocator, &cfg);
+    defer ctrl.deinit();
+
+    try std.testing.expectEqual(@as(u16, 0), try ctrl.getRingIdx());
+    const role = ctrl.roleOf(0);
+    try std.testing.expectEqualStrings("front", role.name());
+    try std.testing.expectEqual(@as(u16, 0), role.ringIdx());
+}
+
+test "getRingIdx overflows past the subject count" {
+    var cfg = layoutFixture();
+    var ctrl: Controller = undefined;
+    try ctrl.init(std.testing.allocator, &cfg);
+    defer ctrl.deinit();
+
+    var i: u16 = 0;
+    while (i < ctrl.subjectCount()) : (i += 1) _ = try ctrl.getRingIdx();
     try std.testing.expectError(error.Overflow, ctrl.getRingIdx());
+}
+
+test "the accept gate is one closed flag per index" {
+    var cfg = layoutFixture();
+    var ctrl: Controller = undefined;
+    try ctrl.init(std.testing.allocator, &cfg);
+    defer ctrl.deinit();
+
+    // One flag per index, each padded to a whole cache line.
+    try std.testing.expectEqual(@as(usize, cfg.indexes), ctrl.accepting.len);
+    try std.testing.expectEqual(
+        @as(usize, std.atomic.cache_line),
+        @sizeOf(Padded(std.atomic.Value(bool))),
+    );
+    for (ctrl.accepting) |*gate| {
+        try std.testing.expectEqual(@as(usize, 0), @intFromPtr(gate) % std.atomic.cache_line);
+    }
+
+    // The gate is closed until an index opens it, and the flags are
+    // independent: opening one changes no other index.
+    for (ctrl.accepting) |*gate| try std.testing.expect(!gate.value.load(.acquire));
+    ctrl.setAccepting(1, true);
+    try std.testing.expect(!ctrl.accepts(0));
+    try std.testing.expect(ctrl.accepts(1));
+    try std.testing.expect(!ctrl.accepts(2));
+
+    ctrl.setAccepting(1, false);
+    try std.testing.expect(!ctrl.accepts(1));
 }
 
 test "roles map to the shared arrays" {
     var cfg: config.Config = undefined;
-    cfg.fronts = 1;
     cfg.indexes = 2;
     cfg.elephants = 1;
     cfg.queue_depth = 64;
@@ -3150,7 +3170,6 @@ test "roles map to the shared arrays" {
     cfg.cluster = null;
     cfg.snapshots = .{};
     cfg.ring_slots_capacity = 4096;
-    cfg.index_inbox_capacity = 8;
     cfg.logging = .{
         .method = .{ .json = {} },
         .pool_capacity = 64,
@@ -3164,18 +3183,21 @@ test "roles map to the shared arrays" {
     const front_idx = try ctrl.getRingIdx();
     const front = ctrl.roleOf(front_idx);
     try std.testing.expectEqualStrings("front", front.name());
-    try std.testing.expectEqual(@as(u16, 2), front.front.index_count);
-    try std.testing.expectEqual(@as(u16, 1), front.front.first_index.ring_idx);
+    try std.testing.expectEqual(@as(u16, 0), front_idx);
+    try std.testing.expectEqual(@as(u16, 0), front.ringIdx());
 
     const index_idx = try ctrl.getRingIdx();
     const index = ctrl.roleOf(index_idx);
     try std.testing.expectEqual(@as(u16, 1), index.index.ring_idx);
     try std.testing.expectEqual(@as(u16, 0), index.index.inbox_idx);
+    try std.testing.expectEqual(@as(u16, 1), index.ringIdx());
+    try std.testing.expectEqual(@as(usize, 4), ctrl.rings.len);
 
     const second_index_idx = try ctrl.getRingIdx();
     const second_index = ctrl.roleOf(second_index_idx);
     try std.testing.expectEqualStrings("index", second_index.name());
     try std.testing.expectEqual(@as(u16, 2), second_index.ringIdx());
+    try std.testing.expectEqual(@as(u16, 1), second_index.index.inbox_idx);
 
     const elephant_idx = try ctrl.getRingIdx();
     const elephant = ctrl.roleOf(elephant_idx);
@@ -3185,7 +3207,6 @@ test "roles map to the shared arrays" {
 
 test "the derived role addresses the thread's own slot" {
     var cfg: config.Config = undefined;
-    cfg.fronts = 1;
     cfg.indexes = 2;
     cfg.elephants = 1;
     cfg.queue_depth = 64;
@@ -3195,7 +3216,6 @@ test "the derived role addresses the thread's own slot" {
     cfg.cluster = null;
     cfg.snapshots = .{};
     cfg.ring_slots_capacity = 4096;
-    cfg.index_inbox_capacity = 8;
     cfg.logging = .{
         .method = .{ .json = {} },
         .pool_capacity = 64,
@@ -3223,14 +3243,12 @@ test "the derived role addresses the thread's own slot" {
 /// out in production and these tests only exercise the shapes.
 fn clusterFixture(hosts: u32, own: u16, peers: []const []const u8) config.Config {
     return .{
-        .fronts = 1,
         .indexes = 1,
         .elephants = 1,
         .queue_depth = 64,
         .cross_task_slots = 64,
         .sqpoll_threads = 1,
         .ring_slots_capacity = 4096,
-        .index_inbox_capacity = 8,
         .host_index = own,
         .wal = .{ .plain = .{ .dir = "wal", .hosts = hosts } },
         .snapshots = .{},
@@ -3380,14 +3398,12 @@ const TestController = struct {
 
     fn init(self: *TestController) !void {
         self.cfg = .{
-            .fronts = 1,
             .indexes = 1,
             .elephants = 1,
             .queue_depth = 64,
             .cross_task_slots = 8,
             .sqpoll_threads = 1,
             .ring_slots_capacity = 4096,
-            .index_inbox_capacity = 8,
             .wal = .{ .plain = .{ .dir = "wal" } },
             .logging = .{
                 .method = .{ .json = {} },
@@ -4098,14 +4114,12 @@ const WalFixture = struct {
             .{self.tmp.sub_path[0..]},
         );
         self.cfg = .{
-            .fronts = 1,
             .indexes = 2,
             .elephants = 1,
             .queue_depth = 64,
             .cross_task_slots = 8,
             .sqpoll_threads = 1,
             .ring_slots_capacity = 4096,
-            .index_inbox_capacity = 8,
             .wal = .{ .plain = .{ .dir = self.dir, .buffers = 4, .lba = config.kib(1) } },
             .logging = .{
                 .method = .{ .json = {} },
@@ -4317,14 +4331,12 @@ test "a pmem reopen maps the device and walks the chain the crash left" {
     defer allocator.free(device);
 
     var cfg: config.Config = .{
-        .fronts = 1,
         .indexes = 2,
         .elephants = 1,
         .queue_depth = 64,
         .cross_task_slots = 8,
         .sqpoll_threads = 1,
         .ring_slots_capacity = 4096,
-        .index_inbox_capacity = 8,
         .wal = .{ .pmem = .{ .dir = dir, .device = device, .buffers = 4, .lba = config.kib(4) } },
         .logging = .{
             .method = .{ .json = {} },
@@ -4423,14 +4435,12 @@ const RegistryFixture = struct {
             .{self.tmp.sub_path[0..]},
         );
         self.cfg = .{
-            .fronts = 1,
             .indexes = 2,
             .elephants = 1,
             .queue_depth = 64,
             .cross_task_slots = 8,
             .sqpoll_threads = 1,
             .ring_slots_capacity = 4096,
-            .index_inbox_capacity = 8,
             .wal = .{ .plain = .{ .dir = self.dir, .buffers = 4, .hosts = hosts, .lba = config.kib(1) } },
             .snapshots = .{ .registry_keep = keep },
             .logging = .{
@@ -4850,7 +4860,6 @@ test "mint renders the pinned names and the teardown releases the job" {
 
 test "nextElephantRing round-robins over the elephant rings" {
     var cfg: config.Config = undefined;
-    cfg.fronts = 1;
     cfg.indexes = 2;
     cfg.elephants = 3;
     cfg.queue_depth = 64;
@@ -4860,7 +4869,6 @@ test "nextElephantRing round-robins over the elephant rings" {
     cfg.cluster = null;
     cfg.snapshots = .{};
     cfg.ring_slots_capacity = 4096;
-    cfg.index_inbox_capacity = 8;
     cfg.logging = .{
         .method = .{ .json = {} },
         .pool_capacity = 64,
@@ -4871,8 +4879,9 @@ test "nextElephantRing round-robins over the elephant rings" {
     try ctrl.init(std.testing.allocator, &cfg);
     defer ctrl.deinit();
 
-    // Elephants occupy the tail of the ring layout, after fronts and indexes.
-    const first: u16 = cfg.fronts + cfg.indexes;
+    // Elephants occupy the tail of the ring layout, after the front and the
+    // indexes.
+    const first: u16 = 1 + cfg.indexes;
     for (0..2) |_| {
         for (0..cfg.elephants) |i| {
             try std.testing.expectEqual(first + @as(u16, @intCast(i)), ctrl.nextElephantRing());
@@ -5010,14 +5019,12 @@ const PmemFixture = struct {
         errdefer allocator.free(self.device);
 
         self.cfg = .{
-            .fronts = 1,
             .indexes = 1,
             .elephants = 1,
             .queue_depth = 64,
             .cross_task_slots = 8,
             .sqpoll_threads = 1,
             .ring_slots_capacity = 4096,
-            .index_inbox_capacity = 8,
             .wal = .{ .pmem = .{
                 .dir = self.dir,
                 .device = self.device,

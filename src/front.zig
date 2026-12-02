@@ -1,9 +1,9 @@
-//! Front thread: accepts client connections and routes them to its indexes.
+//! Front thread: accepts client connections and hands them to the indexes.
 //!
-//! A front owns one io_uring ring and is the only producer for the inboxes of
-//! its indexes. Its phase A is handled by `resources.Controller.runThread`; this
-//! file implements the reaction to `START_WORK`, the input loop and the
-//! shutdown choreography from docs/startup-en-reworked.md.
+//! A front owns one io_uring ring; it never reads or writes a connection's
+//! data. Its phase A is handled by `resources.Controller.runThread`; this file
+//! implements the reaction to `START_WORK`, the input loop and the shutdown
+//! choreography from docs/startup-en-reworked.md.
 
 const std = @import("std");
 const posix = std.posix;
@@ -12,17 +12,10 @@ const zigring = @import("zigring");
 const resources = @import("resources.zig");
 const res_handle = @import("resources_handle.zig");
 const messages = @import("messages.zig");
-const indexmod = @import("index.zig");
 const logging = @import("logging.zig");
 const cluster_transport = @import("cluster_transport.zig");
 const cross_task = @import("cross_task.zig");
-
-/// Upper bound of indexes a single front may own. The config admits at most
-/// one thread per CPU core, so this is comfortably above any legal value.
-const max_indexes_per_front = 64;
-
-/// How often the shutdown deadline is policed.
-const tick_ns: u64 = 500 * std.time.ns_per_ms;
+const config = @import("config.zig");
 
 /// State a front keeps across its service loop.
 const Ctx = struct {
@@ -49,25 +42,14 @@ const Ctx = struct {
     /// `cluster.handshake_slots`, empty for a dark transport. Released only
     /// after every completion it armed has been consumed.
     handshakes: []PeerHandshake = &.{},
-    /// Every child index has drained; only the handshake cancellations are
-    /// still in flight before the front may report.
-    stopping: bool = false,
+    /// The client-hand-off table, one entry per `cfg.pendingHandoffs()`. An
+    /// entry holds an accepted descriptor until an index adopts it.
+    handoffs: []ClientHandoff = &.{},
     round_robin: u16 = 0,
     draining: bool = false,
-    shutdown_start_ns: u64 = 0,
-    ticks: u32 = 0,
-    escalated: bool = false,
-    drained: [max_indexes_per_front]bool = @splat(false),
-    // The kernel reads the tick interval asynchronously, so the spec lives in
-    // the ring's own storage, which outlives this loop frame.
-    tick_spec: *linux.kernel_timespec,
 
     fn front(self: *const Ctx) @TypeOf(self.role.front) {
         return self.role.front;
-    }
-
-    fn ownInbox(self: *Ctx, k: u16) *indexmod.Inbox {
-        return &self.ctrl.inboxes[self.front().first_index.inbox_idx + k];
     }
 };
 
@@ -123,6 +105,20 @@ const PeerHandshake = struct {
     }
 };
 
+/// One slot of the front's client-hand-off table (§4).
+///
+/// `posting` owns the descriptor and, once the pool has given one, the
+/// cross-task slot carrying its payload. Only a `free` entry takes a new
+/// connection, so the table is also the front's accept budget.
+const ClientHandoff = struct {
+    const State = enum { free, posting };
+
+    state: State = .free,
+    fd: res_handle.SocketHandle = .{},
+    index_idx: u16 = 0,
+    post_slot: ?u32 = null,
+};
+
 /// Runs the front thread to completion. `role` is the role the thread derived
 /// from its `ring_idx` before reporting `INITIALIZED`.
 pub fn run(ctrl: *resources.Controller, role: resources.Role, logger: *resources.LoggerStuff) void {
@@ -132,15 +128,19 @@ pub fn run(ctrl: *resources.Controller, role: resources.Role, logger: *resources
         .role = role,
         .ring = &ctrl.rings[front.ring_idx],
         .log = &logger.logger,
-        .tick_spec = &ctrl.rings[front.ring_idx].tick_spec,
     };
-    ctx.tick_spec.* = .{ .sec = 0, .nsec = tick_ns };
 
-    ctx.log.info("front started", .{ .ring_idx = front.ring_idx, .index_count = front.index_count });
-    if (front.index_count > max_indexes_per_front) {
-        ctx.log.err("too many indexes per front", .{ .count = front.index_count });
+    // The hand-off table is the front's accept budget: `pending_handoffs`
+    // entries, allocated once, released only once the loop is gone.
+    const handoffs = ctrl.allocator.alloc(ClientHandoff, ctrl.cfg.pendingHandoffs()) catch |err| {
+        ctx.log.err("could not allocate the client handoff table", .{ .err = @errorName(err) });
         std.process.exit(1);
-    }
+    };
+    for (handoffs) |*entry| entry.* = .{};
+    ctx.handoffs = handoffs;
+    defer ctrl.allocator.free(handoffs);
+
+    ctx.log.info("front started", .{ .ring_idx = front.ring_idx });
 
     // The handshake table exists exactly when the peer listener does. Its
     // buffers and specs live until every completion armed against them has
@@ -160,12 +160,18 @@ pub fn run(ctrl: *resources.Controller, role: resources.Role, logger: *resources
         // A refused cancel or a refused hand-over post never parks: its SQ has
         // room again once the poller drains it, and nothing else may wake us.
         requestHandshakeCancels(&ctx);
-        if (ctx.stopping and handshakesQuiescent(&ctx)) {
+        // The front reports on its own account: the children report to the
+        // process directly, so the handshake cancellations are the only thing
+        // it still waits for.
+        if (readyToReport(&ctx)) {
             reportDone(&ctx);
             return;
         }
-        if (!ctx.draining) retryPosts(&ctx);
-        if (hasPendingPost(&ctx) or hasUnsentCancel(&ctx)) {
+        if (!ctx.draining) {
+            retryPosts(&ctx);
+            retryHandoffs(&ctx);
+        }
+        if (hasPendingPost(&ctx) or hasPendingHandoff(&ctx) or hasUnsentCancel(&ctx)) {
             std.atomic.spinLoopHint();
             continue;
         }
@@ -178,10 +184,6 @@ fn handleCqe(ctx: *Ctx, cqe: zigring.CQE) void {
     const task_idx = cqe.taskIdx();
 
     if (task_idx == messages.StartWorkIdx) {
-        // The barrier guarantees that every index has published its inbox, so
-        // it is now legal to attach this front as the producer ring.
-        var k: u16 = 0;
-        while (k < ctx.front().index_count) : (k += 1) ctx.ownInbox(k).setFrontRing(&ctx.ring.ring);
         ctx.listen_fd = @intCast(cqe.res);
         // The design assumes single delivery; this guard is the defensive
         // idempotency check for a duplicate broadcast.
@@ -204,20 +206,10 @@ fn handleCqe(ctx: *Ctx, cqe: zigring.CQE) void {
     }
 
     if (task_idx == messages.ShutdownDemandIdx) {
-        // The demand is payload-less: the trigger itself is the message.
+        // Soft and hard are one action for the front: it refuses new work and
+        // reports. `res` is read by the indexes, which stop differently; a
+        // repeated demand is cut by `ctx.draining`.
         beginShutdown(ctx);
-        return;
-    }
-
-    if (task_idx == messages.ShutdownTickIdx) {
-        if (!ctx.draining) return;
-        ctx.ticks += 1;
-        const elapsed = zigring.monotonicNs() - ctx.shutdown_start_ns;
-        const deadline: u64 = @intCast(ctx.ctrl.cfg.shutdown_timeout.value());
-        if (elapsed >= deadline and !ctx.escalated) {
-            ctx.escalated = true;
-            escalateShutdown(ctx);
-        }
         return;
     }
 
@@ -234,18 +226,6 @@ fn handleCqe(ctx: *Ctx, cqe: zigring.CQE) void {
                 .slot = slot_idx,
             }),
         }
-        return;
-    }
-
-    if (task_idx == messages.IndexDrainedIdx) {
-        // `res` is the index's ring index, the index's slot in the shared ring
-        // array; k is its position among our children, so translate it.
-        const ring_idx: u16 = @intCast(cqe.res);
-        const k = ring_idx - ctx.front().first_index.ring_idx;
-        if (k < ctx.front().index_count) ctx.drained[k] = true;
-        // The report itself waits for the handshake cancellations of E4; the
-        // loop reports once the table is quiet.
-        if (allDrained(ctx)) ctx.stopping = true;
         return;
     }
 
@@ -593,6 +573,14 @@ fn onGreetComplete(ctx: *Ctx, entry_idx: u32) void {
             beginReject(ctx, entry_idx, verdict);
         },
         .route => |route| {
+            // The accept gate is read before the entry posts: refusing here is
+            // cheaper than handing a socket to an index that would close it.
+            if (!ctx.ctrl.accepts(route.index_idx)) {
+                entry.state = .replying;
+                cancelDeadline(ctx, entry);
+                beginReject(ctx, entry_idx, .not_accepting);
+                return;
+            }
             entry.host_idx = route.host_idx;
             entry.index_idx = route.index_idx;
             entry.ring_ops_exponent = route.ring_ops_exponent;
@@ -706,7 +694,7 @@ fn tryPost(ctx: *Ctx, entry_idx: u32) void {
         entry.post_slot = slot_idx;
     }
 
-    const target_ring: u16 = ctx.ctrl.cfg.fronts + entry.index_idx;
+    const target_ring: u16 = 1 + entry.index_idx;
     ctx.ring.ring.pushMsgRingFd(
         ctx.ctrl.rings[target_ring].ring.fd,
         messages.CrossTaskMessageIdx,
@@ -743,6 +731,139 @@ fn hasPendingPost(ctx: *const Ctx) bool {
         if (entry.state == .posting) return true;
     }
     return false;
+}
+
+/// Claims a free entry for an accepted client descriptor and starts the
+/// hand-over. A full table closes the connection instead of queueing it: the
+/// hand-offs already pending outrank a new one, and the front keeps no backlog
+/// of its own. Choosing `index_idx` is the caller's job.
+fn placeHandoff(ctx: *Ctx, accepted: *res_handle.SocketHandle, index_idx: u16) void {
+    const entry_idx = findFreeHandoff(ctx.handoffs) orelse {
+        ctx.log.warn("client handoff table full, dropping connection", .{
+            .ring_idx = ctx.front().ring_idx,
+            .fd = ctx.ctrl.borrowSocket(accepted),
+            .index_idx = index_idx,
+        });
+        ctx.ctrl.closeSocket(accepted);
+        return;
+    };
+
+    const entry = &ctx.handoffs[entry_idx];
+    entry.* = .{ .state = .posting, .index_idx = index_idx };
+    ctx.ctrl.moveSocket(&entry.fd, accepted);
+    tryHandoff(ctx, entry_idx);
+}
+
+fn findFreeHandoff(handoffs: []const ClientHandoff) ?u32 {
+    for (handoffs, 0..) |entry, idx| {
+        if (entry.state == .free) return @intCast(idx);
+    }
+    return null;
+}
+
+/// Tries the one client hand-over post, keeping the slot and the descriptor
+/// while the transport refuses. A successful post is the ownership transfer:
+/// the front never touches that descriptor again, so the entry is retired
+/// without a close.
+fn tryHandoff(ctx: *Ctx, entry_idx: u32) void {
+    const entry = &ctx.handoffs[entry_idx];
+    if (entry.state != .posting) return;
+    if (ctx.draining) {
+        closeHandoffForShutdown(ctx, entry_idx);
+        return;
+    }
+    const index_idx = entry.index_idx;
+
+    if (entry.post_slot == null) {
+        if (!claimHandoffSlot(ctx.ctrl, entry)) return;
+    }
+
+    ctx.ring.ring.pushMsgRingFd(
+        ctx.ctrl.rings[1 + index_idx].ring.fd,
+        messages.CrossTaskMessageIdx,
+        entry.post_slot.?,
+        .{},
+    ) catch |err| {
+        // Both refusals ask for a later pass and leave the entry intact, slot
+        // included; anything else can never be posted.
+        if (postDefers(err)) return;
+        abandonHandoff(ctx.ctrl, entry);
+        ctx.log.warn("client handoff failed", .{
+            .ring_idx = ctx.front().ring_idx,
+            .index_idx = index_idx,
+            .err = @errorName(err),
+        });
+        return;
+    };
+
+    // A direct submission moves this ring's SQ tail past the stream window's
+    // cursors; re-capture them as the ring's own (§3.3).
+    ctx.ring.ring.streamedSQ(&ctx.ring.sqstream);
+
+    entry.post_slot = null;
+    ctx.ctrl.disownSocket(&entry.fd);
+    entry.* = .{};
+}
+
+/// Takes a cross-task slot and writes the entry's payload there. Returns
+/// `false` when the pool is empty: the entry stays `posting` with no slot and
+/// the next pass tries again.
+fn claimHandoffSlot(ctrl: *resources.Controller, entry: *ClientHandoff) bool {
+    const slot_idx = ctrl.cross_slots.acquire() catch |err| switch (err) {
+        error.CrossTaskFull => return false,
+    };
+    ctrl.cross_slots.at(slot_idx).* = .{ .ClientLink = .{
+        .fd = ctrl.borrowSocket(&entry.fd),
+        .index_idx = entry.index_idx,
+    } };
+    entry.post_slot = slot_idx;
+    return true;
+}
+
+/// Gives up on a hand-over that never left: the slot goes back to the pool and
+/// the descriptor is closed, leaving the entry free for the next connection.
+fn abandonHandoff(ctrl: *resources.Controller, entry: *ClientHandoff) void {
+    if (entry.post_slot) |slot| {
+        ctrl.cross_slots.release(slot);
+        entry.post_slot = null;
+    }
+    ctrl.closeSocket(&entry.fd);
+    entry.* = .{};
+}
+
+/// The two refusals that defer the post to a later pass: the pool is empty or
+/// the SQ window is closed. Both leave the entry as it was.
+fn postDefers(err: anyerror) bool {
+    return err == error.RingFull or err == error.CrossTaskFull;
+}
+
+fn retryHandoffs(ctx: *Ctx) void {
+    var idx: u32 = 0;
+    while (idx < ctx.handoffs.len) : (idx += 1) {
+        if (ctx.handoffs[idx].state == .posting) tryHandoff(ctx, idx);
+    }
+}
+
+fn hasPendingHandoff(ctx: *const Ctx) bool {
+    for (ctx.handoffs) |entry| {
+        if (entry.state == .posting) return true;
+    }
+    return false;
+}
+
+/// Drops a hand-off the front cannot finish before it stops: the slot goes
+/// back to the pool and the descriptor is closed, since no index will adopt it.
+fn closeHandoffForShutdown(ctx: *Ctx, entry_idx: u32) void {
+    const entry = &ctx.handoffs[entry_idx];
+    if (entry.state == .free) return;
+    abandonHandoff(ctx.ctrl, entry);
+}
+
+fn closeHandoffsForShutdown(ctx: *Ctx) void {
+    var idx: u32 = 0;
+    while (idx < ctx.handoffs.len) : (idx += 1) {
+        closeHandoffForShutdown(ctx, idx);
+    }
 }
 
 /// Drops a handshake the front cannot finish before it stops. A reply already
@@ -843,10 +964,18 @@ fn handshakesQuiescent(ctx: *const Ctx) bool {
     return true;
 }
 
+/// Whether the front may report its own stop.
+///
+/// Nothing here waits for a child: every index reports to the process on its
+/// own account, so only the front's own handshake cancellations still have
+/// completions to land.
+fn readyToReport(ctx: *const Ctx) bool {
+    return ctx.draining and handshakesQuiescent(ctx);
+}
+
 fn beginShutdown(ctx: *Ctx) void {
     if (ctx.draining) return;
     ctx.draining = true;
-    ctx.shutdown_start_ns = zigring.monotonicNs();
     ctx.log.info("front shutdown started", .{ .ring_idx = ctx.front().ring_idx });
 
     // 1. Cancel the multishot accepts.
@@ -890,66 +1019,56 @@ fn beginShutdown(ctx: *Ctx) void {
         closeForShutdown(ctx, handshake_idx);
     }
 
+    // 1d. No client hand-over starts or completes from here on: the entries
+    // give their slots back and close the descriptors no index will adopt.
+    closeHandoffsForShutdown(ctx);
+
     // 2. Session creation stops: nothing is routed from now on. Operations and
-    // pulses still pass, and the skeleton has neither.
-
-    // 3. Soft shutdown to every child index.
-    var k: u16 = 0;
-    while (k < ctx.front().index_count) : (k += 1) {
-        ctx.ownInbox(k).push(.{ .shutdown_soft = {} }) catch |err| switch (err) {
-            error.InboundFull => ctx.log.warn("index inbox full on soft shutdown", .{ .k = k }),
-        };
-    }
-
-    // 4. Start counting ticks towards the hard-shutdown deadline.
-    ctx.ring.ring.pushTicker(messages.ShutdownTickIdx, ctx.tick_spec, 0, .{}) catch |err| {
-        ctx.log.err("could not arm the shutdown ticker", .{ .err = @errorName(err) });
-    };
+    // pulses still pass, and the skeleton has neither. The indexes are told to
+    // drain by the process' own demand, not by this front, and the escalation
+    // to the hard demand belongs to the process' clock, not this loop.
 }
 
-fn escalateShutdown(ctx: *Ctx) void {
-    ctx.log.warn("shutdown deadline reached, escalating", .{ .ring_idx = ctx.front().ring_idx });
-
-    // The skeleton arms no multishot receives and holds no long-lived client
-    // sockets, so there is nothing to cancel or close here. A real front would
-    // cancel its receives, close the sockets it owns (selected by the shared
-    // remainder rule) and only then signal the indexes that are still up.
-
-    var k: u16 = 0;
-    while (k < ctx.front().index_count) : (k += 1) {
-        if (ctx.drained[k]) continue;
-        ctx.ownInbox(k).push(.{ .shutdown_hard = {} }) catch |err| switch (err) {
-            error.InboundFull => ctx.log.err("index inbox full on hard shutdown", .{ .k = k }),
-        };
-    }
-}
-
-fn allDrained(ctx: *const Ctx) bool {
-    var k: u16 = 0;
-    while (k < ctx.front().index_count) : (k += 1) {
-        if (!ctx.drained[k]) return false;
-    }
-    return true;
-}
-
+/// Chooses the index a freshly accepted connection belongs to and starts the
+/// hand-over (§6). The round-robin cursor spreads the connections, skipping
+/// every index whose accept gate is closed; when nobody accepts, the
+/// connection is closed instead of queued. The hand-off table is the accept
+/// budget, so a full table refuses the connection the same way.
 fn routeAccepted(ctx: *Ctx, accepted: *res_handle.SocketHandle) void {
-    const k = ctx.round_robin % ctx.front().index_count;
-    ctx.round_robin +%= 1;
-
-    const fd = ctx.ctrl.borrowSocket(accepted);
-    ctx.ownInbox(k).push(.{ .create = .{ .fd = fd } }) catch {
-        // The HLD failure policy: when the queue is full the front drops the
-        // connection immediately instead of keeping a backlog of its own.
-        ctx.log.warn("index inbox full, dropping connection", .{ .ring_idx = ctx.front().ring_idx, .fd = fd });
+    const index_idx = pickIndex(ctx) orelse {
+        ctx.log.warn("no index accepts a connection, dropping it", .{
+            .ring_idx = ctx.front().ring_idx,
+            .fd = ctx.ctrl.borrowSocket(accepted),
+        });
         ctx.ctrl.closeSocket(accepted);
         return;
     };
-    ctx.ctrl.disownSocket(accepted);
+    placeHandoff(ctx, accepted, index_idx);
+}
+
+/// The round-robin choice with the accept gate (§6). The cursor moves only on
+/// a successful pick, so a closed index does not take its share of the traffic
+/// away from the open ones for good.
+fn pickIndex(ctx: *Ctx) ?u16 {
+    const indexes = ctx.ctrl.cfg.indexes;
+    var tries: u16 = 0;
+    while (tries < indexes) : (tries += 1) {
+        const k = (ctx.round_robin + tries) % indexes;
+        if (ctx.ctrl.accepts(k)) {
+            ctx.round_robin = (k + 1) % indexes;
+            return k;
+        }
+    }
+    return null;
 }
 
 fn reportDone(ctx: *Ctx) void {
     while (true) {
         if (ctx.ring.ring.pushMsgRingFd(ctx.ctrl.init_ring.ring.fd, messages.ShutdownDoneIdx, ctx.front().ring_idx, .{})) |_| {
+            // The loop ends right here, so the report has to leave the SQ on
+            // its own: the accept cancellations still in flight would
+            // otherwise die with the thread, taking the report with them.
+            ctx.ring.submitPending();
             return;
         } else |err| switch (err) {
             error.RingFull => std.atomic.spinLoopHint(),
@@ -957,14 +1076,11 @@ fn reportDone(ctx: *Ctx) void {
     }
 }
 
-test "children are addressed by ring offset" {
-    const role: resources.Role = .{ .front = .{
-        .ring_idx = 0,
-        .first_index = .{ .ring_idx = 2, .inbox_idx = 0 },
-        .index_count = 2,
-    } };
-    try std.testing.expectEqual(@as(u16, 2), role.front.first_index.ring_idx);
-    try std.testing.expectEqual(@as(u16, 2), role.front.index_count);
+test "the front role carries only its ring index" {
+    const role: resources.Role = .{ .front = .{ .ring_idx = 0 } };
+    try std.testing.expectEqual(@as(u16, 0), role.front.ring_idx);
+    try std.testing.expectEqual(@as(u16, 0), role.ringIdx());
+    try std.testing.expectEqualStrings("front", role.name());
 }
 
 test "the greet checks run version, ring geometry, host and index in that order" {
@@ -1044,6 +1160,56 @@ test "the greet checks run version, ring geometry, host and index in that order"
     try std.testing.expectEqual(exponent, route.ring_ops_exponent);
 }
 
+test "a peer greet for a closed index is rejected with not_accepting" {
+    var fx: HandoffFixture = undefined;
+    try fx.initWithHosts(2);
+    defer fx.deinit();
+    // Ring 0 is the front's own; the index rings are never reached here.
+    try fx.openRings(1);
+
+    var handshakes: [1]PeerHandshake = .{.{ .state = .reading }};
+    var ctx = fx.postingCtx(&.{});
+    ctx.handshakes = &handshakes;
+
+    const pair = try socketPair();
+    handshakes[0].fd = fx.ctrl.adoptSocket(pair[0]);
+    var peer = fx.ctrl.adoptSocket(pair[1]);
+    defer fx.ctrl.closeSocket(&peer);
+
+    cluster_transport.encodeGreet(.{
+        .version = cluster_transport.VERSION,
+        .host_idx = 1,
+        .index_idx = 1,
+        .ring_ops_exponent = fx.cfg.ring_ops_exponent,
+    }, &handshakes[0].greet);
+
+    // Index 1 never reported `INITIALIZED`, so its gate is closed: the
+    // candidate is answered with the reject instead of being handed over.
+    try std.testing.expect(!fx.ctrl.accepts(1));
+    onGreetComplete(&ctx, 0);
+
+    var reply_bytes: [cluster_transport.REPLY_LEN]u8 = undefined;
+    const got = try posix.read(fx.ctrl.borrowSocket(&peer), &reply_bytes);
+    try std.testing.expectEqual(@as(usize, cluster_transport.REPLY_LEN), got);
+    const reply = try cluster_transport.decodeReply(&reply_bytes);
+    try std.testing.expectEqual(cluster_transport.Verdict.not_accepting, reply.verdict);
+
+    // The gate is read before anything else the route branch does: the entry
+    // never learnt which host it came from and never posted.
+    try std.testing.expectEqual(PeerHandshake.State.replying, handshakes[0].state);
+    try std.testing.expectEqual(@as(u8, 0), handshakes[0].host_idx);
+    try std.testing.expectEqual(@as(?u32, null), handshakes[0].post_slot);
+
+    // The reply's completion closes the number and settles the entry.
+    const reply_idx = handshakes[0].reply_idx.?;
+    const cqe = cqeBefore(&fx.ctrl.rings[0].ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
+        return error.RejectCqeTimeout;
+    try std.testing.expectEqual(cluster_transport.REPLY_LEN, cqe.res);
+    handleReplySend(&ctx, reply_idx, 0, cqe);
+    try std.testing.expectEqual(PeerHandshake.State.free, handshakes[0].state);
+    try std.testing.expect(!handshakes[0].fd.isHeld());
+}
+
 test "reply rejects a mismatched ring exponent" {
     const local: u8 = 12;
 
@@ -1091,4 +1257,407 @@ test "a handshake entry is settled only after its completions land" {
     entry.fd = res_handle.adopt(3);
     entry.post_slot = 4;
     try std.testing.expect(!entry.settled());
+}
+/// The controller, the logger and the socket pairs a hand-off test needs: real
+/// shared arrays and a real slot pool, no threads.
+const HandoffFixture = struct {
+    cfg: config.Config = undefined,
+    ctrl: resources.Controller = undefined,
+    log: *resources.LoggerStuff = undefined,
+    /// Peer ends of the pairs the tests watch for end-of-stream.
+    peers: [4]res_handle.SocketHandle = @splat(.{}),
+    peers_len: usize = 0,
+    /// How many of the controller's rings `openRings` initialized. They are
+    /// torn down before the controller, as a thread's own ring is.
+    rings_open: u16 = 0,
+    fn init(self: *HandoffFixture) !void {
+        try self.initWithHosts(1);
+    }
+
+    /// The same fixture over a replication group of `hosts` nodes: `2` makes a
+    /// greet that names a peer routable, while the default single-host WAL
+    /// keeps every host but the own one out.
+    fn initWithHosts(self: *HandoffFixture, hosts: u32) !void {
+        self.peers = @splat(.{});
+        self.peers_len = 0;
+        self.rings_open = 0;
+        self.cfg.indexes = 2;
+        self.cfg.elephants = 1;
+        self.cfg.host_index = 0;
+        self.cfg.queue_depth = 64;
+        self.cfg.cross_task_slots = 8;
+        self.cfg.sqpoll_threads = 1;
+        self.cfg.wal = .{ .plain = .{ .dir = "wal", .hosts = hosts } };
+        self.cfg.cluster = null;
+        self.cfg.snapshots = .{};
+        self.cfg.ring_slots_capacity = 4096;
+        self.cfg.logging = .{
+            .method = .{ .json = {} },
+            .pool_capacity = 64,
+            .pool_frame_size = config.bytes(1024),
+        };
+        try self.ctrl.init(std.testing.allocator, &self.cfg);
+        self.log = try self.ctrl.getInitLogger();
+    }
+
+    fn deinit(self: *HandoffFixture) void {
+        for (self.peers[0..self.peers_len]) |*peer| self.ctrl.closeSocket(peer);
+        self.ctrl.releaseLogger(self.log);
+        while (self.rings_open > 0) {
+            self.rings_open -= 1;
+            self.ctrl.rings[self.rings_open].deinit();
+        }
+        self.ctrl.deinit();
+    }
+
+    /// Initializes the rings a posting test needs: ring 0 is the front's, the
+    /// rest stand in for the index rings a hand-over addresses.
+    fn openRings(self: *HandoffFixture, subjects: u16) !void {
+        while (self.rings_open < subjects) {
+            try self.ctrl.initRing(self.rings_open, 1);
+            self.rings_open += 1;
+        }
+    }
+
+    /// A connected pair: the returned handle is the front's end, the peer end
+    /// stays with the fixture so the test can see the close.
+    fn connect(self: *HandoffFixture) !res_handle.SocketHandle {
+        const fds = try socketPair();
+        self.peers[self.peers_len] = self.ctrl.adoptSocket(fds[1]);
+        self.peers_len += 1;
+        return self.ctrl.adoptSocket(fds[0]);
+    }
+
+    fn peerEnd(self: *HandoffFixture, idx: usize) *res_handle.SocketHandle {
+        return &self.peers[idx];
+    }
+
+    /// Opens every index's accept gate, as `runThread` does before the index
+    /// reports `INITIALIZED`.
+    fn openGates(self: *HandoffFixture) void {
+        var k: u16 = 0;
+        while (k < self.cfg.indexes) : (k += 1) self.ctrl.setAccepting(k, true);
+    }
+
+    /// A front context over `handoffs`. The ring is left unset: every path the
+    /// tests take stops before the io_uring step.
+    fn ctx(self: *HandoffFixture, handoffs: []ClientHandoff) Ctx {
+        return .{
+            .ctrl = &self.ctrl,
+            .role = .{ .front = .{ .ring_idx = 0 } },
+            .ring = undefined,
+            .log = &self.log.logger,
+            .handoffs = handoffs,
+        };
+    }
+
+    /// A front context over `handoffs` on a real ring, for the paths that
+    /// submit to io_uring.
+    fn postingCtx(self: *HandoffFixture, handoffs: []ClientHandoff) Ctx {
+        return .{
+            .ctrl = &self.ctrl,
+            .role = .{ .front = .{ .ring_idx = 0 } },
+            .ring = &self.ctrl.rings[0],
+            .log = &self.log.logger,
+            .handoffs = handoffs,
+        };
+    }
+};
+
+fn socketPair() ![2]posix.fd_t {
+    var fds: [2]posix.fd_t = undefined;
+    const res = std.os.linux.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, &fds);
+    if (std.os.linux.errno(res) != .SUCCESS) return error.SocketPairFailed;
+    return fds;
+}
+
+/// Spins until `ring` yields one completion or the deadline passes.
+fn cqeBefore(ring: *zigring.Ring, deadline_ns: u64) ?zigring.CQE {
+    while (zigring.monotonicNs() < deadline_ns) {
+        if (ring.popCQE()) |cqe| return cqe;
+        std.atomic.spinLoopHint();
+    }
+    return null;
+}
+
+test "a handoff retries after a full cross-task pool" {
+    var fx: HandoffFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+
+    // Every slot is out, so the payload cannot be written yet.
+    var held: [8]u32 = undefined;
+    for (&held) |*slot| slot.* = try fx.ctrl.cross_slots.acquire();
+
+    var entry = ClientHandoff{ .state = .posting, .index_idx = 1 };
+    entry.fd = try fx.connect();
+    defer {
+        if (entry.post_slot) |slot| fx.ctrl.cross_slots.release(slot);
+        fx.ctrl.closeSocket(&entry.fd);
+    }
+
+    try std.testing.expect(!claimHandoffSlot(&fx.ctrl, &entry));
+    try std.testing.expectEqual(ClientHandoff.State.posting, entry.state);
+    try std.testing.expectEqual(@as(?u32, null), entry.post_slot);
+    try std.testing.expect(entry.fd.isHeld());
+    try std.testing.expectEqual(@as(usize, 0), fx.ctrl.cross_slots.freeCount());
+
+    // One release later the next pass claims the slot: that is the retry.
+    fx.ctrl.cross_slots.release(held[0]);
+    try std.testing.expect(claimHandoffSlot(&fx.ctrl, &entry));
+    try std.testing.expectEqual(@as(?u32, held[0]), entry.post_slot);
+    try std.testing.expectEqual(@as(u16, 1), fx.ctrl.cross_slots.at(held[0]).ClientLink.index_idx);
+}
+
+test "a handoff keeps its slot while the ring refuses" {
+    var fx: HandoffFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+
+    // The SQ window and the pool are the two deferrals; a dead descriptor is
+    // not one of them.
+    try std.testing.expect(postDefers(error.RingFull));
+    try std.testing.expect(postDefers(error.CrossTaskFull));
+    try std.testing.expect(!postDefers(error.RingClosed));
+
+    var entry = ClientHandoff{ .state = .posting, .index_idx = 1 };
+    entry.fd = try fx.connect();
+    defer {
+        if (entry.post_slot) |slot| fx.ctrl.cross_slots.release(slot);
+        fx.ctrl.closeSocket(&entry.fd);
+    }
+    try std.testing.expect(claimHandoffSlot(&fx.ctrl, &entry));
+    const slot = entry.post_slot.?;
+
+    // A deferral returns from `tryHandoff` before anything is released, so the
+    // payload, the slot and the descriptor all stay with the entry.
+    try std.testing.expectEqual(@as(?u32, slot), entry.post_slot);
+    try std.testing.expectEqual(ClientHandoff.State.posting, entry.state);
+    try std.testing.expect(entry.fd.isHeld());
+    const payload = fx.ctrl.cross_slots.at(slot).ClientLink;
+    try std.testing.expectEqual(@as(posix.fd_t, entry.fd.fd), payload.fd);
+    try std.testing.expectEqual(@as(u16, 1), payload.index_idx);
+}
+
+test "an exhausted handoff table refuses the connection" {
+    var fx: HandoffFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+
+    var table: [2]ClientHandoff = @splat(.{ .state = .posting, .index_idx = 0 });
+    var ctx = fx.ctx(&table);
+
+    var accepted = try fx.connect();
+    placeHandoff(&ctx, &accepted, 1);
+
+    // Nothing was queued: the front keeps no backlog of its own.
+    try std.testing.expect(!accepted.isHeld());
+    try std.testing.expectEqual(@as(?u32, null), findFreeHandoff(&table));
+
+    // The number really went away: the peer reads end of stream.
+    var byte: [1]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), try posix.read(fx.peerEnd(0).fd, &byte));
+}
+
+test "a shutdown closes every pending handoff" {
+    var fx: HandoffFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+
+    var table: [3]ClientHandoff = @splat(.{});
+    var ctx = fx.ctx(&table);
+
+    // One entry with a claimed slot, one still waiting for the pool, one free.
+    table[0] = .{ .state = .posting, .index_idx = 0 };
+    table[0].fd = try fx.connect();
+    try std.testing.expect(claimHandoffSlot(&fx.ctrl, &table[0]));
+    table[1] = .{ .state = .posting, .index_idx = 1 };
+    table[1].fd = try fx.connect();
+
+    closeHandoffsForShutdown(&ctx);
+
+    for (table) |entry| {
+        try std.testing.expectEqual(ClientHandoff.State.free, entry.state);
+        try std.testing.expect(!entry.fd.isHeld());
+        try std.testing.expectEqual(@as(?u32, null), entry.post_slot);
+    }
+    // The claimed slot went back to the pool with its entry.
+    try std.testing.expectEqual(@as(usize, 8), fx.ctrl.cross_slots.freeCount());
+
+    // Both descriptors are closed, not left to the process exit.
+    var byte: [1]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), try posix.read(fx.peerEnd(0).fd, &byte));
+    try std.testing.expectEqual(@as(usize, 0), try posix.read(fx.peerEnd(1).fd, &byte));
+}
+test "the front stops without waiting for its indexes" {
+    var fx: HandoffFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+
+    var table: [1]ClientHandoff = @splat(.{});
+    var ctx = fx.ctx(&table);
+
+    // A front that was not asked to stop reports nothing.
+    try std.testing.expect(!readyToReport(&ctx));
+
+    // Once the drain starts the front reports on its own account: this fixture
+    // never hears from either index, and there is no per-index bookkeeping
+    // left to consult.
+    ctx.draining = true;
+    try std.testing.expect(readyToReport(&ctx));
+
+    // Its own handshake cancellations still hold the report back.
+    var entries: [1]PeerHandshake = .{.{ .state = .reading }};
+    ctx.handshakes = &entries;
+    try std.testing.expect(!readyToReport(&ctx));
+    entries[0] = .{ .state = .free };
+    try std.testing.expect(readyToReport(&ctx));
+}
+
+test "the gate skips an index that does not accept" {
+    var fx: HandoffFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    try fx.openRings(3);
+
+    var table: [2]ClientHandoff = @splat(.{});
+    var ctx = fx.postingCtx(&table);
+
+    // Index 0 is closed, index 1 accepts: the round robin skips the first and
+    // leaves the cursor after the index it picked.
+    fx.ctrl.setAccepting(1, true);
+    try std.testing.expectEqual(@as(u16, 0), ctx.round_robin);
+
+    var accepted = try fx.connect();
+    routeAccepted(&ctx, &accepted);
+    // The entry is free again: the hand-over left, so the table keeps nothing.
+    try std.testing.expectEqual(ClientHandoff.State.free, table[0].state);
+    try std.testing.expectEqual(@as(u16, 0), ctx.round_robin);
+
+    // The post names the ring of the index that accepted.
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    const first = cqeBefore(&fx.ctrl.rings[2].ring, deadline) orelse return error.HandoffCqeTimeout;
+    try std.testing.expectEqual(messages.CrossTaskMessageIdx, first.taskIdx());
+    const first_link = fx.ctrl.cross_slots.at(@intCast(first.res)).ClientLink;
+    try std.testing.expectEqual(@as(u16, 1), first_link.index_idx);
+    fx.ctrl.cross_slots.release(@intCast(first.res));
+    var adopted = fx.ctrl.adoptSocket(first_link.fd);
+    fx.ctrl.closeSocket(&adopted);
+
+    // The cursor did not move past the closed index, so once index 0 opens it
+    // takes the next connection: a closed index never keeps its share away.
+    fx.ctrl.setAccepting(0, true);
+    var second = try fx.connect();
+    routeAccepted(&ctx, &second);
+    try std.testing.expectEqual(@as(u16, 1), ctx.round_robin);
+
+    const second_cqe = cqeBefore(&fx.ctrl.rings[1].ring, deadline) orelse return error.HandoffCqeTimeout;
+    const second_link = fx.ctrl.cross_slots.at(@intCast(second_cqe.res)).ClientLink;
+    try std.testing.expectEqual(@as(u16, 0), second_link.index_idx);
+    fx.ctrl.cross_slots.release(@intCast(second_cqe.res));
+    var adopted_second = fx.ctrl.adoptSocket(second_link.fd);
+    fx.ctrl.closeSocket(&adopted_second);
+}
+
+test "nobody accepting closes the connection" {
+    var fx: HandoffFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+
+    // Every gate is still closed: no index has reported `INITIALIZED`.
+    var table: [2]ClientHandoff = @splat(.{});
+    var ctx = fx.ctx(&table);
+
+    var accepted = try fx.connect();
+    routeAccepted(&ctx, &accepted);
+
+    // Nothing was queued and nothing was routed: the front closed the number
+    // it had just accepted.
+    try std.testing.expect(!accepted.isHeld());
+    try std.testing.expectEqual(ClientHandoff.State.free, table[0].state);
+    try std.testing.expectEqual(@as(?u32, null), table[0].post_slot);
+
+    var byte: [1]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), try posix.read(fx.peerEnd(0).fd, &byte));
+}
+
+test "an accepted client is posted to its index ring" {
+    var fx: HandoffFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    // Ring 0 is the front's; rings 1 and 2 stand in for the two indexes.
+    try fx.openRings(3);
+    fx.openGates();
+
+    var table: [2]ClientHandoff = @splat(.{});
+    var ctx = fx.postingCtx(&table);
+
+    var accepted = try fx.connect();
+    const handed = fx.ctrl.borrowSocket(&accepted);
+    const free_before = fx.ctrl.cross_slots.freeCount();
+
+    routeAccepted(&ctx, &accepted);
+
+    // The round-robin cursor moved, and the front kept nothing.
+    // Not the descriptor, not the table entry, not a second reference to the
+    // slot the payload sits in.
+    try std.testing.expectEqual(@as(u16, 1), ctx.round_robin);
+    try std.testing.expect(!accepted.isHeld());
+    try std.testing.expectEqual(ClientHandoff.State.free, table[0].state);
+    try std.testing.expectEqual(free_before - 1, fx.ctrl.cross_slots.freeCount());
+
+    // The post went to the ring `1 + index_idx` names, carrying both words.
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    const cqe = cqeBefore(&fx.ctrl.rings[1].ring, deadline) orelse return error.HandoffCqeTimeout;
+    try std.testing.expectEqual(messages.CrossTaskMessageIdx, cqe.taskIdx());
+    const slot: u32 = @intCast(cqe.res);
+    const link = fx.ctrl.cross_slots.at(slot).ClientLink;
+    try std.testing.expectEqual(@as(posix.fd_t, handed), link.fd);
+    try std.testing.expectEqual(@as(u16, 0), link.index_idx);
+
+    // Stand in for the receiver: release the slot, then close the adopted
+    // number.
+    fx.ctrl.cross_slots.release(slot);
+    var adopted = fx.ctrl.adoptSocket(link.fd);
+    fx.ctrl.closeSocket(&adopted);
+}
+
+test "the front never touches a descriptor after the handover" {
+    var fx: HandoffFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    try fx.openRings(3);
+    fx.openGates();
+
+    var table: [1]ClientHandoff = @splat(.{});
+    var ctx = fx.postingCtx(&table);
+
+    var accepted = try fx.connect();
+    const handed = fx.ctrl.borrowSocket(&accepted);
+
+    routeAccepted(&ctx, &accepted);
+    // The table entry is the only place the front could still name the number,
+    // and it is free again.
+    try std.testing.expect(!accepted.isHeld());
+    try std.testing.expectEqual(ClientHandoff.State.free, table[0].state);
+
+    // A shutdown pass over the table must not close a number the index now
+    // owns: no entry names it, so nothing is released.
+    closeHandoffsForShutdown(&ctx);
+    try std.testing.expectEqual(ClientHandoff.State.free, table[0].state);
+
+    // Both ends are still live: the peer writes, the handed-over number reads.
+    const byte = [1]u8{'x'};
+    try res_handle.writeAll(fx.peerEnd(0).fd, &byte);
+    var got: [1]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 1), try posix.read(handed, &got));
+    try std.testing.expectEqual(@as(u8, 'x'), got[0]);
+
+    // Only the receiver releases the slot; the test stands in for it, then
+    // closes the number the index owns.
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    const cqe = cqeBefore(&fx.ctrl.rings[1].ring, deadline) orelse return error.HandoffCqeTimeout;
+    fx.ctrl.cross_slots.release(@intCast(cqe.res));
+    var adopted = fx.ctrl.adoptSocket(handed);
+    fx.ctrl.closeSocket(&adopted);
 }

@@ -17,12 +17,10 @@
 //! | `InitializedIdx`        | sender's `ring_idx`        | every worker       |
 //! | `StartWorkIdx`          | the listening socket fd    | the init thread    |
 //! | `CrossTaskMessageIdx`   | `CrossTaskSlots` index     | anyone             |
-//! | `IndexWakeupTaskIdx`    | wakeup code (no payload)   | fronts -> indexes  |
-//! | `ShutdownDemandIdx`     | unused                     | process -> workers |
-//! | `ShutdownDoneIdx`       | sender's `ring_idx`        | fronts, elephants  |
-//! | `ShutdownTickIdx`       | tick number                | the shutdown timer |
+//! | `ShutdownDemandIdx`     | `0` soft, `1` hard         | process -> workers |
+//! | `ShutdownDoneIdx`       | sender's `ring_idx`        | every thread       |
+//! | `ShutdownTickIdx`       | tick number                | the process timer  |
 //! | `InitTimeoutIdx`        | n/a                        | the init deadline  |
-//! | `IndexDrainedIdx`       | index's `ring_idx`         | index -> its front |
 //! | `SnapshotTickIdx`       | tick number                | the snapshot ticker|
 //! | `ProcessStopRequestIdx` | n/a                        | elephant -> init   |
 //!
@@ -33,7 +31,6 @@
 
 const std = @import("std");
 const zigring = @import("zigring");
-const index_inbox = @import("index_inbox.zig");
 
 /// taskIdx of the init-ring message reporting "this thread finished
 /// initializing". `res` is the sender's `ring_idx`, the sender's slot in every
@@ -48,32 +45,34 @@ pub const InitializedIdx: u64 = std.math.maxInt(u64) - 1;
 pub const StartWorkIdx: u64 = std.math.maxInt(u64) - 4;
 
 /// A CQE whose `res` is an index into `CrossTaskSlots`; the payload is read
-/// from the slot. Re-exported from `index_inbox.zig`, which owns the value for
-/// the sleep/wakeup protocol.
-pub const CrossTaskMessageIdx: u64 = index_inbox.CrossTaskMessageIdx;
+/// from the slot. The value sits directly below `InitializedIdx`, out of reach
+/// of every slot a `Slots` table hands out.
+pub const CrossTaskMessageIdx: u64 = std.math.maxInt(u64) - 2;
 
-/// A payload-less wakeup CQE for an index that announced sleep. Re-exported
-/// from `index_inbox.zig`.
-pub const IndexWakeupTaskIdx: u64 = index_inbox.IndexWakeupTaskIdx;
-
-/// Process -> worker ring: stop what you are doing and drain. Payload-free:
-/// the first demand is the whole signal, and a repeated one is ignored.
+/// Process -> worker ring: stop what you are doing and drain. `res` says which
+/// kind of demand this is; the two values below are the whole vocabulary. A
+/// repeated demand moves nothing: the drain is one-way.
 pub const ShutdownDemandIdx: u64 = std.math.maxInt(u64) - 5;
+
+/// `res` of a `ShutdownDemandIdx` that lets the receiver finish the sessions it
+/// already has and report once the last one is gone.
+pub const SoftShutdownMsgResult: u32 = 0;
+
+/// `res` of a `ShutdownDemandIdx` that stops the receiver on its next pass,
+/// whatever sessions it still holds.
+pub const HardShutdownMsgResult: u32 = 1;
 
 /// Worker -> init-ring: "I have drained and am about to exit". `res` is the
 /// sender's `ring_idx`.
 pub const ShutdownDoneIdx: u64 = std.math.maxInt(u64) - 6;
 
-/// Init-ring and front rings: the periodic tick that polices the startup and
-/// shutdown deadlines. `res` is the tick number.
+/// Init ring: the periodic tick that polices the startup and shutdown
+/// deadlines. `res` is the tick number. The consumers are the process thread's
+/// two waits, so no worker ring arms this timer.
 pub const ShutdownTickIdx: u64 = std.math.maxInt(u64) - 8;
 
 /// Init-ring: the startup handshake deadline expired.
 pub const InitTimeoutIdx: u64 = std.math.maxInt(u64) - 9;
-
-/// Index -> its parent front: "I have drained and stopped". `res` is the index's
-/// own `ring_idx`, so the front can translate it into its child slot.
-pub const IndexDrainedIdx: u64 = std.math.maxInt(u64) - 10;
 
 /// Index ring: the repeating snapshot ticker. The CQE is the `IORING_OP.TIMEOUT`
 /// itself; `res` is the tick number.
@@ -89,12 +88,10 @@ pub const reserved_task_indices = [_]u64{
     InitializedIdx,
     StartWorkIdx,
     CrossTaskMessageIdx,
-    IndexWakeupTaskIdx,
     ShutdownDemandIdx,
     ShutdownDoneIdx,
     ShutdownTickIdx,
     InitTimeoutIdx,
-    IndexDrainedIdx,
     SnapshotTickIdx,
     ProcessStopRequestIdx,
 };
@@ -125,11 +122,16 @@ comptime {
     std.debug.assert(max_slot_capacity - 1 < InitTimeoutIdx);
 }
 
+/// Upper bound on the `msg_result` of a control message. It is the old
+/// payload-less wakeup base of the retired index inbox: nothing carries that
+/// protocol any more, but the bound still keeps the control codes inside the
+/// positive half of `res`, where an errno (a negative value) can never look
+/// like one of them.
+pub const control_msg_result_limit: u32 = 1 << 31;
+
 /// `msg_result` base of the payload-less control messages that travel without
-/// a `CrossTaskSlots` slot. Kept strictly below
-/// `index_inbox.NoPayloadMsgResultBase` so a control CQE can never be confused
-/// with an index wakeup, and strictly above zero so it can never be mistaken
-/// for an errno (those arrive as negative `res` values).
+/// a `CrossTaskSlots` slot. Strictly below `control_msg_result_limit` and
+/// strictly above zero.
 pub const ControlMsgResultBase: u32 = 0x4000_0000;
 
 /// `msg_result` of a `ShutdownTickIdx`. The other control messages carry their
@@ -138,11 +140,15 @@ pub const ControlMsgResultBase: u32 = 0x4000_0000;
 pub const ShutdownTickMsgResult: u32 = ControlMsgResultBase + 3;
 
 comptime {
-    // Control codes must stay below the inbox protocol's payload-less base and
-    // stay positive so that a completion carrying one is never read as an
-    // errno.
+    // Control codes must stay below the payload-less limit and stay positive so
+    // that a completion carrying one is never read as an errno.
     std.debug.assert(ShutdownTickMsgResult > 0);
-    std.debug.assert(ShutdownTickMsgResult < index_inbox.NoPayloadMsgResultBase);
+    std.debug.assert(ShutdownTickMsgResult < control_msg_result_limit);
+
+    // A demand's two kinds are the whole vocabulary of its `res`: distinct, and
+    // both small enough to travel as the CQE's `msg_result`.
+    std.debug.assert(SoftShutdownMsgResult != HardShutdownMsgResult);
+    std.debug.assert(HardShutdownMsgResult < std.math.maxInt(i32));
 }
 
 /// Whether `task_idx` belongs to the reserved control range. Definitionally:
@@ -151,7 +157,7 @@ pub inline fn isReserved(task_idx: u64) bool {
     return task_idx >= (1 << 63);
 }
 
-test "reserved indices are distinct and out of the slots range" {
+test "reserved indices stay distinct" {
     // The comptime block already proves this; the test keeps the property
     // visible from `zig build test` as well.
     for (reserved_task_indices, 0..) |a, i| {
@@ -175,10 +181,16 @@ test "the startup and shutdown indices are reserved" {
     try std.testing.expect(!isReserved(max_slot_capacity - 1));
 }
 
-test "the snapshot tick and stop request stay out of the shared space" {
+test "the snapshot ticker stays out of the shared space" {
+    // The control indices an index ring can see at once: the ticker's own
+    // timeout, the slot-borne cross-task message and the process' shutdown
+    // demand. The stop report leaves for the init ring, not for a front.
     try std.testing.expect(SnapshotTickIdx != CrossTaskMessageIdx);
-    try std.testing.expect(SnapshotTickIdx != IndexWakeupTaskIdx);
-    try std.testing.expect(SnapshotTickIdx != IndexDrainedIdx);
+    try std.testing.expect(SnapshotTickIdx != ShutdownDemandIdx);
+    try std.testing.expect(CrossTaskMessageIdx != ShutdownDemandIdx);
+    try std.testing.expect(CrossTaskMessageIdx != InitializedIdx);
+    try std.testing.expect(CrossTaskMessageIdx != StartWorkIdx);
+    try std.testing.expectEqual(std.math.maxInt(u64) - 2, CrossTaskMessageIdx);
     try std.testing.expect(ProcessStopRequestIdx != InitializedIdx);
     try std.testing.expect(ProcessStopRequestIdx != ShutdownTickIdx);
     try std.testing.expect(max_slot_capacity - 1 < ProcessStopRequestIdx);

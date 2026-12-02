@@ -255,7 +255,7 @@ test "concurrent acquire and release keep every slot on the free-list" {
             var k: usize = 0;
             while (k < self.iterations) : (k += 1) {
                 const i = self.slots.acquire() catch continue;
-                self.slots.at(i).* = .{ .ShutdownDemand = .{ .hard = false } };
+                self.slots.at(i).* = .{ .SnapshotDone = .{} };
                 self.slots.release(i);
             }
         }

@@ -1876,14 +1876,12 @@ const Fixture = struct {
             .{self.tmp.sub_path[0..]},
         );
         self.cfg = .{
-            .fronts = 1,
             .indexes = 1,
             .elephants = 1,
             .queue_depth = 64,
             .cross_task_slots = 8,
             .sqpoll_threads = 1,
             .ring_slots_capacity = 4096,
-            .index_inbox_capacity = 8,
             .ring_ops_exponent = 4,
             .base_interval = base_interval,
             .wal = .{ .plain = .{ .dir = self.dir, .buffers = 32, .lba = config.kib(1) } },
@@ -2201,14 +2199,12 @@ const ClusterFixture = struct {
             .{self.tmp.sub_path[0..]},
         );
         self.cfg = .{
-            .fronts = 1,
             .indexes = 1,
             .elephants = 1,
             .queue_depth = 64,
             .cross_task_slots = 8,
             .sqpoll_threads = 1,
             .ring_slots_capacity = 4096,
-            .index_inbox_capacity = 8,
             .ring_ops_exponent = 4,
             .base_interval = base_interval,
             .wal = .{ .plain = .{

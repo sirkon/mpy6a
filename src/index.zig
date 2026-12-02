@@ -1,9 +1,9 @@
-//! Index thread: consensus-side worker and child of one front.
+//! Index thread: consensus-side worker.
 //!
-//! An index owns one `IndexInbox` (its LLQ) and one io_uring ring. Phase A
-//! (ring, inbox, `INITIALIZED`) is handled by `resources.Controller.runThread`;
-//! this file owns everything after that: the service loop, routing of accepted
-//! sessions and the shutdown choreography from docs/startup-en-reworked.md.
+//! An index owns one io_uring ring. Phase A (ring, `INITIALIZED`) is handled by
+//! `resources.Controller.runThread`; this file owns everything after that: the
+//! service loop, routing of accepted sessions and the shutdown choreography
+//! from docs/startup-en-reworked.md.
 
 const std = @import("std");
 const posix = std.posix;
@@ -11,7 +11,6 @@ const zigring = @import("zigring");
 const resources = @import("resources.zig");
 const res_handle = @import("resources_handle.zig");
 const config = @import("config.zig");
-const idxinbox = @import("index_inbox.zig");
 const messages = @import("messages.zig");
 const state = @import("state.zig");
 const wal = @import("wal.zig");
@@ -19,26 +18,9 @@ const cross_task = @import("cross_task.zig");
 const snapshot = @import("snapshot.zig");
 const cluster_transport = @import("cluster_transport.zig");
 
-/// A message that a front pushes into an index inbox.
-pub const FrontMessage = union(enum) {
-    /// Hand a freshly accepted client socket to this index. The index becomes
-    /// the only owner of `fd` from that point on.
-    create: struct {
-        fd: posix.fd_t,
-    },
-    /// An operation on an already established session.
-    session_op: struct {},
-    /// The parent front is draining: stop taking new sessions and report to
-    /// the parent once this index has no sessions left.
-    shutdown_soft: void,
-    /// Stop now: close everything and report.
-    shutdown_hard: void,
-};
-
-/// The inbound queue type shared by fronts and indexes.
-pub const Inbox = idxinbox.IndexInbox(FrontMessage);
-
-const LoopConfig = idxinbox.LoopConfig;
+/// The most completions one loop pass drains before publishing the window. It
+/// bounds the pass so a busy ring never starves the steps that follow it.
+const queue_batch_k: u32 = 64;
 
 /// The index service loop's frame: the state the per-CQE drain, the tick pass
 /// and the snapshot dispatch share. It lives in `run`'s frame; tests drive the
@@ -46,7 +28,6 @@ const LoopConfig = idxinbox.LoopConfig;
 const Frame = struct {
     ctrl: *resources.Controller,
     ring: *resources.RingStuff,
-    front_ring: *zigring.Ring,
     logger: *resources.LoggerStuff,
     ring_idx: u16,
     /// The index's own number: the `index_idx` of every pair it hosts.
@@ -58,6 +39,9 @@ const Frame = struct {
     logs: []const state.Log = &.{},
     stream_io: wal.FileReadProcess.Io,
     soft_draining: bool = false,
+    /// Set by a hard shutdown demand: the loop leaves on its next pass, after
+    /// `teardownLinks` and the report, whatever sessions are still open.
+    stopping: bool = false,
     /// Set once the drain closed every link (§3.7). A hand-over that races the
     /// shutdown is then closed instead of greeted.
     links_closed: bool = false,
@@ -82,8 +66,6 @@ const Frame = struct {
 /// when a shutdown demand has been satisfied.
 pub fn run(ctrl: *resources.Controller, role: resources.Role, logger: *resources.LoggerStuff) void {
     const ring = &ctrl.rings[role.index.ring_idx];
-    const inbox = &ctrl.inboxes[role.index.inbox_idx];
-    const front_ring = &ctrl.rings[role.index.front_idx].ring;
     const log = &logger.logger;
 
     log.info("index started", .{ .ring_idx = role.index.ring_idx, .inbox = role.index.inbox_idx });
@@ -138,12 +120,9 @@ pub fn run(ctrl: *resources.Controller, role: resources.Role, logger: *resources
 
     const own_state = &data_sets[ctrl.cfg.host_index];
 
-    const cfg = LoopConfig{};
-
     var frame = Frame{
         .ctrl = ctrl,
         .ring = ring,
-        .front_ring = front_ring,
         .logger = logger,
         .ring_idx = role.index.ring_idx,
         .index_idx = role.index.inbox_idx,
@@ -160,87 +139,26 @@ pub fn run(ctrl: *resources.Controller, role: resources.Role, logger: *resources
         frame.snap.retryPending(frame.host());
         pumpRetries(&frame);
 
-        const batch = inbox.batch(cfg.batch_k, cfg.batch_k) orelse {
-            // A pending push must not park: the loop keeps passing until the
-            // `MSG_RING` lands.
-            if (frame.snap.pending_push != null) {
-                std.atomic.spinLoopHint();
-                continue;
-            }
-            inbox.hang(cfg);
-            continue;
-        };
-
-        // The CQ is strictly drained before the inbound queue.
-        while (batch.ring.popCQE()) |cqe| stepCQE(&frame, cqe);
-        batch.ring.commit() catch |err| {
-            log.err("index CQ commit failed", .{ .ring_idx = role.index.ring_idx, .err = @errorName(err) });
-            std.process.exit(1);
-        };
+        // The CQ window is drained and published before anything below can
+        // submit through the same ring.
+        drainWindow(&frame);
 
         // A frame the transport could not dispatch (a full send ring) is
         // retried here, once per pass, never inside the receive completion.
         drainLinks(&frame);
 
-        // A reply armed a continuation: finish it now that the batch cursor is
-        // published, and before any front task. The pump's raw `popCQE` must
-        // never run inside the batch window (§5, D1).
+        // A reply armed a continuation: finish it now that the CQ window is
+        // committed. The pump's raw `popCQE` must never run inside an open
+        // window (§5, D1).
         if (frame.snap.drainPending()) {
             drainPump(&frame);
             continue;
         }
 
-        var stopping = false;
-        while (batch.front.next()) |task| switch (task) {
-            .create => |create| {
-                // A stopped thread takes no front work at all: the session is
-                // refused by closing its descriptor at once, the skeleton's own
-                // shape. The refusal's wire form is the consensus design's.
-                var accepted = frame.ctrl.adoptSocket(create.fd);
-                if (frame.snap.serve != .serving) {
-                    log.warn("index refused a session: the WAL stopped this thread", .{
-                        .ring_idx = role.index.ring_idx,
-                        .fd = frame.ctrl.borrowSocket(&accepted),
-                        .wal_serve = @tagName(frame.snap.serve),
-                    });
-                    frame.ctrl.closeSocket(&accepted);
-                    continue;
-                }
-                // The skeleton owns no session state yet: take ownership of the
-                // descriptor, log it, and close it again.
-                log.info("index received session", .{
-                    .ring_idx = role.index.ring_idx,
-                    .fd = frame.ctrl.borrowSocket(&accepted),
-                });
-                frame.ctrl.closeSocket(&accepted);
-            },
-            .session_op => {
-                // Refused before a WAL is ever reached (§3.5). A frozen window
-                // denies the front exactly like a stop; only the front intake
-                // is denied.
-                if (frame.snap.serve != .serving) continue;
-            },
-            .shutdown_soft => {
-                if (!frame.soft_draining) {
-                    frame.soft_draining = true;
-                    log.info("index soft shutdown", .{ .ring_idx = role.index.ring_idx });
-                }
-                if (own_state.sessions.count() == 0) {
-                    stopping = true;
-                    break;
-                }
-            },
-            .shutdown_hard => {
-                log.info("index hard shutdown", .{ .ring_idx = role.index.ring_idx });
-                stopping = true;
-                break;
-            },
-        };
-
         // Every drain path closes the links before it reports (§3.7).
-        if (stopping) {
+        if (frame.stopping) {
             teardownLinks(&frame);
-            reportDrained(ring, front_ring, role.index.ring_idx);
+            reportDone(ctrl, ring, role.index.ring_idx);
             return;
         }
 
@@ -254,9 +172,75 @@ pub fn run(ctrl: *resources.Controller, role: resources.Role, logger: *resources
         // survives the restart.
         if (frame.soft_draining and own_state.sessions.count() == 0) {
             teardownLinks(&frame);
-            reportDrained(ring, front_ring, role.index.ring_idx);
+            reportDone(ctrl, ring, role.index.ring_idx);
             return;
         }
+
+        // A pending push must not park: the deferred submission cannot wake
+        // itself. A completion that lands meanwhile is drained next pass.
+        if (!mayPark(&frame)) {
+            std.atomic.spinLoopHint();
+            continue;
+        }
+        ring.ring.park();
+    }
+}
+
+/// Drains one bounded CQ window and publishes it with a single `commit`.
+///
+/// The window replaces the queue's `batch` view: it reads completions into a
+/// local cursor and moves the ring's consumed head only on `commit`, so a WAL
+/// operation submitted in between never races the cursor.
+fn drainWindow(frame: *Frame) void {
+    var batch = frame.ring.ring.batchedCQ(queue_batch_k) orelse return;
+    while (batch.popCQE()) |cqe| stepCQE(frame, cqe);
+    batch.commit() catch |err| {
+        frame.logger.logger.err("index CQ commit failed", .{
+            .ring_idx = frame.ring_idx,
+            .err = @errorName(err),
+        });
+        std.process.exit(1);
+    };
+}
+
+/// Whether an otherwise idle pass may park the ring.
+///
+/// A pending snapshot push forbids parking: nothing but this thread would send
+/// it, so the kernel has no reason to wake the thread that is waiting for its
+/// own submission. A visible completion also keeps the pass spinning; the race
+/// between this check and `park` is resolved by `io_uring_enter(GETEVENTS)`
+/// itself, because the ring is always ready to take another completion.
+fn mayPark(frame: *const Frame) bool {
+    return frame.snap.pending_push == null and !frame.ring.ring.checkCQNotEmpty();
+}
+
+/// Applies one `ShutdownDemandIdx`: the soft kind stops new sessions and lets
+/// the established ones finish, the hard kind stops on the loop's next pass.
+///
+/// Only the two flags move here; the teardown and the report stay in the loop,
+/// so every kind of demand ends in the same place. A repeated demand moves
+/// nothing: the drain is one-way, and a hard demand after a soft one keeps
+/// both flags. The soft drain also closes the accept gate, so the front stops
+/// routing new connections here (§6).
+fn onShutdownDemand(frame: *Frame, res: i32) void {
+    switch (res) {
+        messages.SoftShutdownMsgResult => {
+            if (frame.soft_draining) return;
+            frame.soft_draining = true;
+            frame.ctrl.setAccepting(frame.index_idx, false);
+            frame.logger.logger.info("index soft shutdown", .{ .ring_idx = frame.ring_idx });
+        },
+        messages.HardShutdownMsgResult => {
+            if (frame.stopping) return;
+            frame.stopping = true;
+            frame.logger.logger.info("index hard shutdown", .{ .ring_idx = frame.ring_idx });
+        },
+        // `MSG_RING` hands the sender's `msg_result` over verbatim, so an
+        // unknown value is a vocabulary mismatch, not a stop.
+        else => frame.logger.logger.warn("index ignored an unknown shutdown demand", .{
+            .ring_idx = frame.ring_idx,
+            .res = res,
+        }),
     }
 }
 
@@ -266,10 +250,11 @@ pub fn run(ctrl: *resources.Controller, role: resources.Role, logger: *resources
 fn stepCQE(frame: *Frame, cqe: zigring.CQE) void {
     switch (cqe.taskIdx()) {
         // The launch broadcast is a no-op for an index: it ignores the socket
-        // fd and keeps working off its ring and its inbox.
+        // fd and keeps working off its own ring.
         messages.StartWorkIdx => {},
-        // A payload-less wakeup: the inbox drain below delivers.
-        messages.IndexWakeupTaskIdx => {},
+        // The process' shutdown demand: `res` says soft or hard. The demand is
+        // the only shutdown signal an index gets.
+        messages.ShutdownDemandIdx => onShutdownDemand(frame, cqe.res),
         // A cross-task slot message, receiver-released on read exactly like the
         // elephant's arm. This is the elephant→index direction: the fd reply,
         // the abandon, the completion and the terminal reply all ride it (§4).
@@ -283,6 +268,7 @@ fn stepCQE(frame: *Frame, cqe: zigring.CQE) void {
             // flush it triggers) submits through the same window (§4).
             frame.snap.resync(frame.host());
             switch (task) {
+                .ClientLink => |link| onClientLink(frame, link),
                 .PeerLink => |link| onPeerLink(frame, link),
                 else => frame.snap.onReply(frame.host(), task),
             }
@@ -318,7 +304,7 @@ fn stepCQE(frame: *Frame, cqe: zigring.CQE) void {
                         // A negative `res` on a WAL read is the stop's second
                         // trigger; backpressure or a refused op only stops this
                         // walk.
-                        if (err == error.IO) frame.snap.onReadFault();
+                        if (err == error.IO) frame.snap.onReadFault(frame.host());
                     };
                 },
                 .greeting_send => |greet| {
@@ -801,6 +787,73 @@ fn onRetryTimer(
     startDial(frame, entry.host_idx);
 }
 
+/// The front handed a freshly accepted client socket over (§3.3). The common
+/// dispatch released the slot before this call, so the number has exactly one
+/// owner from here on: this thread.
+///
+/// Every check is a refusal: the descriptor is closed and the reason is logged.
+/// The skeleton owns no session state yet, so a link that passes every check is
+/// logged and closed again, exactly as the queue's `.create` used to do.
+fn onClientLink(frame: *Frame, link: @FieldType(cross_task.CrossTask, "ClientLink")) void {
+    var accepted = frame.ctrl.adoptSocket(link.fd);
+    const fd = frame.ctrl.borrowSocket(&accepted);
+
+    if (link.index_idx != frame.index_idx) {
+        frame.logger.logger.warn("client link refused: foreign index", .{
+            .ring_idx = frame.ring_idx,
+            .index_idx = frame.index_idx,
+            .link_index_idx = link.index_idx,
+            .fd = fd,
+        });
+        frame.ctrl.closeSocket(&accepted);
+        return;
+    }
+    if (!frame.ctrl.accepts(frame.index_idx)) {
+        frame.logger.logger.warn("client link refused: index not accepting", .{
+            .ring_idx = frame.ring_idx,
+            .index_idx = frame.index_idx,
+            .fd = fd,
+        });
+        frame.ctrl.closeSocket(&accepted);
+        return;
+    }
+    if (frame.snap.serve != .serving) {
+        frame.logger.logger.warn("client link refused: the WAL stopped this thread", .{
+            .ring_idx = frame.ring_idx,
+            .index_idx = frame.index_idx,
+            .wal_serve = @tagName(frame.snap.serve),
+            .fd = fd,
+        });
+        frame.ctrl.closeSocket(&accepted);
+        return;
+    }
+    if (frame.soft_draining) {
+        frame.logger.logger.warn("client link refused: index draining", .{
+            .ring_idx = frame.ring_idx,
+            .index_idx = frame.index_idx,
+            .fd = fd,
+        });
+        frame.ctrl.closeSocket(&accepted);
+        return;
+    }
+    if (frame.links_closed) {
+        frame.logger.logger.warn("client link refused: index drained", .{
+            .ring_idx = frame.ring_idx,
+            .index_idx = frame.index_idx,
+            .fd = fd,
+        });
+        frame.ctrl.closeSocket(&accepted);
+        return;
+    }
+
+    frame.logger.logger.info("index received session", .{
+        .ring_idx = frame.ring_idx,
+        .index_idx = frame.index_idx,
+        .fd = fd,
+    });
+    frame.ctrl.closeSocket(&accepted);
+}
+
 /// The front handed a promoted peer socket over (§3.2). The index re-validates
 /// what it was told and answers with the seven-byte greeting (§3.3).
 fn onPeerLink(frame: *Frame, link: @FieldType(cross_task.CrossTask, "PeerLink")) void {
@@ -870,8 +923,8 @@ fn onPeerLink(frame: *Frame, link: @FieldType(cross_task.CrossTask, "PeerLink"))
         rejectLink(frame, table, link, &accepted, .unknown_index);
         return;
     }
-    if (frame.snap.serve != .serving or frame.soft_draining) {
-        frame.logger.logger.warn("peer link refused: index draining", .{
+    if (!frame.ctrl.accepts(frame.index_idx)) {
+        frame.logger.logger.warn("peer link refused: index not accepting", .{
             .ring_idx = frame.ring_idx,
             .host_idx = link.host_idx,
         });
@@ -1661,9 +1714,9 @@ fn onPeerClose(frame: *Frame, host_idx: u8, epoch: u32, cqe: zigring.CQE) void {
     });
 }
 
-/// Steps the armed continuation outside the batch window (§5, D1). A reply
-/// only records the continuation; the pump is the sole reader that finishes
-/// it, and it never runs while `inbox.batch` holds an uncommitted cursor.
+/// Steps the armed continuation outside the CQ window (§5, D1). A reply only
+/// records the continuation; the pump is the sole reader that finishes it, and
+/// it never runs while a window holds an uncommitted cursor.
 fn drainPump(frame: *Frame) void {
     while (frame.snap.drainPending()) {
         if (frame.snap.drainQuiet()) {
@@ -1739,16 +1792,20 @@ fn drainReplay(
     }
 }
 
-/// Tells the parent front that this index has stopped. The front ignores the
-/// payload and reads its own per-index bit set instead.
+/// Tells the process that this index has stopped.
 ///
-/// The only direct push left on an index ring (`designs/wal-impl.md` §6): a
-/// shutdown report has no stream state of its own, and `pushMsgRing` leaves the
-/// stream window's cursors alone, so the two submission paths cannot diverge
-/// here. The WAL never takes this route.
-fn reportDrained(ring: *resources.RingStuff, front_ring: *zigring.Ring, ring_idx: u16) void {
+/// The report goes to the init ring, the same place the front and the elephants
+/// report to, so the process counts every thread of the shard itself and no
+/// front has to relay a child's stop. The only direct push left on an index
+/// ring (`designs/wal-impl.md` §6): a shutdown report has no stream state of its
+/// own, and `MSG_RING` leaves the stream window's cursors alone, so the two
+/// submission paths cannot diverge here. The WAL never takes this route.
+fn reportDone(ctrl: *resources.Controller, ring: *resources.RingStuff, ring_idx: u16) void {
     while (true) {
-        if (ring.ring.pushMsgRing(front_ring, messages.IndexDrainedIdx, ring_idx, .{})) |_| {
+        if (ring.ring.pushMsgRingFd(ctrl.init_ring.ring.fd, messages.ShutdownDoneIdx, ring_idx, .{})) |_| {
+            // The thread exits right after the report, so the closes and
+            // cancels the drain left in the SQ must go out here or not at all.
+            ring.submitPending();
             return;
         } else |err| switch (err) {
             error.RingFull => std.atomic.spinLoopHint(),
@@ -1756,9 +1813,14 @@ fn reportDrained(ring: *resources.RingStuff, front_ring: *zigring.Ring, ring_idx
     }
 }
 
-test "front message carries an owned descriptor" {
-    const task: FrontMessage = .{ .create = .{ .fd = 5 } };
-    try std.testing.expectEqual(@as(posix.fd_t, 5), task.create.fd);
+test "the index intake carries no queue" {
+    // Every task reaches an index as a completion on its own ring, so the
+    // module exports no inbound queue type and nothing can become a second
+    // owner of a descriptor or of a shutdown signal. The window cap is the
+    // whole replacement configuration.
+    try std.testing.expect(!@hasDecl(@This(), "FrontMessage"));
+    try std.testing.expect(!@hasDecl(@This(), "Inbox"));
+    try std.testing.expectEqual(@as(u32, 64), queue_batch_k);
 }
 
 /// The records the end-to-end test writes, each one a `create` op's payload.
@@ -1810,14 +1872,12 @@ test "plain-mode records replay into a fresh data set after a reopen" {
     defer testing.allocator.free(dir);
 
     var cfg: config.Config = .{
-        .fronts = 1,
         .indexes = 1,
         .elephants = 1,
         .queue_depth = 64,
         .cross_task_slots = 8,
         .sqpoll_threads = 1,
         .ring_slots_capacity = 4096,
-        .index_inbox_capacity = 8,
         .wal = .{ .plain = .{ .dir = dir, .buffers = 32, .lba = config.kib(1) } },
         .logging = .{
             .method = .{ .json = {} },
@@ -1916,14 +1976,12 @@ test "plain-mode records replay into a fresh data set after a reopen" {
 /// battery, and an explicit elephant count and snapshot block.
 fn testConfig(dir: []const u8, hosts: u32, elephants: u16, snapshots: config.Snapshots) config.Config {
     return .{
-        .fronts = 1,
         .indexes = 1,
         .elephants = elephants,
         .queue_depth = 64,
         .cross_task_slots = 8,
         .sqpoll_threads = 1,
         .ring_slots_capacity = 4096,
-        .index_inbox_capacity = 8,
         .wal = .{ .plain = .{ .dir = dir, .buffers = 8, .lba = config.kib(1), .hosts = hosts } },
         .snapshots = snapshots,
         .logging = .{
@@ -1943,7 +2001,6 @@ fn testFrame(
     return .{
         .ctrl = ctrl,
         .ring = &ctrl.rings[ring_idx],
-        .front_ring = &ctrl.rings[0].ring,
         .logger = logger,
         .ring_idx = ring_idx,
         .index_idx = 0,
@@ -1966,6 +2023,119 @@ fn cqeBefore(ring: *zigring.Ring, deadline_ns: u64) ?zigring.CQE {
         std.atomic.spinLoopHint();
     }
     return null;
+}
+
+/// Spins until `ring` holds at least `want` completions or the deadline passes.
+fn waitCqAtLeast(ring: *zigring.Ring, want: u32, timeout_ns: u64) !void {
+    const deadline = zigring.monotonicNs() + timeout_ns;
+    while (ring.cq_tail.* -% ring.cq_head.* < want) {
+        if (zigring.monotonicNs() >= deadline) return error.CqeTimeout;
+        std.atomic.spinLoopHint();
+    }
+}
+
+/// Pushes `count` payload-less completions from ring 0 into ring 1, retrying a
+/// full submission queue the way a producer does.
+fn postQuietCompletions(ctrl: *resources.Controller, count: u32) !void {
+    var i: u32 = 0;
+    while (i < count) : (i += 1) {
+        while (true) {
+            if (ctrl.rings[0].ring.pushMsgRingFd(
+                ctrl.rings[1].ring.fd,
+                messages.StartWorkIdx,
+                i,
+                .{},
+            )) |_| break else |err| switch (err) {
+                error.RingFull => std.atomic.spinLoopHint(),
+            }
+        }
+    }
+}
+
+test "the index loop drains the CQ through a batch window" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = testConfig(dir, 1, 0, .{});
+    // Enough room for more than one window in flight.
+    cfg.queue_depth = 256;
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+
+    try ctrl.initRing(0, 1);
+    defer ctrl.rings[0].deinit();
+    try ctrl.initRing(1, 1);
+    defer ctrl.rings[1].deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer dropTestLogger(&ctrl, logger);
+
+    var frame = testFrame(&ctrl, 1, logger, &.{});
+
+    const pending = queue_batch_k + 8;
+    try postQuietCompletions(&ctrl, pending);
+    try waitCqAtLeast(&ctrl.rings[1].ring, pending, 5 * std.time.ns_per_s);
+
+    // One pass publishes at most one window, even though more is visible: the
+    // ring's consumed head moves by the cap and stops there.
+    const head_before = ctrl.rings[1].ring.cq_head.*;
+    drainWindow(&frame);
+    try testing.expectEqual(head_before + queue_batch_k, ctrl.rings[1].ring.cq_head.*);
+
+    // The next pass takes the remainder.
+    drainWindow(&frame);
+    try testing.expectEqual(head_before + pending, ctrl.rings[1].ring.cq_head.*);
+
+    // An empty ring publishes nothing.
+    drainWindow(&frame);
+    try testing.expectEqual(head_before + pending, ctrl.rings[1].ring.cq_head.*);
+}
+
+test "an empty pass parks only when no push is pending" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = testConfig(dir, 1, 0, .{});
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+
+    try ctrl.initRing(0, 1);
+    defer ctrl.rings[0].deinit();
+    try ctrl.initRing(1, 1);
+    defer ctrl.rings[1].deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer dropTestLogger(&ctrl, logger);
+
+    var frame = testFrame(&ctrl, 1, logger, &.{});
+
+    // An idle ring with nothing visible may park.
+    try testing.expect(mayPark(&frame));
+
+    // A deferred snapshot push forbids parking: only this thread would send
+    // it, so nothing else can wake the ring on its behalf.
+    frame.snap.pending_push = .{ .slot_idx = 0, .target_ring_idx = 2 };
+    try testing.expect(!mayPark(&frame));
+    frame.snap.pending_push = null;
+
+    // A visible completion keeps the pass spinning too.
+    try postQuietCompletions(&ctrl, 1);
+    try waitCqAtLeast(&ctrl.rings[1].ring, 1, 5 * std.time.ns_per_s);
+    try testing.expect(!mayPark(&frame));
+
+    // Once the window is published, the pass may park again.
+    drainWindow(&frame);
+    try testing.expect(mayPark(&frame));
 }
 
 test "the cross-task arm releases the slot it read" {
@@ -2018,6 +2188,387 @@ test "the cross-task arm releases the slot it read" {
     // procedure.
     try testing.expectEqual(full, ctrl.cross_slots.freeCount());
     try testing.expect(frame.snap.procedure == null);
+}
+
+/// Whether `fd` reports end of stream within a short deadline. A live
+/// connection leaves the poll waiting, so a test that expects the close can
+/// never hang on it.
+fn readsEndOfStream(fd: posix.fd_t) !bool {
+    var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
+    if (try posix.poll(&fds, 2000) == 0) return false;
+    var byte: [1]u8 = undefined;
+    return try posix.read(fd, &byte) == 0;
+}
+
+test "an index adopts a client link" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = testConfig(dir, 1, 0, .{});
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+
+    // Ring 0 is the front's, ring 1 the index's own.
+    try ctrl.initRing(0, 1);
+    defer ctrl.rings[0].deinit();
+    try ctrl.initRing(1, 1);
+    defer ctrl.rings[1].deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer dropTestLogger(&ctrl, logger);
+
+    var frame = testFrame(&ctrl, 1, logger, &.{});
+    // The gate opens at startup, before `INITIALIZED`; without it the link is
+    // refused before any of the checks below run.
+    ctrl.setAccepting(frame.index_idx, true);
+
+    const fds = try socketPair();
+    var front = ctrl.adoptSocket(fds[0]);
+    var peer = ctrl.adoptSocket(fds[1]);
+    defer ctrl.closeSocket(&front);
+    defer ctrl.closeSocket(&peer);
+
+    const full = ctrl.cross_slots.freeCount();
+    const slot_idx = try ctrl.cross_slots.acquire();
+    ctrl.cross_slots.at(slot_idx).* = .{ .ClientLink = .{
+        .fd = ctrl.borrowSocket(&front),
+        .index_idx = 0,
+    } };
+    // The post is the ownership transfer: the front keeps nothing.
+    ctrl.disownSocket(&front);
+
+    try ctrl.rings[0].ring.pushMsgRingFd(
+        ctrl.rings[1].ring.fd,
+        messages.CrossTaskMessageIdx,
+        slot_idx,
+        .{},
+    );
+
+    const cqe = cqeBefore(&ctrl.rings[1].ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
+        return error.ClientLinkCqeTimeout;
+    try testing.expectEqual(messages.CrossTaskMessageIdx, cqe.taskIdx());
+    stepCQE(&frame, cqe);
+
+    // The common dispatch released the slot before the branch adopted the
+    // number, and the number it adopted was the front's end of the pair: the
+    // close the peer observes is the index's own.
+    try testing.expectEqual(full, ctrl.cross_slots.freeCount());
+    try testing.expect(try readsEndOfStream(ctrl.borrowSocket(&peer)));
+}
+
+test "a client link with a foreign index is closed" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = testConfig(dir, 1, 0, .{});
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer dropTestLogger(&ctrl, logger);
+
+    var frame = testFrame(&ctrl, 1, logger, &.{});
+    try testing.expectEqual(@as(u16, 0), frame.index_idx);
+
+    const fds = try socketPair();
+    var front = ctrl.adoptSocket(fds[0]);
+    var peer = ctrl.adoptSocket(fds[1]);
+    defer ctrl.closeSocket(&peer);
+
+    // The message was addressed to this ring's number, so a payload that names
+    // another index is a miss the receiver refuses instead of adopting.
+    onClientLink(&frame, .{ .fd = ctrl.takeSocket(&front), .index_idx = 1 });
+
+    try testing.expect(!front.isHeld());
+    try testing.expect(try readsEndOfStream(ctrl.borrowSocket(&peer)));
+}
+
+test "a client link is closed while the WAL is not serving" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = testConfig(dir, 1, 0, .{});
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer dropTestLogger(&ctrl, logger);
+
+    // A stopped and a frozen WAL both deny the front intake, and both leave the
+    // descriptor closed and the peer with end of stream.
+    for ([_]snapshot.Serve{ .stopped, .frozen }) |serve| {
+        var frame = testFrame(&ctrl, 1, logger, &.{});
+        frame.snap.serve = serve;
+        // Only the WAL path is under test here, so the gate stays open.
+        ctrl.setAccepting(frame.index_idx, true);
+
+        const pair = try socketPair();
+        var handed = ctrl.adoptSocket(pair[0]);
+        var watcher = ctrl.adoptSocket(pair[1]);
+        defer ctrl.closeSocket(&watcher);
+
+        onClientLink(&frame, .{ .fd = ctrl.takeSocket(&handed), .index_idx = 0 });
+
+        try testing.expect(!handed.isHeld());
+        try testing.expect(try readsEndOfStream(ctrl.borrowSocket(&watcher)));
+    }
+}
+
+test "a client link is closed while the index drains" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = testConfig(dir, 1, 0, .{});
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer dropTestLogger(&ctrl, logger);
+
+    // The other two refusals of §3.3: the soft drain still has sessions to
+    // close, and the final drain already closed every link.
+    for ([_]bool{ false, true }) |closed| {
+        var frame = testFrame(&ctrl, 1, logger, &.{});
+        frame.soft_draining = !closed;
+        frame.links_closed = closed;
+        // The drain alone is under test, so the gate stays open.
+        ctrl.setAccepting(frame.index_idx, true);
+
+        const pair = try socketPair();
+        var handed = ctrl.adoptSocket(pair[0]);
+        var watcher = ctrl.adoptSocket(pair[1]);
+        defer ctrl.closeSocket(&watcher);
+
+        onClientLink(&frame, .{ .fd = ctrl.takeSocket(&handed), .index_idx = 0 });
+
+        try testing.expect(!handed.isHeld());
+        try testing.expect(try readsEndOfStream(ctrl.borrowSocket(&watcher)));
+    }
+}
+
+test "a client link is closed when the gate is closed" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = testConfig(dir, 1, 0, .{});
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer dropTestLogger(&ctrl, logger);
+
+    var frame = testFrame(&ctrl, 1, logger, &.{});
+    // The gate was never opened, and the WAL is serving every session: the
+    // refusal here is the gate's own, not the WAL's.
+    try testing.expect(!ctrl.accepts(frame.index_idx));
+    try testing.expectEqual(snapshot.Serve.serving, frame.snap.serve);
+
+    const pair = try socketPair();
+    var handed = ctrl.adoptSocket(pair[0]);
+    var watcher = ctrl.adoptSocket(pair[1]);
+    defer ctrl.closeSocket(&watcher);
+
+    onClientLink(&frame, .{ .fd = ctrl.takeSocket(&handed), .index_idx = 0 });
+
+    try testing.expect(!handed.isHeld());
+    try testing.expect(try readsEndOfStream(ctrl.borrowSocket(&watcher)));
+}
+
+/// One index ring fed by a synthetic process ring, for the shutdown-demand
+/// tests: the demand arrives exactly as `main.shutdown` sends it.
+const DemandFixture = struct {
+    cfg: config.Config = undefined,
+    ctrl: resources.Controller = undefined,
+    logger: *resources.LoggerStuff = undefined,
+    sets: [1]state.IndexState = undefined,
+    frame: Frame = undefined,
+
+    fn init(self: *DemandFixture, dir: []const u8) !void {
+        self.cfg = testConfig(dir, 1, 0, .{});
+        try self.ctrl.init(std.testing.allocator, &self.cfg);
+        try self.ctrl.initRing(0, 1);
+        try self.ctrl.initRing(1, 1);
+        self.logger = try self.ctrl.getLogger(1);
+        for (&self.sets) |*st| try self.ctrl.initIndexState(st);
+        self.frame = testFrame(&self.ctrl, 1, self.logger, &self.sets);
+    }
+
+    fn deinit(self: *DemandFixture) void {
+        for (&self.sets) |*st| self.ctrl.deinitIndexState(st);
+        dropTestLogger(&self.ctrl, self.logger);
+        self.ctrl.rings[1].deinit();
+        self.ctrl.rings[0].deinit();
+        self.ctrl.deinit();
+    }
+
+    /// One live session in the index's own data set, so a soft drain has
+    /// something to wait for.
+    fn openSession(self: *DemandFixture) !void {
+        try self.ctrl.compensators.put("marker", .{ .bind = "10.0.0.1", .port = 20301 });
+        try self.ctrl.applyIndexOp(&self.sets[0], .{ .create = .{
+            .compensator = "marker",
+            .payload = "demand",
+        } });
+    }
+
+    /// Pushes one demand into the index ring and steps its completion through
+    /// the ordinary dispatch, as the service loop would.
+    fn demand(self: *DemandFixture, res: u32) !void {
+        try self.ctrl.rings[0].ring.pushMsgRingFd(
+            self.ctrl.rings[1].ring.fd,
+            messages.ShutdownDemandIdx,
+            res,
+            .{},
+        );
+        const cqe = cqeBefore(&self.ctrl.rings[1].ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
+            return error.ShutdownDemandCqeTimeout;
+        try std.testing.expectEqual(messages.ShutdownDemandIdx, cqe.taskIdx());
+        stepCQE(&self.frame, cqe);
+    }
+};
+
+test "a soft demand drains the index without closing sessions" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var fixture: DemandFixture = .{};
+    try fixture.init(dir);
+    defer fixture.deinit();
+    try fixture.openSession();
+
+    try fixture.demand(messages.SoftShutdownMsgResult);
+
+    // The drain is announced, not carried out: the hard stop is not taken and
+    // the links stay up for the session that is still open.
+    try testing.expect(fixture.frame.soft_draining);
+    try testing.expect(!fixture.frame.stopping);
+    try testing.expect(!fixture.frame.links_closed);
+    try testing.expectEqual(@as(usize, 1), fixture.sets[0].sessions.count());
+}
+
+test "a hard demand stops the index at once" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var fixture: DemandFixture = .{};
+    try fixture.init(dir);
+    defer fixture.deinit();
+    try fixture.openSession();
+
+    try fixture.demand(messages.HardShutdownMsgResult);
+
+    // The loop takes the open session down on its next pass; the handler only
+    // raises the flag, so nothing here waits for the drain.
+    try testing.expect(fixture.frame.stopping);
+}
+
+test "a repeated demand does not reset the drain" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var fixture: DemandFixture = .{};
+    try fixture.init(dir);
+    defer fixture.deinit();
+    try fixture.openSession();
+
+    try fixture.demand(messages.SoftShutdownMsgResult);
+    try fixture.demand(messages.SoftShutdownMsgResult);
+    try testing.expect(fixture.frame.soft_draining);
+    try testing.expect(!fixture.frame.stopping);
+
+    // A hard demand after a soft one keeps both flags, and a later soft demand
+    // cannot put the stop back: the drain runs one way only.
+    try fixture.demand(messages.HardShutdownMsgResult);
+    try fixture.demand(messages.SoftShutdownMsgResult);
+    try testing.expect(fixture.frame.soft_draining);
+    try testing.expect(fixture.frame.stopping);
+    try testing.expect(!fixture.frame.links_closed);
+    try testing.expectEqual(@as(usize, 1), fixture.sets[0].sessions.count());
+}
+
+test "the gate drops on soft drain" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var fixture: DemandFixture = .{};
+    try fixture.init(dir);
+    defer fixture.deinit();
+    try fixture.openSession();
+
+    // The gate opens at startup, before `INITIALIZED`; the front can route here.
+    fixture.ctrl.setAccepting(fixture.frame.index_idx, true);
+    try testing.expect(fixture.ctrl.accepts(0));
+
+    try fixture.demand(messages.SoftShutdownMsgResult);
+
+    // New sessions stop at the gate, while the open one keeps the drain going.
+    try testing.expect(!fixture.ctrl.accepts(0));
+    try testing.expect(fixture.frame.soft_draining);
+    try testing.expectEqual(@as(usize, 1), fixture.sets[0].sessions.count());
+}
+
+test "an index reports its stop to the process" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var fixture: DemandFixture = .{};
+    try fixture.init(dir);
+    defer fixture.deinit();
+
+    // The report leaves for the init ring, the same ring the front and the
+    // elephants report to. No front relays it any more, and no front has to
+    // wait for it.
+    reportDone(&fixture.ctrl, &fixture.ctrl.rings[1], fixture.frame.ring_idx);
+
+    const cqe = cqeBefore(&fixture.ctrl.init_ring.ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
+        return error.ShutdownDoneCqeTimeout;
+    try testing.expectEqual(messages.ShutdownDoneIdx, cqe.taskIdx());
+    try testing.expectEqual(@as(i32, 1), cqe.res);
 }
 
 test "the repeating ticker produces SnapshotTickIdx completions" {
@@ -2532,17 +3083,13 @@ test "a reply-triggered drain waits for the committed batch cursor" {
         std.atomic.spinLoopHint();
     }
 
-    var inbox: Inbox = undefined;
-    try inbox.init(testing.allocator, 8, &ctrl.rings[1].ring);
-    defer inbox.deinit();
-
-    // The batch window consumes the reply but does not publish its cursor yet.
+    // The CQ window consumes the reply but does not publish its cursor yet.
     const before = ctrl.rings[1].ring.cq_head.*;
-    const batch = inbox.batch(64, 0) orelse return error.MissingBatch;
-    const reply = batch.ring.popCQE() orelse return error.MissingCqe;
+    var batch = ctrl.rings[1].ring.batchedCQ(queue_batch_k) orelse return error.MissingBatch;
+    const reply = batch.popCQE() orelse return error.MissingCqe;
     try testing.expectEqual(messages.CrossTaskMessageIdx, reply.taskIdx());
     stepCQE(&frame, reply);
-    try batch.ring.commit();
+    try batch.commit();
 
     // The reply armed the continuation and was handled once: the head moved
     // exactly one completion forward, and the swap waits for the pump.
@@ -2728,7 +3275,7 @@ test "the end-to-end plain-mode procedure commits, swaps and replays" {
     cfg.wal = .{ .plain = .{ .dir = dir, .buffers = 2048, .hosts = 1, .lba = config.kib(1) } };
     const states = [_]u128{ 0x101, 0x102, 0x103, 0x104, 0x105 };
     const old_tag: u128 = 0x100;
-    const elephant_ring: u16 = cfg.fronts + cfg.indexes;
+    const elephant_ring: u16 = 1 + cfg.indexes;
 
     // 19 framing bytes plus a 600 KiB payload fills exactly 600 one-KiB
     // buffers, so the record ends on a buffer boundary and is durable at once.
@@ -3150,7 +3697,7 @@ fn runJ2Row(row: J2Row) !void {
     // snapshot, writer, (bring-tail) and replay.
     try f.reopen();
 
-    const ring_idx: u16 = f.cfg.fronts;
+    const ring_idx: u16 = 1 + index;
     try f.ctrl.initRing(ring_idx, 1);
     defer f.ctrl.rings[ring_idx].deinit();
     const logger = try f.ctrl.getLogger(ring_idx);
@@ -3241,7 +3788,7 @@ test "startup's bring-tail recovers the inter-write cut's surplus record" {
 
     try f.reopen();
 
-    const ring_idx: u16 = f.cfg.fronts;
+    const ring_idx: u16 = 1 + index;
     try f.ctrl.initRing(ring_idx, 1);
     defer f.ctrl.rings[ring_idx].deinit();
     const logger = try f.ctrl.getLogger(ring_idx);
@@ -3426,7 +3973,7 @@ test "a failed registry rename leaves the old line winning and recovery-correct"
     cfg.wal = .{ .plain = .{ .dir = dir, .buffers = 2048, .hosts = 1, .lba = config.kib(1) } };
     const old_tag: u128 = 0x100;
     const states = [_]u128{ 0x101, 0x102, 0x103, 0x104 };
-    const elephant_ring: u16 = cfg.fronts + cfg.indexes;
+    const elephant_ring: u16 = 1 + cfg.indexes;
 
     // 19 framing bytes plus a 600 KiB payload fills exactly 600 one-KiB
     // buffers, so the record ends on a buffer boundary and is durable at once.
@@ -3618,6 +4165,9 @@ const LinkFixture = struct {
         self.logger = try self.ctrl.getLogger(1);
         for (&self.sets) |*st| try self.ctrl.initIndexState(st);
         self.frame = testFrame(&self.ctrl, 1, self.logger, &self.sets);
+        // `runThread` opens the gate before `INITIALIZED`; a fixture that
+        // accepts links has to open it the same way.
+        self.ctrl.setAccepting(self.frame.index_idx, true);
     }
 
     fn deinit(self: *LinkFixture) void {
@@ -4063,6 +4613,68 @@ test "a peer link with a foreign ring exponent is rejected" {
     onGreetingSend(&f.frame, entry, entry.epoch, cqe);
     try testing.expectEqual(cluster_transport.LinkState.none, entry.state);
     try testing.expect(!entry.fd.isHeld());
+}
+
+test "the peer link check reads the accept gate" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: LinkFixture = undefined;
+    try f.init(dir);
+    defer f.deinit();
+
+    // A WAL that left `.serving` and a soft drain both drop the gate, so a
+    // candidate arriving then is refused on the spot: no entry is created and
+    // the peer reads end of stream.
+    f.ctrl.setAccepting(f.frame.index_idx, false);
+    try testing.expectEqual(snapshot.Serve.serving, f.frame.snap.serve);
+
+    const refused = try socketPair();
+    defer _ = std.os.linux.close(refused[1]);
+    onPeerLink(&f.frame, .{
+        .fd = refused[0],
+        .host_idx = 1,
+        .index_idx = 0,
+        .version = cluster_transport.VERSION,
+        .ring_ops_exponent = f.ctrl.cfg.ring_ops_exponent,
+        .source_ok = true,
+    });
+
+    try testing.expect(f.ctrl.link_tables[0].get(1) == null);
+    var byte: [1]u8 = undefined;
+    try testing.expectEqual(@as(usize, 0), try std.posix.read(refused[1], &byte));
+
+    // The same candidate goes up once the gate opens: the check reads the
+    // gate itself, not the WAL state it is derived from.
+    f.ctrl.setAccepting(f.frame.index_idx, true);
+    const accepted = try socketPair();
+    defer _ = std.os.linux.close(accepted[1]);
+    onPeerLink(&f.frame, .{
+        .fd = accepted[0],
+        .host_idx = 1,
+        .index_idx = 0,
+        .version = cluster_transport.VERSION,
+        .ring_ops_exponent = f.ctrl.cfg.ring_ops_exponent,
+        .source_ok = true,
+    });
+
+    const entry = f.ctrl.link_tables[0].get(1) orelse return error.MissingLinkEntry;
+    try testing.expectEqual(cluster_transport.LinkState.greeting, entry.state);
+
+    var buf: [cluster_transport.REPLY_LEN]u8 = undefined;
+    const got = try std.posix.read(accepted[1], &buf);
+    try testing.expectEqual(@as(usize, cluster_transport.REPLY_LEN), got);
+    try testing.expectEqual(cluster_transport.Verdict.ok, (try cluster_transport.decodeReply(&buf)).verdict);
+
+    const cqe = cqeBefore(&f.ctrl.rings[1].ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
+        return error.GreetingCqeTimeout;
+    onGreetingSend(&f.frame, entry, entry.epoch, cqe);
+    try testing.expectEqual(cluster_transport.LinkState.up, entry.state);
+    cancelKeepalive(&f.frame, entry);
 }
 
 /// Sets up an established link between the entry and a live socket pair: the

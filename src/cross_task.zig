@@ -7,16 +7,15 @@
 //! releases it.
 //!
 //! Not every piece of cross-thread traffic needs a slot: tiny control
-//! notifications (init acknowledgements, "I have drained" reports, shutdown
-//! demands that fit in a single bit) travel as a reserved `taskIdx` plus a
-//! one-word `msg_result`. Slots are reserved for payloads that do not fit in
-//! the two `u64` words a `MSG_RING` CQE carries, which in the skeleton means
-//! the server-socket descriptor distribution.
+//! notifications (init acknowledgements, stop reports, shutdown demands that
+//! fit in a single word) travel as a reserved `taskIdx` plus a one-word
+//! `msg_result`. Slots are reserved for payloads that do not fit in the two
+//! `u64` words a `MSG_RING` CQE carries, which in the skeleton means the
+//! server-socket descriptor distribution and the accepted-client hand-over.
 
 const std = @import("std");
 const posix = std.posix;
 const messages = @import("messages.zig");
-const index_inbox = @import("index_inbox.zig");
 
 /// Kept as the neutral, zero-information payload so tests and unused slots have
 /// something valid to hold. `zigring.Slots` stores values by copy and never
@@ -25,31 +24,11 @@ pub const CrossTaskPlaceholder = struct {};
 
 /// CrossTask descriptor for tasks that travel between different OS threads.
 pub const CrossTask = union(enum) {
-    /// Process -> front/elephant ring: begin shutting down. `hard` escalates
-    /// from "finish the current operation, then drain" to "drop everything
-    /// now"; the skeleton distinguishes them in the front/elephant handlers.
-    ShutdownDemand: struct {
-        hard: bool,
-    },
-
-    /// Front -> index: stop accepting new sessions and drain. The normal path
-    /// is the index inbox (`index.FrontMessage.shutdown_soft`); this slot-borne
-    /// variant exists for a front that no longer trusts the inbox.
-    SoftShutdown: struct {
-        ring_idx: u16,
-    },
-
     /// Process -> worker: the listening socket. The skeleton sends it in the
     /// `res` word of the `START_WORK` broadcast instead of through a slot; the
     /// variant stays part of the vocabulary for senders that need a slot.
     ServerSocket: struct {
         fd: posix.fd_t,
-    },
-
-    /// Index -> its front: "I have drained and am exiting". The front collects
-    /// these to satisfy the shutdown deadline.
-    IndexDrained: struct {
-        ring_idx: u16,
     },
 
     /// Index -> elephant: create the new WAL file.
@@ -91,6 +70,15 @@ pub const CrossTask = union(enum) {
 
     /// Elephant -> index: terminal reply; the in-flight flag clears on it.
     SnapshotDone: struct {},
+
+    /// Front -> index: an accepted client socket. The front hands the
+    /// descriptor over once and never touches it again; `index_idx` is the
+    /// receiver's self-check, because the message is addressed to ring
+    /// `1 + index_idx` and a miss would silently start the session elsewhere.
+    ClientLink: struct {
+        fd: posix.fd_t,
+        index_idx: u16,
+    },
 
     /// Front -> index: a promoted peer socket. The front hands the descriptor
     /// over once and never touches it again; `source_ok` is the reduced
@@ -136,6 +124,9 @@ comptime {
     }
     std.debug.assert(@sizeOf(CrossTask) <= 16);
     std.debug.assert(@sizeOf(SnapshotSlot) <= 16);
+    // The client hand-over is two words: the descriptor and the receiver's
+    // index. The tag then fits the same sixteen bytes as the peer payload.
+    std.debug.assert(@sizeOf(@FieldType(CrossTask, "ClientLink")) == 8);
 }
 
 const expect = std.testing.expect;
@@ -143,24 +134,12 @@ const expectEqual = std.testing.expectEqual;
 
 test "variants round-trip through a slot" {
     var slots: @import("cross_task_slots.zig").CrossTaskSlots = undefined;
-    try slots.init(std.testing.allocator, 8);
+    try slots.init(std.testing.allocator, 6);
     defer slots.deinit();
 
     const a = try slots.acquire();
     slots.at(a).* = .{ .ServerSocket = .{ .fd = 42 } };
     try expectEqual(@as(posix.fd_t, 42), slots.at(a).ServerSocket.fd);
-
-    const b = try slots.acquire();
-    slots.at(b).* = .{ .ShutdownDemand = .{ .hard = true } };
-    try expect(slots.at(b).ShutdownDemand.hard);
-
-    const c = try slots.acquire();
-    slots.at(c).* = .{ .IndexDrained = .{ .ring_idx = 7 } };
-    try expectEqual(@as(u16, 7), slots.at(c).IndexDrained.ring_idx);
-
-    const d = try slots.acquire();
-    slots.at(d).* = .{ .SoftShutdown = .{ .ring_idx = 2 } };
-    try expectEqual(@as(u16, 2), slots.at(d).SoftShutdown.ring_idx);
 
     // One snapshot request and one reply per direction.
     const e = try slots.acquire();
@@ -193,7 +172,28 @@ test "variants round-trip through a slot" {
     slots.at(h).* = .{ .PeerServerSocket = .{ .fd = 12 } };
     try expectEqual(@as(posix.fd_t, 12), slots.at(h).PeerServerSocket.fd);
 
+    const i = try slots.acquire();
+    slots.at(i).* = .{ .ClientLink = .{ .fd = 13, .index_idx = 4 } };
+    try expectEqual(@as(posix.fd_t, 13), slots.at(i).ClientLink.fd);
+    try expectEqual(@as(u16, 4), slots.at(i).ClientLink.index_idx);
+
     try std.testing.expectError(error.CrossTaskFull, slots.acquire());
+}
+
+test "a client link payload roundtrips through a slot" {
+    var slots: @import("cross_task_slots.zig").CrossTaskSlots = undefined;
+    try slots.init(std.testing.allocator, 1);
+    defer slots.deinit();
+
+    // Both words survive the hand-over: the descriptor the receiver adopts and
+    // the index it checks itself against.
+    const slot = try slots.acquire();
+    slots.at(slot).* = .{ .ClientLink = .{ .fd = 21, .index_idx = 2 } };
+
+    const link = slots.at(slot).ClientLink;
+    try expectEqual(@as(posix.fd_t, 21), link.fd);
+    try expectEqual(@as(u16, 2), link.index_idx);
+    try expectEqual(@as(usize, 8), @sizeOf(@FieldType(CrossTask, "ClientLink")));
 }
 
 test "the snapshot requests carry a job and the replies carry status alone" {
@@ -246,9 +246,21 @@ test "the snapshot slot payload is two words" {
     try expectEqual(@as(usize, 0), @backingInt(SnapshotSlotStatus.idle));
 }
 
-test "control codes stay out of the wakeup space" {
-    // Control codes must not collide with the inbox protocol's payload-less
-    // wakeup base.
-    try expect(messages.ShutdownTickMsgResult < index_inbox.NoPayloadMsgResultBase);
-    try expectEqual(@as(u32, index_inbox.NoPayloadMsgResultBase + 1), index_inbox.IndexWakeupMsgResult);
+test "a shutdown demand travels without a slot" {
+    // The demand and the stop report are control messages: a reserved
+    // `taskIdx` plus one word of `res`, never a `CrossTaskSlots` entry. The
+    // slot-borne shutdown vocabulary is gone with the per-front drain.
+    try expect(messages.isReserved(messages.ShutdownDemandIdx));
+    try expect(messages.isReserved(messages.ShutdownDoneIdx));
+    try expect(!@hasField(CrossTask, "ShutdownDemand"));
+    try expect(!@hasField(CrossTask, "SoftShutdown"));
+    try expect(!@hasField(CrossTask, "IndexDrained"));
+}
+
+test "control codes stay positive and below the payload space" {
+    // `MSG_RING` hands the sender's `msg_result` over verbatim, so a control
+    // code must stay positive (an errno is negative) and below the old
+    // payload-less wakeup base.
+    try expect(messages.ShutdownTickMsgResult > 0);
+    try expect(messages.ShutdownTickMsgResult < messages.control_msg_result_limit);
 }

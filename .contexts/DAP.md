@@ -108,17 +108,28 @@ Long flags accept `--name value` and `--name=value`. Short flags are always expl
 pub fn Flag(comptime T: type) type
 ```
 
-| Field        | Type                                         | Default             | Meaning                        |
-| ------------ | -------------------------------------------- | ------------------- | ------------------------------ |
-| `long`       | `?String`                                    | `null` (field name) | Long wire name.                |
-| `short`      | `?String`                                    | `null`              | Short alias, without the dash. |
-| `default`    | `?Default(T)`                                | `null`              | Env or direct default.         |
-| `validation` | `?fn (Allocator, T) Allocator.Error!?String` | `null`              | Value check.                   |
-| `help`       | `String`                                     | `""`                | Help description.              |
-| `i18n`       | `?String`                                    | `null`              | Translation key for `help`.    |
-| `completion` | `?Completion.Predictor`                      | `null`              | Completion value source.       |
+| Field               | Type                                         | Default             | Meaning                          |
+| ------------------- | -------------------------------------------- | ------------------- | -------------------------------- |
+| `long`              | `?String`                                    | `null` (field name) | Long wire name.                  |
+| `short`             | `?String`                                    | `null`              | Short alias, without the dash.   |
+| `shortonly`         | `bool`                                       | `false`             | Drop the long spelling.          |
+| `value_placeholder` | `?String`                                    | `null`              | Override the `<VAL>` placeholder.|
+| `default`           | `?Default(T)`                                | `null`              | Env or direct default.           |
+| `validation`        | `?fn (Allocator, T) Allocator.Error!?String` | `null`              | Value check.                     |
+| `help`              | `String`                                     | `""`                | Help description.                |
+| `i18n`              | `?String`                                    | `null`              | Translation key for `help`.      |
+| `completion`        | `?Completion.Predictor`                      | `null`              | Completion value source.         |
 
 A non-boolean flag consumes one value. A boolean flag consumes no value.
+
+A declared `short` is exactly one ASCII byte from `[0-9A-Za-z]`; digits are legal, so `-1`/`-2` work.
+
+`shortonly = true` makes the flag reachable only as `-<short>`: it requires `short`, forbids an explicit `long`, and
+makes `--field` an unknown flag (with the usual typo suggestion). Help renders it as `-C=PLACEHOLDER` or `[-c]` with no
+`--long` form and no `", "` separator.
+
+`value_placeholder` overrides the `<VAL>` text in help; the default is the long name (or field name) uppercased. A
+direct default still wins in the flag section, and a `bool` flag may not declare one.
 
 Write `help` as a sentence ending with a period. Keep the existing punctuation when the text already ends with `!`, `?`,
 `...`, a Unicode ellipsis (`…`), or a Unicode/full-width period (`。`, `．`); Simplified Chinese uses `。`.
@@ -542,6 +553,19 @@ stored in the `View`
 console mode; an old Windows console without virtual terminal processing therefore stays plain. A custom *renderer*
 receives the downgraded `HelpData` but may emit its own escapes, which are outside dap's control.
 
+Width is decided independently of color, per path:
+
+| Path                            | Destination       | Width                                                        |
+| ------------------------------- | ----------------- | ------------------------------------------------------------ |
+| `-h`/`--help` intercept         | stdout            | terminal query, then `COLUMNS`, then the declared target      |
+| `CLI.usage(view)`               | stdout            | terminal query, then the declared target (no `COLUMNS`)       |
+| failure page / diagnostics      | stderr            | terminal query, then `COLUMNS`, then the declared target      |
+| `helpText`                      | stdout            | terminal query, then the declared target (no `COLUMNS`)       |
+| `helpData()` and custom renders | none              | exactly `App.target_usage_width`, the OS is never queried     |
+
+`COLUMNS` is consulted only on paths that own the process `Init`, because `usage` and `helpText` receive none. A
+measured width is clamped into `[40, App.target_usage_width]`.
+
 ### 8.2 `App` renderer configuration
 
 ```zig
@@ -562,8 +586,13 @@ pub const HelpRendererHighlight = union(enum) {
 };
 ```
 
+`App.target_usage_width` (default `100`, values below `80` are a compile error) is the desired usage-page width in
+terminal columns. It is a ceiling: the compact renderer narrows the page to the real terminal width when one is
+available, and never goes below 40 columns. Width and color are decided independently.
+
 A custom renderer receives the filled `HelpData`, the selected locale and the allocator, and returns a caller-owned
 string. Resolve keyed rows through `locale.require(key)`; a missing key is an error, never a literal fallback.
+`HelpData.width` is the page width the caller should honor (`0` means unbounded).
 
 ### 8.3 Compact layout
 
@@ -586,9 +615,14 @@ Group
 ```
 
 - Short and long names occupy aligned sub-columns. A value placeholder is `=DEFAULT` when a direct default exists,
-  `=$NAME` when only an environment default exists, and `=NAME` in upper case otherwise.
+  `=$NAME` when only an environment default exists, and `=NAME` in upper case otherwise (or the declared
+  `value_placeholder`).
 - A default that renders empty is quoted as `""`, both in the `=DEFAULT` placeholder and in the default clause.
-- Flag groups are ordered by name, with the ungrouped bucket first.
+- Flag groups are ordered by name, with the ungrouped bucket first. Inside a flag section the rows are ordered
+  `help` family, then `version` family, then by the lowercased long name (the lowercased short name for a `shortonly`
+  flag), compared bytewise and stably. `-h, --help` therefore leads its section, a declared `--version` follows, and a
+  `--verbose` that also owns `-v` stays in the normal run. The usage header, argument sections and command sections
+  keep declaration order.
 - Required flags render as `--name` or `--name=VALUE`; optional booleans render as `[--flag]`; positional arguments
   render as `<arg>` or `[<arg>]` when they have any default, including an environment-only one.
 - Optional (`?T`) flags are listed in the flags section but omitted from the usage header.
@@ -597,10 +631,37 @@ Group
 - `Alt` flags are not listed individually in the usage line. Each `Alt` renders one alternation clause, for example
   `(--file=FILE | --url=URL)`.
 
-An enumeration's branches are rendered after the help text. Let `left_size` be the widest left column in the section
-among rows narrower than 30; the right column starts at `H = 2 + left_size + 4` and is constant within a section. The
-value block never participates in `left_size`, and all widths are measured before highlight codes are inserted. A row
-with a left column of 30 or more moves its right content to a continuation line at the same `H`.
+All widths are *visual* widths: a CJK character occupies two columns, a combining mark none, everything else one. Every
+column figure below is measured on the raw text before highlight codes are inserted.
+
+Let `left_size` be the widest left column of the section, with no exclusions. The right column starts at
+`H = 2 + left_size + 4` and is constant within a section. There is no cap on `left_size`: a wide key pushes the help
+column instead of being wrapped.
+
+A flag section switches, as a whole, to the stacked form when the page is at most 60 columns wide or when its flag
+column (`indent.len + left_size + column_padding / 2`) is strictly more than 38% of the page width; never at width
+`0`, and exactly 38% stays two-column. The key keeps its own line and the help starts at column 10, wrapping at that
+same offset:
+
+```text
+  -h, --help
+          Show context-sensitive help.
+      --long-option=LONG-OPTION
+          Long option.
+```
+
+A key wider than the page is printed whole, and a row with no help and no clauses produces no second line. Argument
+and command sections never stack and always keep a two-column layout.
+
+The right-hand content (help, default clause, values clause) is wrapped greedily inside a window of `width - H`
+columns (at least 12 for argument sections, at least 1 for flags). A break is allowed after a run of ASCII spaces and
+immediately after CJK punctuation (`。`, `，`, `、`, `；`, `：`, `！`, `？`); CJK prose without spaces stays on one line.
+A word wider than the window is printed whole and never truncated. A literal newline in the text is a hard break. The
+usage header, the section headings and the left keys are never wrapped.
+
+The app description wraps with no indentation at the page width, and each diagnostic line does the same.
+
+An enumeration's branches are rendered after the help text. The value block never participates in `left_size`.
 
 Single-line form: at most four branches, none declaring help.
 
@@ -624,10 +685,13 @@ Column form: more than four branches, or at least one declaring help (the declar
 
 - The label line is `meta.possible_values` with trailing whitespace trimmed, at `H + 2`; each branch is a line at
   `H + 4`. The names column is as wide as the longest name in the block, including branches that print no help.
+- A branch's help follows `"  - "` and wraps with its continuation column at the start of that help text, i.e.
+  `H + 4 + name_width + 4`. In the stacked form `H` is already 10, so the same arithmetic applies.
 - A branch whose declared help resolves to empty, whether unkeyed or translated, prints only its name, with no `- ` and
   no trailing spaces. There is no trailing period anywhere in the block.
 - When the row's help text is empty and it has no default clause, the row ends at the left column and the block
   follows.
+- The single-line clause wraps as part of the row.
 - `Group` members and `Alt` branch flags take the same path. An empty `Enumeration` prints nothing.
 
 An argument adds a default clause in either form: the `meta.default_value` label, the value highlighted `flags_value`,
@@ -675,8 +739,10 @@ pub const HelpData = struct {
         i18n: ?String, // declared key, or null
     };
     pub const Flag = struct {
-        name: String,
+        name: String,                     // long spelling, else the field name
         short: ?String,
+        shortonly: bool = false,          // true: no long spelling exists
+        value_placeholder: ?String = null,// declared override, owned
         help: String,
         default: ?String,
         takes_value: bool,
@@ -711,6 +777,8 @@ pub const HelpData = struct {
     commands: []CommandInfo,
     error_text: ?String = null,
     highlight: HelpRendererHighlight = .{ .flat = {} },
+    target_usage_width: usize,          // the declaration's request
+    width: usize,                       // the page width; 0 is unbounded
 
     pub fn deinit(self: *HelpData, allocator: std.mem.Allocator) void;
     pub fn renderCompact(
@@ -722,9 +790,15 @@ pub const HelpData = struct {
 ```
 
 `usage_alts` holds one entry per `Alt`; its flag slices reference entries owned by `flag_groups`. `deinit` frees only
-the outer arrays for those slices. `error_text` is borrowed and is used by the failure page. The `i18n` keys and
-`info_i18n` are duplicated by `helpData`, owned by `HelpData` and freed by `deinit`; `renderCompact` resolves them
-through the passed locale.
+the outer arrays for those slices. `error_text` is borrowed and is used by the failure page. The `i18n` keys,
+`info_i18n` and `Flag.value_placeholder` are duplicated by `helpData`, owned by `HelpData` and freed by `deinit`;
+`renderCompact` resolves the keys through the passed locale.
+
+`Flag.name` keeps its meaning for a `shortonly` flag: it holds the declaration field name, which the default value
+placeholder derives from, while `shortonly = true` tells a renderer that no `--long` form exists. `helpData` sets both
+width fields to `App.target_usage_width`, which is the deterministic default for a caller that renders `HelpData`
+itself; `emptyHelpData` sets both to `0`, and a `width` of `0` means "unbounded: no wrapping". The scope merge copies
+both fields from the deepest scope, so a merged page never renders at `0`.
 
 `values` holds an enumeration's branches in declaration order. It is empty for non-enumeration types and for an empty
 `Enumeration`. `Value.help == null` means the branch declared no help, while `help = ""` means help was declared with
@@ -1074,13 +1148,17 @@ The following are compile errors:
 - An `Alt` with zero branches, duplicate tags, a non-flag member, a defaulted member, or an optional member.
 - Declaring a field named `help` with `.long = "help"` (the builtin already owns it).
 - A completion predictor on a `bool` or `Enumeration` target.
+- `App.target_usage_width` below 80.
+- A `shortonly` flag without a `short`, or with an explicit `long`.
+- A `short` that is not exactly one ASCII byte from `[0-9A-Za-z]`.
+- A `value_placeholder` on a `bool` flag.
 - An enumeration branch that is not `dap.Enum`-shaped (missing `name`/`help`, or a non-null `help` without `text`), or a
   duplicate enumeration wire name.
 - An i18n key that is not `[_A-Za-z][_0-9A-Za-z]*`, repeats anywhere in the declaration tree (enumeration branch keys
   included), or equals `builtin_help`. Help literals are not identifiers and may repeat freely.
 - A `Locale` or `withUser` map with an invalid key or a builtin collision; a malformed `Diag` template.
 - `Builder.append` with an empty or duplicate locale tag, an invalid locale, or a missing required key.
-- `Compose.shift` with an empty or malformed prefix.
+- `Compose.shift` with an empty or malformed prefix, or over a `shortonly` flag (it has no long name to prefix).
 - `Compose.concat` with a non-mergeable same-named pair, a cross-input name collision (i18n keys included), or
   duplicate branch names or tags inside a merged `Alt`.
 
@@ -1101,6 +1179,7 @@ The following are compile errors:
 | `Alt`               | At most one branch active; all members of the active branch are required.                                    |
 | Optional flags      | `?T`, `null` when absent, no defaults, validation skipped when null.                                         |
 | Help                | `-h`/`--help` anywhere bypasses checks, renders the deepest merged page and exits 0.                         |
+| Width               | The page targets `App.target_usage_width`, narrows to the terminal (min 40) and wraps at visual columns.      |
 | Localization        | `.i18n` keys resolve through the locale `parse` selected; `null` or no match uses the generated default.      |
 | Failure             | Diagnostics plus the deepest merged help page on stderr, exit 1.                                             |
 | Ownership           | `View` owns its data; release once with `CLI.deinit`.                                                        |

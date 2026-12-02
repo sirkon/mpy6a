@@ -1,7 +1,7 @@
 //! Elephant thread: heavy background work, reached only through
 //! `CrossTaskSlots`.
 //!
-//! An elephant has no inbox and no session state. It waits in its own ring for
+//! An elephant has no session state. It waits in its own ring for
 //! two things: a `CrossTaskMessageIdx` completion carrying a slot index, or a
 //! `ShutdownDemandIdx`. Its startup broadcast is a no-op: it ignores the
 //! listening socket.
@@ -58,20 +58,14 @@ pub fn run(ctrl: *resources.Controller, role: resources.Role, logger: *resources
     }
 }
 
-/// The cross-task variants the snapshot actor declines: shutdown demands, the
-/// socket broadcast and the index drain notice.
+/// The cross-task variants the snapshot actor declines: the socket broadcast
+/// and the accepted-client hand-over, neither of which is addressed here.
 fn handleOther(
     task: cross_task.CrossTask,
     log: *logging.Logger,
     own_ring_idx: u16,
 ) void {
     switch (task) {
-        // Shutdown demands are delivered as a reserved taskIdx, not through a
-        // slot; this variant is only reachable from a direct sender.
-        .ShutdownDemand => |demand| {
-            log.warn("elephant got a slot-borne shutdown demand", .{ .ring_idx = own_ring_idx, .hard = demand.hard });
-        },
-        .SoftShutdown => {},
         .ServerSocket => |socket| {
             // The listener is broadcast to fronts only and ownership stays with
             // `runShard`; every thread shares one descriptor table, so there is
@@ -82,7 +76,6 @@ fn handleOther(
                 .fd = socket.fd,
             });
         },
-        .IndexDrained => {},
         else => log.warn("elephant read a cross-task message it does not handle", .{ .ring_idx = own_ring_idx }),
     }
 }
@@ -90,6 +83,9 @@ fn handleOther(
 fn reportDone(ring: *resources.RingStuff, ctrl: *resources.Controller, ring_idx: u16) void {
     while (true) {
         if (ring.ring.pushMsgRingFd(ctrl.init_ring.ring.fd, messages.ShutdownDoneIdx, ring_idx, .{})) |_| {
+            // The thread exits right after the report, so a push left waiting
+            // for the poller has to be submitted here.
+            ring.submitPending();
             return;
         } else |err| switch (err) {
             error.RingFull => std.atomic.spinLoopHint(),

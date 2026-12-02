@@ -205,8 +205,8 @@ pub fn main(init: std.process.Init) !void {
     };
 
     std.debug.print(
-        "bind {s}:{d}, fronts {d}, indexes {d}, elephants {d}, host_index {d}\n",
-        .{ cfg.bind, cfg.port, cfg.fronts, cfg.indexes, cfg.elephants, cfg.host_index },
+        "bind {s}:{d}, indexes {d}, elephants {d}, host_index {d}\n",
+        .{ cfg.bind, cfg.port, cfg.indexes, cfg.elephants, cfg.host_index },
     );
 
     runShard(allocator, &cfg) catch |err| {
@@ -227,8 +227,7 @@ fn runShard(allocator: std.mem.Allocator, cfg: *const config.Config) !void {
     var guard = try ctrl.openStopGuard();
     defer ctrl.closeStopGuard(&guard);
 
-    const total: u16 = cfg.fronts + cfg.indexes + cfg.elephants;
-    if (total > max_threads) return error.TooManyThreads;
+    const total: u16 = 1 + cfg.indexes + cfg.elephants;
 
     try ctrl.spawnThreads();
 
@@ -276,8 +275,9 @@ fn runShard(allocator: std.mem.Allocator, cfg: *const config.Config) !void {
     ctrl.joinThreads();
 }
 
-/// Upper bound for the number of working threads in one process.
-const max_threads = 4096;
+/// Upper bound for the number of working threads in one process, shared with
+/// `config.validate`.
+const max_threads = config.max_threads;
 
 /// Blocks on the init ring until every worker reports `INITIALIZED`. A timeout
 /// applies; on expiry the roles that did not report are named and the process
@@ -366,61 +366,203 @@ fn broadcastStartWork(ctrl: *resources.Controller, total: u16, listen_fd: posix.
     }
 }
 
-/// The process-side shutdown: demand, wait for all fronts and elephants, count
-/// ticks, report what has not stopped, then return so the process can exit.
-fn shutdown(ctrl: *resources.Controller, total: u16) !void {
+/// Marks one `ShutdownDoneIdx` report. Returns `false` when the report names a
+/// ring outside the shard or one that already reported, so a duplicate never
+/// counts towards `expected` twice.
+fn markStopped(stopped: *[max_threads]bool, total: u16, sender_ring_idx: u16) bool {
+    if (sender_ring_idx >= total or stopped[sender_ring_idx]) return false;
+    stopped[sender_ring_idx] = true;
+    return true;
+}
+
+test "a shard shutdown completes with expected == total" {
+    // One front and one index: the count is satisfied only when both reported,
+    // so an index that kept quiet would hold the process in its soft window.
+    const total: u16 = 1 + 1 + 0;
+    var stopped: [max_threads]bool = @splat(false);
+
+    try std.testing.expect(markStopped(&stopped, total, 1));
+    try std.testing.expect(markStopped(&stopped, total, 0));
+    var done: u16 = 0;
+    for (stopped[0..total]) |reported| {
+        if (reported) done += 1;
+    }
+    try std.testing.expectEqual(total, done);
+}
+
+test "a duplicate report does not count twice" {
+    const total: u16 = 2;
+    var stopped: [max_threads]bool = @splat(false);
+
+    try std.testing.expect(markStopped(&stopped, total, 1));
+    // The same ring reporting again moves nothing ...
+    try std.testing.expect(!markStopped(&stopped, total, 1));
+    // ... and neither does a ring the shard does not have.
+    try std.testing.expect(!markStopped(&stopped, total, total));
+    try std.testing.expect(!stopped[total]);
+}
+
+/// How often the process polices the shutdown windows.
+const tick_ns: u64 = 500 * std.time.ns_per_ms;
+
+/// The process-side escalation clock: one soft window, one hard broadcast, a
+/// second window, then a timeout.
+const Escalation = struct {
+    const Step = enum { wait, broadcast_hard, timeout };
+
+    ticks: u32 = 0,
+    escalated: bool = false,
+
+    /// Counts one tick and says what the shutdown loop does with it. The
+    /// counter restarts after the hard broadcast, so both windows are measured
+    /// in the same ticks.
+    fn onTick(self: *Escalation, window_ticks: u32) Step {
+        self.ticks += 1;
+        if (self.ticks < window_ticks) return .wait;
+        self.ticks = 0;
+        if (self.escalated) return .timeout;
+        self.escalated = true;
+        return .broadcast_hard;
+    }
+};
+
+test "the process escalates once after the soft window" {
+    var escalation: Escalation = .{};
+    const window_ticks: u32 = 5;
+
+    // Nothing happens before the soft window closes ...
+    for (0..window_ticks - 1) |_| {
+        try std.testing.expectEqual(Escalation.Step.wait, escalation.onTick(window_ticks));
+    }
+    // ... the closing tick broadcasts the hard demand exactly once ...
+    try std.testing.expectEqual(Escalation.Step.broadcast_hard, escalation.onTick(window_ticks));
+    for (0..window_ticks - 1) |_| {
+        try std.testing.expectEqual(Escalation.Step.wait, escalation.onTick(window_ticks));
+    }
+    // ... and the second window closes on the timeout.
+    try std.testing.expectEqual(Escalation.Step.timeout, escalation.onTick(window_ticks));
+    try std.testing.expect(escalation.escalated);
+}
+
+test "a second window turns into ShutdownTimeout" {
+    var escalation: Escalation = .{};
+
+    // A one-tick window: the first tick broadcasts, the second expires.
+    try std.testing.expectEqual(Escalation.Step.broadcast_hard, escalation.onTick(1));
+    try std.testing.expectEqual(Escalation.Step.timeout, escalation.onTick(1));
+}
+
+/// Whether a demand of this kind is addressed to `ring_idx`. The soft demand
+/// reaches every ring, reported or not; the hard one skips the rings that
+/// already reported, so a stopped worker is never woken again.
+fn demandAddressed(res: u32, stopped: *const [max_threads]bool, ring_idx: u16) bool {
+    return res == messages.SoftShutdownMsgResult or !stopped[ring_idx];
+}
+
+test "a hard demand does not wake a stopped ring" {
+    var stopped: [max_threads]bool = @splat(false);
+    _ = markStopped(&stopped, 3, 1);
+
+    try std.testing.expect(!demandAddressed(messages.HardShutdownMsgResult, &stopped, 1));
+    try std.testing.expect(demandAddressed(messages.HardShutdownMsgResult, &stopped, 0));
+    try std.testing.expect(demandAddressed(messages.HardShutdownMsgResult, &stopped, 2));
+
+    // The soft demand goes out to everyone, a reported ring included.
+    try std.testing.expect(demandAddressed(messages.SoftShutdownMsgResult, &stopped, 1));
+}
+
+/// Sends one kind of demand into every addressed ring.
+fn broadcastDemand(ctrl: *resources.Controller, total: u16, stopped: *const [max_threads]bool, res: u32) !void {
     var ring_idx: u16 = 0;
     while (ring_idx < total) : (ring_idx += 1) {
-        // The role follows from the ring index, which is the launch slot; the
-        // barrier has collected every `INITIALIZED` report by now.
-        if (std.meta.activeTag(ctrl.roleOf(ring_idx)) == .index) continue; // stopped by their fronts
+        if (!demandAddressed(res, stopped, ring_idx)) continue;
         try ctrl.init_ring.ring.pushMsgRingFd(
             ctrl.rings[ring_idx].ring.fd,
             messages.ShutdownDemandIdx,
-            0,
+            res,
             .{},
         );
     }
+}
+
+/// The process-side shutdown: one soft window, one hard broadcast to the rings
+/// that have not reported, a second window, then a report of what is still
+/// running and an error. Every thread of the shard reports to the init ring on
+/// its own account, indexes included.
+fn shutdown(ctrl: *resources.Controller, total: u16) !void {
+    // Every worker gets the demand, indexes included: an index stops on its own
+    // schedule instead of waiting for its front to relay the signal. Both kinds
+    // travel as the demand's `res`.
+    var stopped: [max_threads]bool = @splat(false);
+    try broadcastDemand(ctrl, total, &stopped, messages.SoftShutdownMsgResult);
 
     // Deadline ticker: one tick every 500 ms, policed from the moment the
     // demand was broadcast.
-    ctrl.shutdown_tick_spec = .{ .sec = 0, .nsec = 500 * std.time.ns_per_ms };
+    ctrl.shutdown_tick_spec = .{ .sec = 0, .nsec = tick_ns };
     try ctrl.init_ring.ring.pushTicker(messages.ShutdownTickIdx, &ctrl.shutdown_tick_spec, 0, .{});
 
-    // Only fronts and elephants report to the process ring; indexes report to
-    // their parent fronts.
-    const expected: u16 = ctrl.cfg.fronts + ctrl.cfg.elephants;
+    // Every thread of the shard reports to this ring, indexes included; the
+    // front has nothing left to relay.
+    const expected: u16 = total;
+    const window_ticks: u32 = @intCast(@divExact(ctrl.cfg.shutdown_timeout.value(), tick_ns));
 
-    var stopped: [max_threads]bool = @splat(false);
     var done: u16 = 0;
-    var ticks: u32 = 0;
-    const max_ticks: u32 = @intCast(@divExact(ctrl.cfg.shutdown_timeout.value(), 500 * std.time.ns_per_ms));
+    var escalation: Escalation = .{};
 
     while (done < expected) {
         const cqe = waitOne(&ctrl.init_ring.ring);
         if (cqe.taskIdx() == messages.ShutdownDoneIdx) {
             // `res` is the sender's ring index, its slot in every shared array.
+            // A repeated report names a slot that is already marked, so it
+            // never moves the count a second time.
             const sender_ring_idx: u16 = @intCast(cqe.res);
-            if (sender_ring_idx >= total or stopped[sender_ring_idx]) continue;
-            stopped[sender_ring_idx] = true;
+            if (!markStopped(&stopped, total, sender_ring_idx)) continue;
             done += 1;
             continue;
         }
         if (cqe.taskIdx() == messages.ShutdownTickIdx) {
-            ticks += 1;
-            if (ticks >= max_ticks) {
-                reportNotStopped(ctrl, total, &stopped);
-                return error.ShutdownTimeout;
+            switch (escalation.onTick(window_ticks)) {
+                .wait => {},
+                .broadcast_hard => try broadcastDemand(ctrl, total, &stopped, messages.HardShutdownMsgResult),
+                .timeout => {
+                    reportNotStopped(ctrl, total, &stopped);
+                    return error.ShutdownTimeout;
+                },
             }
         }
     }
 }
 
-fn reportNotStopped(ctrl: *resources.Controller, total: u16, stopped: *const [max_threads]bool) void {
-    std.debug.print("shutdown timed out; still running:", .{});
+/// Fills `buf` with the rings that have not reported, in ring order.
+fn missingRings(total: u16, stopped: *const [max_threads]bool, buf: []u16) []u16 {
+    var len: usize = 0;
     var ring_idx: u16 = 0;
-    while (ring_idx < total) : (ring_idx += 1) {
+    while (ring_idx < total and len < buf.len) : (ring_idx += 1) {
         if (stopped[ring_idx]) continue;
+        buf[len] = ring_idx;
+        len += 1;
+    }
+    return buf[0..len];
+}
+
+test "reportNotStopped names the missing rings" {
+    var stopped: [max_threads]bool = @splat(false);
+    _ = markStopped(&stopped, 4, 0);
+    _ = markStopped(&stopped, 4, 2);
+
+    var buf: [max_threads]u16 = undefined;
+    const missing = missingRings(4, &stopped, &buf);
+    try std.testing.expectEqualSlices(u16, &.{ 1, 3 }, missing);
+
+    // The tail beyond `total` is never part of the report.
+    var all_stopped: [max_threads]bool = @splat(true);
+    try std.testing.expectEqualSlices(u16, &.{}, missingRings(2, &all_stopped, &buf));
+}
+
+fn reportNotStopped(ctrl: *resources.Controller, total: u16, stopped: *const [max_threads]bool) void {
+    var buf: [max_threads]u16 = undefined;
+    std.debug.print("shutdown timed out; still running:", .{});
+    for (missingRings(total, stopped, &buf)) |ring_idx| {
         std.debug.print(" {s}#{d}", .{ ctrl.roleOf(ring_idx).name(), ring_idx });
     }
     std.debug.print("\n", .{});
@@ -443,14 +585,12 @@ const StopFixture = struct {
 
     fn init(self: *StopFixture) !void {
         self.cfg = .{
-            .fronts = 1,
             .indexes = 1,
             .elephants = 1,
             .queue_depth = 64,
             .cross_task_slots = 8,
             .sqpoll_threads = 1,
             .ring_slots_capacity = 4096,
-            .index_inbox_capacity = 8,
             .wal = .{ .plain = .{ .dir = "wal" } },
             .logging = .{
                 .method = .{ .json = {} },
@@ -650,8 +790,6 @@ const HarnessNode = struct {
             // The client endpoint is unused by these tests; the kernel hands
             // out an ephemeral port so two controllers cannot collide.
             .port = 0,
-            .fronts = 1,
-            .front_cores = .{ .cores = &.{0} },
             .indexes = 1,
             .index_cores = .{ .cores = &.{0} },
             .elephants = 0,
@@ -662,7 +800,6 @@ const HarnessNode = struct {
             .cross_task_slots = 64,
             .sqpoll_threads = 1,
             .ring_slots_capacity = 4096,
-            .index_inbox_capacity = 8,
             .wal = .{ .plain = .{ .dir = dir, .hosts = 2 } },
             .snapshots = .{},
             .cluster = .{
@@ -703,15 +840,24 @@ const HarnessNode = struct {
         self.stopped = true;
     }
 
-    /// Waits for one `ShutdownDone` on this shard's init ring. Used by the
-    /// hard-drain scenario, where no `ShutdownDemand` is ever broadcast.
+    /// Waits for this shard's `ShutdownDone` reports on its init ring, one per
+    /// thread, and returns once every one of them arrived. Used by the
+    /// hard-drain scenario, which sends a hard demand instead of the soft
+    /// broadcast.
     fn waitDone(self: *HarnessNode, timeout_ns: u64) !void {
         const deadline = zigring.monotonicNs() + timeout_ns;
+        var stopped: [max_threads]bool = @splat(false);
+        var done: u16 = 0;
         while (zigring.monotonicNs() < deadline) {
             if (self.ctrl.init_ring.ring.popCQE()) |cqe| {
-                if (cqe.taskIdx() == messages.ShutdownDoneIdx) {
-                    self.stopped = true;
-                    return;
+                if (cqe.taskIdx() == messages.ShutdownDoneIdx and
+                    markStopped(&stopped, self.total, @intCast(cqe.res)))
+                {
+                    done += 1;
+                    if (done == self.total) {
+                        self.stopped = true;
+                        return;
+                    }
                 }
                 continue;
             }
@@ -935,6 +1081,52 @@ fn readReply(fd: posix.fd_t) !cluster_transport.Reply {
     var bytes: [cluster_transport.REPLY_LEN]u8 = undefined;
     try readAll(fd, &bytes, 5000);
     return cluster_transport.decodeReply(&bytes) catch error.BadReply;
+}
+
+test "the gate opens before INITIALIZED" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg: config.Config = .{
+        .bind = "127.0.0.1",
+        .port = 0,
+        .indexes = 1,
+        .index_cores = .{ .cores = &.{0} },
+        .elephants = 0,
+        .queue_depth = 64,
+        .cross_task_slots = 64,
+        .sqpoll_threads = 1,
+        .ring_slots_capacity = 4096,
+        .wal = .{ .plain = .{ .dir = dir } },
+        .snapshots = .{},
+        .logging = .{
+            .method = .{ .json = {} },
+            .pool_capacity = 64,
+            .pool_frame_size = config.bytes(1024),
+        },
+    };
+
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+
+    try ctrl.spawnThreads();
+
+    const total: u16 = 1 + cfg.indexes + cfg.elephants;
+    var reported: [max_threads]bool = @splat(false);
+    try waitForInitialized(&ctrl, total, &reported);
+
+    // The barrier is over, so the index has already reported. It opened its
+    // gate before that report, which is why the front can route to it from the
+    // moment it sees `INITIALIZED` and never earlier.
+    try testing.expect(ctrl.accepts(0));
+
+    try shutdown(&ctrl, total);
+    ctrl.joinThreads();
 }
 
 test "stage K: the greet establishes the link on both shards" {
@@ -1165,11 +1357,16 @@ test "stage K: soft teardown closes the links before the drain report" {
     const e0 = nodeEntry(&pair.node0, 1).?;
     const e1 = nodeEntry(&pair.node1, 0).?;
 
+    // `shutdown` counts one report per thread of the shard, so it returns only
+    // because the front and the index both reported, not because of a timer.
+    try std.testing.expectEqual(@as(u16, 1 + 1), pair.node0.total);
+
     try pair.node0.stopSoft();
     try pair.node1.stopSoft();
 
-    // The front reports done only after its index reported drained, and the
-    // index closes every link before that report (§3.7).
+    // Every thread reports on its own account: the index closes every link
+    // before its report (§3.7), and the front neither waits for the index nor
+    // relays its stop.
     try std.testing.expectEqual(cluster_transport.LinkState.none, entryState(e0));
     try std.testing.expectEqual(cluster_transport.LinkState.none, entryState(e1));
     try std.testing.expect(!e0.fd.isHeld() and !e1.fd.isHeld());
@@ -1193,14 +1390,25 @@ test "stage K: hard teardown closes the links immediately and both shards exit" 
     const e0 = nodeEntry(&pair.node0, 1).?;
     const e1 = nodeEntry(&pair.node1, 0).?;
 
-    // A direct hard drain of each index: the real trigger is the front's
-    // escalation, but a session-free skeleton cannot keep a soft drain open,
-    // so the hard branch is driven here exactly as `escalateShutdown` drives
-    // it, one inbox push per index.
+    // A direct hard demand on every ring of each shard: the real trigger is
+    // the process' escalation, but a session-free skeleton cannot keep a soft
+    // drain open, so the hard branch is driven here exactly as the escalation
+    // drives it, one `MSG_RING` per ring. The front gets its own demand: it
+    // does not wait for its index any more, it reports alongside it.
     const drain_started = zigring.monotonicNs();
-    try pair.node0.ctrl.inboxes[0].push(.{ .shutdown_hard = {} });
-    try pair.node1.ctrl.inboxes[0].push(.{ .shutdown_hard = {} });
+    for ([_]*HarnessNode{ &pair.node0, &pair.node1 }) |node| {
+        var ring_idx: u16 = 0;
+        while (ring_idx < node.total) : (ring_idx += 1) {
+            try node.ctrl.init_ring.ring.pushMsgRingFd(
+                node.ctrl.rings[ring_idx].ring.fd,
+                messages.ShutdownDemandIdx,
+                messages.HardShutdownMsgResult,
+                .{},
+            );
+        }
+    }
 
+    // One report per thread of the shard: the front and the index both count.
     try pair.node0.waitDone(10 * std.time.ns_per_s);
     try pair.node1.waitDone(10 * std.time.ns_per_s);
     // "Immediately": one pass, not the soft drain's session wait.

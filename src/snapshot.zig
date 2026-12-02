@@ -143,6 +143,13 @@ pub const Host = struct {
     logs: []const state.Log = &.{},
 };
 
+/// Closes the index thread's accept gate. Every transition out of `.serving`
+/// calls it, so the front stops routing new connections here (§6); nothing
+/// opens it again for the rest of the thread's life.
+fn closeAcceptGate(host: Host) void {
+    host.ctrl.setAccepting(host.index_idx, false);
+}
+
 /// The procedure's policy state: what the index frame's snapshot side owns.
 pub const State = struct {
     serve: Serve = .serving,
@@ -599,7 +606,9 @@ pub const State = struct {
     /// The window's old writer is retiring, so it is not part of the live set:
     /// the frozen window's events were written new-first and the registry line
     /// is committed, which is exactly what makes serving safe again. A relapse
-    /// after this finds no window and stops terminally.
+    /// after this finds no window and stops terminally. The accept gate stays
+    /// closed: it opens once per thread lifetime, so a revived index drains the
+    /// sessions it has and takes no new ones until the restart (§6).
     fn revive(self: *State, host: Host) void {
         if (self.serve != .frozen) return;
 
@@ -633,6 +642,7 @@ pub const State = struct {
         if (self.window) |*window| {
             if (writer == window.old and self.serve != .stopped) {
                 self.serve = .frozen;
+                closeAcceptGate(host);
                 host.log.warn("the window's old WAL faulted; the front is frozen", .{
                     .ring_idx = host.ring_idx,
                     .host_idx = writer.host_idx,
@@ -643,6 +653,7 @@ pub const State = struct {
         }
 
         self.serve = .stopped;
+        closeAcceptGate(host);
         host.log.err("wal flush failed; the thread stops taking front work", .{
             .ring_idx = host.ring_idx,
             .host_idx = writer.host_idx,
@@ -651,8 +662,9 @@ pub const State = struct {
     }
 
     /// A read walk's terminal `IO` fault: the stop's second trigger (§5).
-    pub fn onReadFault(self: *State) void {
+    pub fn onReadFault(self: *State, host: Host) void {
         self.serve = .stopped;
+        closeAcceptGate(host);
     }
 
     /// Classifies a composite write's refusal (§5, §6).
@@ -667,13 +679,17 @@ pub const State = struct {
         if (err != error.WalFull and err != error.WalFaulted) return;
 
         const window = if (self.window) |*w| w else {
-            if (err == error.WalFaulted) self.serve = .stopped;
+            if (err == error.WalFaulted) {
+                self.serve = .stopped;
+                closeAcceptGate(host);
+            }
             return;
         };
         if (self.serve == .stopped) return;
 
         if (window.failed_side == .old) {
             self.serve = .frozen;
+            closeAcceptGate(host);
             host.log.warn("the window's old side refused; the front is frozen", .{
                 .ring_idx = host.ring_idx,
                 .err = @errorName(err),
@@ -683,6 +699,7 @@ pub const State = struct {
 
         if (err == error.WalFaulted) {
             self.serve = .stopped;
+            closeAcceptGate(host);
             host.log.err("the window's new side faulted; the thread stops", .{
                 .ring_idx = host.ring_idx,
             });
@@ -742,7 +759,7 @@ pub const Elephant = struct {
             .SnapshotFd, .SnapshotCreateFailed, .SnapshotDumped, .SnapshotDumpFailed, .SnapshotAbandon, .SnapshotDone => {
                 self.log.warn("elephant read a snapshot reply it does not handle", .{ .ring_idx = self.ring_idx });
             },
-            .ShutdownDemand, .SoftShutdown, .ServerSocket, .IndexDrained, .PeerLink, .PeerServerSocket => return false,
+            .ServerSocket, .ClientLink, .PeerLink, .PeerServerSocket => return false,
         }
         return true;
     }
@@ -953,7 +970,7 @@ pub const Elephant = struct {
 
     /// One reply on the requesting index thread's ring. The slot is acquired
     /// once and its payload written once; only a refused `MSG_RING` spins
-    /// (elephants may spin, `index_inbox.zig:248-262`).
+    /// (elephants may spin; a full SQ is retried in place).
     fn replyTo(self: *Elephant, ring_idx: u16, payload: cross_task.CrossTask) void {
         const ctrl = self.ctrl;
 
@@ -1173,14 +1190,12 @@ pub fn recoverPairInto(
 /// battery, and an explicit elephant count and snapshot block.
 fn testConfig(dir: []const u8, hosts: u32, elephants: u16, snapshots: config.Snapshots) config.Config {
     return .{
-        .fronts = 1,
         .indexes = 1,
         .elephants = elephants,
         .queue_depth = 64,
         .cross_task_slots = 8,
         .sqpoll_threads = 1,
         .ring_slots_capacity = 4096,
-        .index_inbox_capacity = 8,
         .wal = .{ .plain = .{ .dir = dir, .buffers = 8, .lba = config.kib(1), .hosts = hosts } },
         .snapshots = snapshots,
         .logging = .{
@@ -2165,6 +2180,97 @@ test "an old-side flush fault freezes the front and a new-side fault stops it" {
     try testing.expectEqual(Serve.stopped, st.serve);
 }
 
+test "the gate drops when the WAL stops" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = testConfig(dir, 1, 1, .{ .slots = 2 });
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+    try ctrl.initRing(1, 1);
+    defer ctrl.rings[1].deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer dropTestLogger(&ctrl, logger);
+
+    var sets = [_]state.IndexState{undefined};
+    try ctrl.initIndexState(&sets[0]);
+    defer ctrl.deinitIndexState(&sets[0]);
+
+    const host = testHost(&ctrl, 1, logger, &sets);
+
+    // The read fault: the index stops, and the front stops routing here.
+    ctrl.setAccepting(0, true);
+    var st: State = .{};
+    st.onReadFault(host);
+    try testing.expectEqual(Serve.stopped, st.serve);
+    try testing.expect(!ctrl.accepts(0));
+
+    // The flush fault outside a window: the same terminal stop, the same
+    // closed gate.
+    ctrl.setAccepting(0, true);
+    st = .{};
+    const writer = try openPairWriter(&ctrl, 0, 0, 0x100);
+    writer.faulted = true;
+    st.onWriterFault(host, writer);
+    try testing.expectEqual(Serve.stopped, st.serve);
+    try testing.expect(!ctrl.accepts(0));
+}
+
+test "the gate stays closed after revival" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = testConfig(dir, 1, 1, .{ .slots = 2 });
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+    try ctrl.initRing(1, 1);
+    defer ctrl.rings[1].deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer dropTestLogger(&ctrl, logger);
+
+    var sets = [_]state.IndexState{undefined};
+    try ctrl.initIndexState(&sets[0]);
+    defer ctrl.deinitIndexState(&sets[0]);
+
+    const old = try openPairWriter(&ctrl, 0, 0, 0x100);
+    const k = try ctrl.snapshot_slots.acquire();
+    const new = try adoptWindowWriter(&ctrl, 0, 0, k, 0x100, 0x100);
+
+    const host = testHost(&ctrl, 1, logger, &sets);
+    var st: State = .{};
+    st.window = .{ .new = new, .old = old, .allocator = ctrl.allocator };
+    defer {
+        dropWindow(&ctrl, &st);
+        ctrl.snapshot_slots.release(k);
+    }
+
+    // The old side freezes the front, and the gate drops with it.
+    ctrl.setAccepting(0, true);
+    old.faulted = true;
+    st.onWriterFault(host, old);
+    try testing.expectEqual(Serve.frozen, st.serve);
+    try testing.expect(!ctrl.accepts(0));
+
+    // The swap retires the faulted old side, so the pair serves again. The
+    // gate does not reopen: a revived index drains the sessions it has and
+    // takes no new connection until the restart (§6).
+    st.revive(host);
+    try testing.expectEqual(Serve.serving, st.serve);
+    try testing.expect(!ctrl.accepts(0));
+}
+
 test "the window's old side hitting capacity freezes the front" {
     const testing = std.testing;
 
@@ -2492,7 +2598,7 @@ test "startup recovers a snapshotted pair: snapshot, walked head and replay" {
     // The crash-and-restart.
     try f.reopen();
 
-    const ring_idx: u16 = f.cfg.fronts;
+    const ring_idx: u16 = 1;
     try f.ctrl.initRing(ring_idx, 1);
     defer f.ctrl.rings[ring_idx].deinit();
     const logger = try f.ctrl.getLogger(ring_idx);
@@ -2578,7 +2684,7 @@ test "plain mode corrects an empty new WAL's tag with the registry's state" {
         .state = y,
     });
 
-    const ring_idx: u16 = f.cfg.fronts;
+    const ring_idx: u16 = 1;
     try f.ctrl.initRing(ring_idx, 1);
     defer f.ctrl.rings[ring_idx].deinit();
     const logger = try f.ctrl.getLogger(ring_idx);
@@ -2601,7 +2707,7 @@ test "startup recovery re-captures the stream window after the landing handshake
     try f.init();
     defer f.deinit();
 
-    const ring_idx: u16 = f.cfg.fronts;
+    const ring_idx: u16 = 1;
     try f.ctrl.initRing(ring_idx, 1);
     defer f.ctrl.rings[ring_idx].deinit();
     const ring = &f.ctrl.rings[ring_idx];
@@ -2637,7 +2743,7 @@ test "startup with an absent registry starts the pair empty" {
     defer f.ctrl.deinitIndexState(&st);
     st.state = 0x55;
 
-    const ring_idx: u16 = f.cfg.fronts;
+    const ring_idx: u16 = 1;
     try f.ctrl.initRing(ring_idx, 1);
     defer f.ctrl.rings[ring_idx].deinit();
     const logger = try f.ctrl.getLogger(ring_idx);
@@ -2665,7 +2771,7 @@ test "startup's corrupt registry line is a returned fatality" {
     try f.ctrl.initIndexState(&st);
     defer f.ctrl.deinitIndexState(&st);
 
-    const ring_idx: u16 = f.cfg.fronts;
+    const ring_idx: u16 = 1;
     try f.ctrl.initRing(ring_idx, 1);
     defer f.ctrl.rings[ring_idx].deinit();
     const logger = try f.ctrl.getLogger(ring_idx);
@@ -2714,7 +2820,7 @@ test "startup surfaces a missing WAL file raw" {
     try f.ctrl.initIndexState(&st);
     defer f.ctrl.deinitIndexState(&st);
 
-    const ring_idx: u16 = f.cfg.fronts;
+    const ring_idx: u16 = 1;
     try f.ctrl.initRing(ring_idx, 1);
     defer f.ctrl.rings[ring_idx].deinit();
     const logger = try f.ctrl.getLogger(ring_idx);

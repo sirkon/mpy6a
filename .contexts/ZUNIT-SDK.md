@@ -1,14 +1,15 @@
 # Using zunit
 
-`zunit` supplies volume and duration **unit literal** types for two Zig libraries:
+`zunit` supplies volume, duration, and network address **unit literal** types for two Zig libraries:
 
-- [dap](https://github.com/sirkon/dap), the CLI argument parser, where they let a flag or argument accept `2MiB` or
-  `1h30m` from the command line;
-- [siggy](https://github.com/sirkon/siggy), the config parser, where they let a config leaf be written as `2MiB` or
-  `1h30m`.
+- [dap](https://github.com/sirkon/dap), the CLI argument parser, where they let a flag or argument accept `2MiB`,
+  `1h30m`, or `[::1]:8080` from the command line;
+- [siggy](https://github.com/sirkon/siggy), the config parser, where they let a config leaf be written as `2MiB`,
+  `1h30m`, or `[::1]:8080`.
 
-Both decoded values are plain integers. A volume is a `u128` byte count; a duration is an `i64` nanosecond count with Go
-`time.Duration` parity. Parsing is exact: there is no floating point anywhere.
+Volume and duration decoded values are plain integers. A volume is a `u128` byte count; a duration is an `i64`
+nanosecond count with Go `time.Duration` parity. Parsing is exact: there is no floating point anywhere. A network
+address decodes to a tagged union: an IPv4 socket address, an IPv6 socket address, or an unresolved host with a port.
 
 ## Adding the dependency
 
@@ -63,7 +64,7 @@ configs. The wrapper contracts are verified against dap `v0.0.9` and siggy `v0.0
 
 ## Public surface
 
-The package root exports exactly two base enums and two comptime factories:
+The package root exports two base enums, two comptime factories, and one plain namespace:
 
 ```zig
 pub const VolumeBase = enum { b, kib, mib, gib, tib, pib, eib, zib, yib };
@@ -73,18 +74,34 @@ pub fn Volume(comptime base: VolumeBase) type;
 pub const DurationBase = enum { nanosecs, microsecs, millisecs, secs, mins, hours };
 
 pub fn Duration(comptime base: DurationBase) type;
+
+// A plain namespace, not a factory: it takes no base parameter.
+pub const NetAddr = struct {
+    pub const Value = union(enum) {
+        ip4: std.posix.sockaddr.in,
+        ip6: std.posix.sockaddr.in6,
+        unresolved: struct { host: []const u8, port: u16 },
+    };
+    pub const Dap = ...;
+    pub const Siggy = ...;
+};
 ```
 
-Each factory returns a namespace with exactly two members:
+Each factory returns a namespace with exactly two members, and `NetAddr` has three:
 
 ```zig
 zunit.Volume(base).Dap
 zunit.Volume(base).Siggy
 zunit.Duration(base).Dap
 zunit.Duration(base).Siggy
+
+zunit.NetAddr.Value
+zunit.NetAddr.Dap
+zunit.NetAddr.Siggy
 ```
 
-`Dap` is the CLI wrapper; `Siggy` is the config wrapper. They share the same value surface.
+`Dap` is the CLI wrapper; `Siggy` is the config wrapper. The integer units share the same value surface; `NetAddr` is
+different because it has no base parameter and its decoded value is a union, not an integer.
 
 ### The base parameter
 
@@ -144,6 +161,41 @@ unit      = "h" | "m" | "s" | "ms" | "us" | "ns"     (descending rank)
 - Accepted units are exactly `h`, `m`, `s`, `ms`, `us`, `ns`. `5mks`, `5M`, `5H`, and `µs`/`μs` are rejected.
 - The total must fit in `i64` nanoseconds, from `-9223372036854775808ns` to `9223372036854775807ns`.
 
+### Network address
+
+A network address literal is a host and a mandatory port, in exactly that split order:
+
+```text
+address  = ipv4 ":" port | "[" ipv6 "]" ":" port | name ":" port | ":" port
+ipv4     = octet "." octet "." octet "." octet
+octet    = "0" | ( "1".."255" )                  (no leading zeros)
+port     = digits                                 (u16, 0..65535)
+```
+
+- `ipv4:port` is an IPv4 socket address. A non-empty unbracketed host made only of digits and dots, with at least one
+  dot, must be a valid IPv4 address; it is never retried as a name.
+- `[ipv6]:port` is an IPv6 socket address, parsed by RFC 5952 including `::` shortening, uppercase input, and embedded
+  IPv4. An embedded IPv4 form stays IPv6, so `[::ffff:192.0.2.1]:80` is an IPv6 socket address. A zone or scope
+  suffix such as `%eth0` is rejected, never resolved.
+- `:port` is shorthand for `0.0.0.0:port`. `0.0.0.0:0` and port `0` are valid.
+- Everything else is an unresolved name: the host bytes are preserved exactly, including case, non-ASCII bytes, `%`,
+  `_`, `@`, `?`, `#`, and dotted forms. A name may not be empty nor contain a byte `<= 0x20`, `0x7f`, `:`, `/`, `[`,
+  or `]`.
+- The whole literal is consumed. Whitespace is never part of a literal, and a port is a run of decimal digits with no
+  sign. Leading zeros in a port are accepted and canonicalized away.
+- Parsing is pure: no syscall, no DNS lookup, no name formatting. `localhost` has no special meaning.
+
+| input                      | verdict                                                |
+| -------------------------- | ------------------------------------------------------ |
+| `127.0.0.1:80`, `:80`      | IPv4 socket address                                    |
+| `[::1]:443`, `[::]:0`      | IPv6 socket address                                    |
+| `[::ffff:192.0.2.1]:80`    | IPv6 socket address, not IPv4                          |
+| `localhost:8080`, `123:80` | unresolved name with the host bytes preserved          |
+| `127.0.0.1`, `127.0.0.1:`  | grammar error: the port is mandatory and non-empty     |
+| `01.2.3.4:80`, `1.2.3:80`  | grammar error: not a canonical, complete IPv4 address  |
+| `256.1.1.1:80`             | value error: an IPv4 octet is out of range             |
+| `127.0.0.1:65536`          | value error: the port is out of range                  |
+
 ## Wrapper API
 
 ### Volume wrappers
@@ -179,6 +231,53 @@ pub const Dap = struct {
 Duration values are signed nanoseconds, so durations have no `value64`. `Siggy` mirrors the same surface, minus
 `deinit`, plus the siggy service methods.
 
+### Network address wrappers
+
+```zig
+pub const Dap = struct {
+    value: Value,
+    owned_host: ?[]u8 = null,
+
+    pub fn decode(
+        allocator: std.mem.Allocator,
+        data: []const u8,
+    ) (error{ InvalidWire, InvalidValue } || std.mem.Allocator.Error)!Dap;
+    pub fn encode(self: *const Dap, allocator: std.mem.Allocator) std.mem.Allocator.Error![]const u8;
+    pub fn deinit(self: *Dap, allocator: std.mem.Allocator) void;
+    pub fn fromValue(value: Value) Dap;
+    pub fn fromIp4(bytes: [4]u8, port: u16) Dap;
+    pub fn fromIp6(bytes: [16]u8, port: u16) Dap;
+    pub fn fromUnresolved(host: []const u8, port: u16) error{InvalidHost}!Dap;
+};
+
+pub const Siggy = struct {
+    value: Value,
+
+    pub fn decode(
+        self: *Siggy,
+        source_arena: std.mem.Allocator,
+        value_arena: std.mem.Allocator,
+        node: anytype,
+        diag: anytype,
+    ) anyerror!void;
+    pub fn encode(self: *const Siggy, allocator: std.mem.Allocator) anyerror![]const u8;
+    pub fn fromValue(value: Value) Siggy;
+    pub fn fromIp4(bytes: [4]u8, port: u16) Siggy;
+    pub fn fromIp6(bytes: [16]u8, port: u16) Siggy;
+    pub fn fromUnresolved(host: []const u8, port: u16) error{InvalidHost}!Siggy;
+};
+```
+
+The decoded value is read through the public `value` field, not an accessor. `ip4` and `ip6` are ready-to-use
+`std.posix` socket addresses with the port in network byte order and the service fields left to their defaults.
+`unresolved` carries the host slice and a host-order port.
+
+Ownership is explicit: a decoded `Dap` with a non-null `owned_host` owns that slice and frees it in `deinit`; copying
+such a value and deiniting both copies is a double free. Constructor-built values never own their host, so they are
+safe to copy and `deinit` does nothing. `Siggy` stores an unresolved host in the value arena, so it always owns nothing
+of its own and may be copied freely. Only an unresolved literal allocates during decode: exactly one duplication, in the
+wrapper's allocator.
+
 ### Shared behavior
 
 - `decode` is a static constructor: it returns a fully built value and allocates nothing.
@@ -212,19 +311,25 @@ text, and rejects block/tagged shapes.
 
 ## Canonical encoding
 
-`encode` always writes the value in the selected base units with that base's canonical suffix:
+`encode` writes a canonical spelling that `decode` accepts back. The integer units write the value in the selected
+base units with that base's canonical suffix; network addresses write a normalized `host:port`:
 
-| wrapper                  | raw value     | encodes as |
-| ------------------------ | ------------- | ---------- |
-| `Volume(.b)`             | 2097152       | `2097152`  |
-| `Volume(.kib)`           | 2097152       | `2048KiB`  |
-| `Volume(.mib)`           | 2097152       | `2MiB`     |
-| `Volume(.mib)`           | 0             | `0MiB`     |
-| `Duration(.nanosecs)`    | 5             | `5ns`      |
-| `Duration(.microsecs)`   | 5000          | `5us`      |
-| `Duration(.secs)`        | 0             | `0s`       |
-| `Duration(.mins)`        | 120000000000  | `2m`       |
-| `Duration(.mins)`        | -120000000000 | `-2m`      |
+| wrapper                  | raw value             | encodes as                |
+| ------------------------ | --------------------- | ------------------------- |
+| `Volume(.b)`             | 2097152               | `2097152`                 |
+| `Volume(.kib)`           | 2097152               | `2048KiB`                 |
+| `Volume(.mib)`           | 2097152               | `2MiB`                    |
+| `Volume(.mib)`           | 0                     | `0MiB`                    |
+| `Duration(.nanosecs)`    | 5                     | `5ns`                     |
+| `Duration(.microsecs)`   | 5000                  | `5us`                     |
+| `Duration(.secs)`        | 0                     | `0s`                      |
+| `Duration(.mins)`        | 120000000000          | `2m`                      |
+| `Duration(.mins)`        | -120000000000         | `-2m`                     |
+| `NetAddr` (`ip4`)        | `127.0.0.1:80`        | `127.0.0.1:80`            |
+| `NetAddr` (`ip4`, `:0`)  | `0.0.0.0:0`           | `0.0.0.0:0`               |
+| `NetAddr` (`ip6`)        | `::1:443`             | `[::1]:443`               |
+| `NetAddr` (`ip6` mapped) | `::ffff:192.0.2.1:80` | `[::ffff:192.0.2.1]:80`   |
+| `NetAddr` (`unresolved`) | `example.com:0080`    | `example.com:80`          |
 
 Every canonical form decodes back to the identical value. This round trip is required by both SDKs: dap renders
 `.direct` defaults in help and re-decodes them at runtime, and siggy writes encoded values back into configs.
@@ -240,9 +345,13 @@ dap splits failures by class; siggy reports both as `error.Custom` with a diagno
 | node shape    | not applicable | `error.UnsupportedShape` + message        |
 
 Grammar failures are bad or unknown suffixes, stray bytes or whitespace, empty input, misordered or repeated duration
-units, and bare fractions without a suffix. Value failures are inexact decimals, values that are not a multiple of the
-base after evaluation, and domain overflow. For siggy, the diagnostic offset is pre-filled by siggy and left untouched;
-only `code` and `message` are set.
+units, and bare fractions without a suffix. For network addresses they are a missing structure (`127.0.0.1`, an empty
+port, an unbracketed IPv6 attempt), a non-canonical or incomplete IPv4 address, a forbidden host byte, a non-digit
+port, or a scope suffix. Value failures are inexact decimals, values that are not a multiple of the base after
+evaluation, domain overflow, an IPv4 octet above 255, and a port above 65535. For siggy, the diagnostic offset is
+pre-filled by siggy and left untouched; only `code` and `message` are set. The four network message shapes are
+`invalid network address literal '<text>'`, `'<text>' is out of range for an IPv4 octet`, `'<text>' is out of range
+for a port`, and `network address expects a literal or quoted value`.
 
 ## Examples
 

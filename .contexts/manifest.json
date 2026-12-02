@@ -1,6 +1,6 @@
 {
   "dap": {
-    "version": 2,
+    "version": 3,
     "path": ".contexts/DAP.md"
   },
   "mailbox": {
@@ -16,7 +16,7 @@
     "path": ".contexts/ZIGRING-SDK.md"
   },
   "zunit": {
-    "version": 1,
+    "version": 2,
     "path": ".contexts/ZUNIT-SDK.md"
   }
 }
