@@ -37,6 +37,14 @@ comptime {
     std.debug.assert(max_capacity - 1 < messages.InitTimeoutIdx);
 }
 
+/// One consensus record a frame carried: the log it belongs to and the
+/// position it placed there. The send completion settles the record's delivery
+/// hope, so a dead link is known to the driver without a session lookup.
+pub const PlacedRecord = struct {
+    host: u8,
+    position: u64,
+};
+
 /// What a tracked operation was doing. Stored by copy (no destructor ever
 /// runs, as `zigring.Slots` requires), so every variant is plain data.
 pub const TaskCtx = union(enum) {
@@ -76,6 +84,10 @@ pub const TaskCtx = union(enum) {
     frame_send: struct {
         host_idx: u8,
         epoch: u32,
+        /// Set when the frame carried a consensus record: the position it
+        /// placed on `record.host`'s log, so the completion reaches the driver
+        /// as a completed or a lost delivery task.
+        record: ?PlacedRecord = null,
     },
     /// One frame's receive completion: a header fragment or a body fragment.
     frame_recv: struct {
@@ -164,6 +176,56 @@ pub const TaskCtx = union(enum) {
         file_process: *wal.FileReadProcess,
         offset: u64,
         buf: []u8,
+    },
+    /// The front's dial to one compensator address: the non-blocking connect
+    /// (`CompensationRequest`, §9 of the client protocol).
+    comp_connect: struct {
+        entry: u32,
+    },
+    /// The front's reverse greeting frame, sent only after the connect
+    /// completed.
+    comp_greet_send: struct {
+        entry: u32,
+    },
+    /// The front's read of the reply's two-byte length prefix.
+    comp_greet_read: struct {
+        entry: u32,
+    },
+    /// The front's read of the reply body the prefix announced.
+    comp_reply_read: struct {
+        entry: u32,
+    },
+    /// The front's one absolute deadline over the whole dial and its greeting.
+    comp_deadline: struct {
+        entry: u32,
+    },
+    /// The front's read of one client greeting frame: the prefix first, then
+    /// exactly the body the prefix announced.
+    client_greet_read: struct {
+        entry: u32,
+    },
+    /// The front's handshake reply, success or refusal. The socket is handed
+    /// over or closed on this send's completion.
+    client_ack_send: struct {
+        entry: u32,
+    },
+    /// The front's deadline over one client greeting.
+    client_deadline: struct {
+        entry: u32,
+    },
+    /// One client connection's frame read: a receive on a fixed-file slot.
+    client_recv: struct {
+        conn: u16,
+    },
+    /// One client connection's frame send: an answer, a ping or a diagnostic
+    /// frame.
+    client_send: struct {
+        conn: u16,
+    },
+    /// One client connection's close-direct: the completion frees the slot and
+    /// the controller's own descriptor.
+    client_close: struct {
+        conn: u16,
     },
     /// A WAL flush: the writer whose queue its completion advances (§D2).
     wal_flush: struct {

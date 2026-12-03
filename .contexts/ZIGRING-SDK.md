@@ -16,7 +16,7 @@ const Ring = zigring.Ring;
 
 Requirements and constraints:
 
-- **Zig 0.16.0** (see `minimum_zig_version` in `build.zig.zon`).
+- **Zig 0.17.0** (see `minimum_zig_version` in `build.zig.zon`).
 - **Linux only**, and **libc is mandatory**: the build sets `link_libc = true`
   because the threading wrappers call real `pthread_*` symbols. Do not remove it.
 - The ring uses **SQPOLL**, so a dedicated kernel thread polls the submission
@@ -53,9 +53,9 @@ Re-exported from `src/root.zig` (`file:line` is where the alias lives):
 | `pageSize`                                       | const             | `4096`.                                                   |
 | `fireAndForgetTaskIdx`                           | const             | `maxInt(u64)`; task id for fire-and-forget ops.           |
 
-Anything reachable only through the private files (`ProvidedBufferPool`,
-`pushBind`, `pushConnect`) is an implementation detail and not part of the
-public contract.
+Anything reachable only through the private files (`ProvidedBufferPool`, the
+`filesRegisterSyscall` plumbing) is an implementation detail and not part of the
+public contract. Everything on `Ring` and the exported aliases above is.
 
 ## The core loop
 
@@ -128,6 +128,8 @@ unchanged until the matching completion is consumed.
 | `pushReadv(targetFd, taskIdx, iovecs, flags)`                                   | `READV`                 | Scatters into `iovecs`; short reads possible. |
 | `pushSend(targetFd, taskIdx, dataPtr, len, flags)`                              | `SEND`                  | Copied send.                                  |
 | `pushRecv(targetFd, taskIdx, buf, flags)`                                       | `RECV`                  | Caller buffer.                                |
+| `pushSendFixed(slot, taskIdx, dataPtr, len, flags)`                             | `SEND` on a fixed slot  | See "Registered files".                       |
+| `pushRecvFixed(slot, taskIdx, buf, flags)`                                      | `RECV` on a fixed slot  | See "Registered files".                       |
 | `pushSendZC(targetFd, taskIdx, dataPtr, len, bufIndex, msgFlags, flags)`        | `SEND_ZC`               | Two CQEs; needs `registerBuffers`.            |
 | `pushReadZC(targetFd, taskIdx, size, flags)`                                    | `READ` + buffer select  | Needs a registered pool.                      |
 | `pushRecvZC(targetFd, taskIdx, size, flags)`                                    | `RECV` + buffer select  | Needs a registered pool.                      |
@@ -137,12 +139,18 @@ unchanged until the matching completion is consumed.
 | `pushOpenDir(taskIdx, baseDirFd, subPath, flags)`                               | `OPENAT` `O_PATH`       | `subPath` is NUL-terminated.                  |
 | `pushOpenFile(taskIdx, dirFd, fileName, opts, flags)`                           | `OPENAT`                | `O_CLOEXEC` forced; `opts` is `linux.O`.      |
 | `pushClose(taskIdx, targetFd, flags)`                                           | `CLOSE`                 | Do not use `targetFd` after pushing.          |
+| `pushCloseFixed(taskIdx, slot, flags)`                                          | close-direct `CLOSE`    | Closes the file *and* frees the slot.         |
 | `pushRename(taskIdx, baseDirFd, oldName, newName, flags)`                       | `RENAMEAT`              | Both names NUL-terminated.                    |
 | `pushListen(socketFd, taskIdx, backlog, flags)`                                 | `LISTEN`                | Socket must be bound.                         |
-| `pushBindIp4(fd, user_data, ip_str, port, flags)`                               | `BIND`                  | `ip_str` parsed for you, e.g. `"0.0.0.0"`.    |
-| `pushConnectIp4(fd, user_data, ip_str, port, flags)`                            | `CONNECT`               | `ip_str` parsed for you.                      |
-| `pushBindIp6(fd, user_data, ip_str, port, flags)`                               | `BIND`                  | e.g. `"::1"`, `"::"`.                         |
-| `pushConnectIp6(fd, user_data, ip_str, port, flags)`                            | `CONNECT`               | e.g. `"::1"`.                                 |
+| `pushBindIp4(fd, user_data, ip_str, port, flags)`                               | `BIND`                  | Deprecated: frame-local address, see below.   |
+| `pushConnectIp4(fd, user_data, ip_str, port, flags)`                            | `CONNECT`               | Deprecated: frame-local address, see below.   |
+| `pushBindIp6(fd, user_data, ip_str, port, flags)`                               | `BIND`                  | Deprecated: frame-local address, see below.   |
+| `pushConnectIp6(fd, user_data, ip_str, port, flags)`                            | `CONNECT`               | Deprecated: frame-local address, see below.   |
+| `pushBindAddr(fd, taskIdx, addr, len, flags)`                                   | `BIND`                  | Caller-owned address; the safe form.          |
+| `pushConnectAddr(fd, taskIdx, addr, len, flags)`                                | `CONNECT`               | Caller-owned address; the safe form.          |
+| `pushBindAddrFixed(slot, taskIdx, addr, len, flags)`                            | `BIND` on a fixed slot  | Caller-owned address.                         |
+| `pushConnectAddrFixed(slot, taskIdx, addr, len, flags)`                         | `CONNECT` on fixed slot | Caller-owned address.                         |
+| `pushConnectIp4Fixed(slot, taskIdx, ip_str, port, flags)`                       | `CONNECT` on fixed slot | Sugar; frame-local address, see below.        |
 | `pushMsgRing(targetRing, taskIdx, msgResult, flags)`                            | `MSG_RING`              | Wakes another *ring; no local CQE.            |
 | `pushMsgRingFd(targetRingFd, taskIdx, msgResult, flags)`                        | `MSG_RING`              | Same, but takes the target ring fd.           |
 | `pushTimeout(taskIdx, timespecPtr, flags)`                                      | `TIMEOUT`               | Standalone timer.                             |
@@ -167,9 +175,27 @@ Gotchas:
 - **`pushMsgRing`/`pushMsgRingFd`** never produce a local completion
   (`skip_success`); the target ring sees a CQE whose `res` is `msgResult` and
   whose `taskIdx` is this call's `taskIdx`.
+- **Socket addresses**: `pushBindAddr`/`pushConnectAddr` and their fixed forms
+  take a pointer the kernel reads while the SQE is processed, so the address
+  must outlive the CQE. Build it with `Ring.sockaddrIn4`/`Ring.sockaddrIn6` into
+  a record you own:
+
+  ```zig
+  const Dial = struct { addr: posix.sockaddr.in };
+
+  var dial = Dial{ .addr = try Ring.sockaddrIn4("127.0.0.1", 60013) };
+  try ring.pushConnectAddr(fd, 1, @ptrCast(&dial.addr), @sizeOf(posix.sockaddr.in), .{});
+  // `dial` must stay alive and unchanged until the CQE
+  ```
+
+  The `pushBindIp4`/`pushConnectIp4`/`pushBindIp6`/`pushConnectIp6` sugar builds
+  the address in its own frame. It is **deprecated and unsafe under SQPOLL** (the
+  poller may read the address after the frame is gone), it exists only for the
+  integration tests, and it goes away in the next major version. Move to the
+  `*Addr` pair plus `sockaddrIn4`/`sockaddrIn6`.
 - Some operations are offloaded to io-wq internally (`pushOpenDir`,
-  `pushOpenFile`, `pushClose`, `pushRename` use `IOSQE_ASYNC`), which keeps
-  SQPOLL from sleeping on blocking work.
+  `pushOpenFile`, `pushClose`, `pushCloseFixed`, `pushRename` use
+  `IOSQE_ASYNC`), which keeps SQPOLL from sleeping on blocking work.
 
 ### Completing
 
@@ -264,6 +290,74 @@ try ring.pushSendZC(fd, 10, mem.ptr + off, payload.len, bufIndex, 0, .{});
   `hasNotif` CQE arrives.
 - `msgFlags` are regular `MSG_*` flags (e.g. `MSG_NOSIGNAL`).
 
+## Registered files (fixed files)
+
+A ring can hold a table of file descriptors and then address **slots** of that
+table instead of raw fds. This is what makes churning connections cheap: one
+slot update replaces a whole-table re-registration.
+
+```zig
+pub fn registerFiles(self: *Self, fds: []const posix.fd_t) !void;
+pub fn updateFiles(self: *Self, start: u16, fds: []const posix.fd_t) !void;
+pub fn unregisterFiles(self: *Self) !void;
+```
+
+```zig
+// Register once: slot 0 is the listener, the rest start empty (`-1`).
+try ring.registerFiles(&[_]posix.fd_t{ listenFd, -1, -1, -1 });
+
+// A connection arrives; put it into slot 1 with one syscall.
+try ring.updateFiles(1, &[_]posix.fd_t{clientFd});
+
+// Talk to it through the slot.
+var buf: [1024]u8 = undefined;
+try ring.pushRecvFixed(1, 9, buf[0..], .{});
+try ring.pushSendFixed(1, 10, payload.ptr, payload.len, .{});
+
+// Close it and free the slot in one operation.
+try ring.pushCloseFixed(11, 1, .{});
+```
+
+- `registerFiles` is synchronous: the slice is read during the syscall and is
+  not needed afterwards. `-1` marks an empty slot, so sparse tables with holes
+  are legal; slot `i` is `fds[i]`. Once registered, the kernel holds its own
+  reference to every file, so the raw fds may be closed while the table lives.
+- `updateFiles(start, fds)` replaces `fds.len` slots from `start` in one syscall:
+  `-1` clears a slot, a real fd fills it. The window must fit inside the table
+  and be at most `IORING_MAX_FILES_UPDATE` (32768) entries. A **partial
+  application is a success** (the kernel stops at the first failing slot and
+  reports how many it applied), exactly like liburing.
+- `unregisterFiles()` drops the whole table. Never call it with fixed operations
+  in flight: they complete with `-EBADF`.
+- **No local validation.** The table size, the occupancy of its slots and their
+  indices are the caller's business. Out-of-range or empty slots come back as
+  `-EBADF` in the CQE; registration failures are the coarse
+  `error.RegisterFilesFailed`, `error.UpdateFilesFailed` and
+  `error.UnregisterFilesFailed` (see the error reference).
+- **`pushCloseFixed` is a close-direct**: the slot index travels in the SQE's
+  file-index field as `slot + 1`, and one successful CQE both closes the file and
+  frees the slot. After `res == 0` the slot can be reused by `updateFiles`
+  without `unregisterFiles`, and a later `updateFiles(slot, -1)` is a correct
+  no-op. Do not touch the slot between the push and the CQE, except to push
+  another close on it.
+- **The fixed pushes add `IOSQE_FIXED_FILE` themselves**, so passing
+  `TaskFlags{ .fixed_file = true }` as well is harmless. `pushCloseFixed` is the
+  exception: it clears the bit, because the kernel rejects it for `io_close_prep`.
+- `pushRecvFixed`/`pushSendFixed` keep the buffer-lifetime rule of
+  `pushRecv`/`pushSend`: the buffer must live until the CQE.
+- `pushCancel` by `user_data` matches fixed operations unchanged; there is no
+  fd-based cancel.
+- **`deinit` does not unregister**: closing the ring fd releases the table, but
+  asynchronously (the SQPOLL thread exits first), so a port owned by a
+  registered listener can stay busy for a moment. Call `unregisterFiles` when
+  the files must be gone before `deinit` returns.
+- Registered files do **not** make a ring thread-safe: still one ring per
+  submitting thread.
+
+Not in this version: direct accept (`IORING_FILE_INDEX_ALLOC`), multishot
+receive on a fixed file, fixed `pushSendZC`, fixed `pushRead`/`pushWrite`, and
+fd-based cancel.
+
 ## Batched submission and consumption
 
 `batchedSQ` reserves SQEs without publishing them; `commit` flushes them with a
@@ -277,11 +371,15 @@ try batch.commit();
 ```
 
 - `BatchSQ` exposes only `pushWrite`, `pushWriteOffset`, `pushSend`,
-  `pushSendZC`, `pushAccept` and `pushTimeoutForOp`; each returns `?void` (null
-  when full, nothing reserved). The write pushes take the same trailing
-  `rw_flags` as `Ring.pushWrite`.
+  `pushSendZC`, `pushAccept`, `pushTicker`, `pushTimeoutForOp`, `pushCancel` and
+  the four fixed pushes `pushSendFixed`, `pushRecvFixed`, `pushCloseFixed` and
+  `pushConnectIp4Fixed`; each returns `?void` (null when full, nothing reserved).
+  The write pushes take the same trailing `rw_flags` as `Ring.pushWrite`.
   It has **no** read/recv/open/close/listen/bind/connect/msgring/standalone-timeout
-  helpers.
+  helpers, and the unfixed counterparts of the fixed pushes are not there either.
+- A batched `pushConnectIp4Fixed` builds its address in the method's frame, so it
+  is only valid for SQEs the kernel consumes before `commit` returns. Do not use
+  it in SQPOLL code; build the address yourself instead.
 - `BatchCQ.popCQE()` returns null once the captured tail is reached.
 - `commit` on either batch may return an error from `posix.unexpectedErrno`.
 
@@ -301,7 +399,9 @@ try stream.commit();
 
 Its push surface and `?void` return convention match `BatchSQ`; every push
 returns null while the window is full, and `commit` slides the window forward.
-The write pushes take the same trailing `rw_flags` as `Ring.pushWrite`.
+The write pushes take the same trailing `rw_flags` as `Ring.pushWrite`, and the
+same four fixed pushes (`pushSendFixed`, `pushRecvFixed`, `pushCloseFixed`,
+`pushConnectIp4Fixed`) are available with identical encoding.
 
 `hasRoom` is the side-effect-free pre-check for the window:
 
@@ -379,7 +479,10 @@ pub const TaskFlags = packed struct(u8) {
 Pass `.{}` for defaults. `skip_success` suppresses the completion on success;
 use with care for operations whose buffer/pointer you must reclaim (e.g.
 timeouts), since it also hides the signal that the pointer is no longer needed.
-`buffer_select` is set automatically by the `*ZC` buffer-select ops.
+`buffer_select` is set automatically by the `*ZC` buffer-select ops. `fixed_file`
+is set automatically by the `*Fixed` pushes; set it by hand only when you address
+a table slot through an operation that has no fixed variant, e.g.
+`pushListen(slot, 1, 128, .{ .fixed_file = true })`.
 
 ## Timers
 
@@ -531,7 +634,8 @@ pub fn createTCPClientSocket(opts: ?u32) !posix.fd_t; // opts = TCP option, e.g.
 Both create `AF_INET` / `SOCK_STREAM` / `IPPROTO.TCP` sockets with
 `SOCK_CLOEXEC`. The returned fd is caller-owned; close it with `Ring.pushClose`
 or `close(2)`. Typical server sequence: `createTCPServerSocket` ->
-`pushBindIp4` -> `pushListen` -> `pushAcceptMultishot`. On the `setsockopt`
+`sockaddrIn4` into an owned record -> `pushBindAddr` -> `pushListen` ->
+`pushAcceptMultishot`. On the `setsockopt`
 failure path of `createTCPClientSocket` the fd is not closed by the helper (caller-visible leak on error); the server
 helper does close on that path.
 
@@ -542,6 +646,9 @@ helper does close on that path.
 | `error.ZigRingRequiresDepthPowOf2`                                                                                                    | `Ring.init`                     |
 | `error.ZigRingSetupFailed`                                                                                                            | `Ring.init`                     |
 | `error.RegisterBuffersFailed`                                                                                                         | `Ring.registerBuffers`          |
+| `error.RegisterFilesFailed`                                                                                                           | `Ring.registerFiles`            |
+| `error.UpdateFilesFailed`                                                                                                             | `Ring.updateFiles`              |
+| `error.UnregisterFilesFailed`                                                                                                         | `Ring.unregisterFiles`          |
 | `error.BufferOfSizeAlreadyInitialized`                                                                                                | `regiterSizeClassReceiveBuffer` |
 | `error.BufferPoolNotInitialized`                                                                                                      | buffer-select `push*`           |
 | `error.RingFull`                                                                                                                      | any `Ring.push*`                |
@@ -558,6 +665,16 @@ helper does close on that path.
   drains and multishot recv starts returning `-ENOBUFS`.
 - **`SEND_ZC` yields two CQEs** (`hasMore`, then `hasNotif`); the registered
   buffer is pinned until the `hasNotif` one.
+- **The fixed-file table is yours**: indices, occupancy and size are your
+  responsibility, nothing is validated locally, and each coarse registration
+  error covers every kernel errno for that call. A partial `updateFiles` window
+  counts as success.
+- **`pushCloseFixed` frees the slot**: after its `res == 0` the slot can be reused
+  by `updateFiles`; do not use it in between, and never `unregisterFiles` with
+  fixed operations in flight.
+- **Socket addresses live until the CQE**: build them with
+  `Ring.sockaddrIn4`/`sockaddrIn6` in a record you own. The `*Ip4`/`*Ip6` sugar
+  is frame-local, deprecated, and unsafe under SQPOLL.
 - **Linked timeout must be in the same batch** as the op it guards, else
   `-EINVAL`.
 - **Hot path first**: `popCQE` / `batchedCQ` before `park`; use

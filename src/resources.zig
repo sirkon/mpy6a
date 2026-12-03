@@ -36,8 +36,10 @@ const slots = @import("slots.zig");
 const messages = @import("messages.zig");
 const state = @import("state.zig");
 const replay_queue = @import("replay_queue.zig");
+const timing_wheel = @import("timing_wheel.zig");
 const wal = @import("wal.zig");
 const cluster_transport = @import("cluster_transport.zig");
+const client_protocol = @import("client_protocol.zig");
 const res_handle = @import("resources_handle.zig");
 
 /// Where one snapshot procedure's job stands, as the index thread left it.
@@ -210,6 +212,434 @@ pub fn Padded(comptime T: type) type {
     };
 }
 
+/// The bytes one client frame and its length prefix need: the frame cap plus
+/// the two-byte prefix a socket read carries along with it.
+pub const client_frame_stride: usize = client_protocol.FRAME_CAP + client_protocol.FRAME_PREFIX;
+
+/// One live client connection of an index: the socket in a slot of the ring's
+/// fixed-file table, the name it declared and the two buffers its frames travel
+/// through.
+///
+/// The record owns no memory of its own: `recv` and `send` are borrowed slices
+/// of the controller's buffer slab, assigned once when the pool is built. A
+/// slot that is not `live` and not `closing` is free for the next connection.
+pub const ClientConn = struct {
+    const Self = @This();
+
+    /// The load class the connection's last `Busy` put it in (§8.2).
+    pub const Level = enum(u8) { green, yellow, red };
+
+    /// Whether the slot carries a connection the index still talks to.
+    live: bool = false,
+    /// Set from the first close step to the completion of the close-direct
+    /// operation, so no new connection takes the slot before the kernel is
+    /// done with it.
+    closing: bool = false,
+    /// Bumped on every acquisition of the slot. A session answer names the
+    /// generation it was queued for, so a slot reused by a new connection never
+    /// receives the answer meant for the one before it.
+    generation: u32 = 0,
+    fd: res_handle.SocketHandle = .{},
+    /// The slot of the ring's fixed-file table the socket is registered in.
+    /// Also the connection's index in the pool, which makes the two agree.
+    slot: u16 = 0,
+    /// The name the connection declared, `0` when it declared none.
+    compensator_id: u16 = 0,
+    /// The address of the name's `conns` list this connection was dialed at.
+    /// Null for a connection that arrived through the direct greeting: its own
+    /// address is an ephemeral port and claims no `addr_idx`.
+    addr_idx: ?u8 = null,
+    /// The metrics of the last `Busy`, the override it carried and the moment
+    /// it landed; together they answer `levelAt`.
+    metrics: client_protocol.Metrics = .{},
+    busy_ns: u64 = 0,
+    /// How long the connection tolerates silence before `Ping`, and how often
+    /// the client refreshes its pulses. Both were settled by the greeting.
+    ping_timeout_s: u16 = 0,
+    pulse_refresh_ms: u16 = 0,
+    /// The moment of the last valid frame and whether a `Ping` is out without
+    /// its `CommitPing`.
+    last_frame_ns: u64 = 0,
+    ping_sent: bool = false,
+    /// The receive and send buffers, borrowed from the controller's slab.
+    recv: []u8 = &.{},
+    send: []u8 = &.{},
+    /// How many received bytes are buffered, how many of them a served frame
+    /// has already consumed, and how many bytes of the one outbound frame are
+    /// waiting for their completion (zero: nothing queued).
+    ///
+    /// The consumed prefix is not moved to the front while a receive is armed
+    /// past it: that receive points into `recv[filled..]`, and shifting the
+    /// bytes under it would replay the prefix and lose the frame that landed.
+    filled: usize = 0,
+    recv_pos: usize = 0,
+    send_len: usize = 0,
+    /// The one operation in flight of each direction.
+    recv_task: ?u64 = null,
+    send_task: ?u64 = null,
+    /// Set by a diagnostic frame: the connection closes once the send lands.
+    close_after_send: bool = false,
+
+    /// The load class now: `force` overrides the metrics until the next
+    /// `Busy`, a stale `Busy` is green, and a connection without a name is
+    /// green because nothing depends on its level.
+    pub fn levelAt(
+        self: *const Self,
+        cfg: *const config.Config,
+        yellow: state.Thresholds,
+        red: state.Thresholds,
+        now_ns: u64,
+    ) Level {
+        if (self.compensator_id == 0) return .green;
+        switch (self.metrics.force) {
+            .green => return .green,
+            .yellow => return .yellow,
+            .red => return .red,
+            .none => {},
+        }
+        const stale_ns: u64 = @intCast(cfg.compensator_metrics_stale.value());
+        if (now_ns -| self.busy_ns >= stale_ns) return .green;
+        if (self.metrics.cpu >= red.cpu or self.metrics.io >= red.io or
+            self.metrics.mem >= red.mem) return .red;
+        if (self.metrics.cpu >= yellow.cpu or self.metrics.io >= yellow.io or
+            self.metrics.mem >= yellow.mem) return .yellow;
+        return .green;
+    }
+
+    /// Returns the slot to its unclaimed shape, keeping what was assigned once:
+    /// the table slot, the two buffer borrows and the generation counter.
+    fn clear(self: *Self) void {
+        self.* = .{
+            .slot = self.slot,
+            .recv = self.recv,
+            .send = self.send,
+            .generation = self.generation,
+        };
+    }
+};
+
+/// The dial the index asked the front for and the link it has not seen yet: the
+/// link slot carries no address number, so the pair has to be remembered by the
+/// side that chose it.
+pub const PendingDial = struct {
+    compensator_id: u16,
+    addr_idx: u8,
+};
+
+/// A session operation the author has recorded and whose outcome has not come
+/// back from the applying half yet (§9). The slot number and the generation
+/// name the connection that waits for the answer; `position` and `host` name
+/// the record it waits on.
+pub const PendingOp = struct {
+    host: u8 = 0,
+    position: u64 = 0,
+    generation: u32 = 0,
+    conn_idx: u16 = 0,
+    op: client_protocol.Op = .ping,
+    session_id: u128 = 0,
+    correlation_id: u64 = 0,
+};
+
+/// One compensation delivery attempt: the session it drains, the connection it
+/// rides and how far the compensator confirmed (§10 of the design).
+///
+/// The record owns no memory. `confirmed` and `sent` are frame sequences: `0`
+/// is the head frame, `n` a continuation, and `no_frame` means "nothing yet".
+/// `ack_due_ns` is an absolute `monotonicNs` deadline: the ticker that reads it
+/// and the send that arms it live on the same thread, so no clock ever has to be
+/// shared.
+pub const Delivery = struct {
+    /// The sequence of a frame that has neither been sent nor confirmed.
+    pub const no_frame: u64 = std.math.maxInt(u64);
+
+    /// Where the attempt stands. Only `pending`, `riding` and `failed` are
+    /// ever stored: a finished attempt is dropped.
+    pub const Stage = enum(u8) {
+        /// The session is waiting for a usable connection of its name.
+        pending,
+        /// The attempt rides a connection and may send more frames.
+        riding,
+        /// The attempt broke and owes its session a `park` or a `close`.
+        failed,
+    };
+
+    session_id: u128 = 0,
+    stage: Stage = .pending,
+    /// The connection the attempt rides, and its generation: a slot reused by
+    /// a later connection cannot receive this attempt's frames.
+    conn_idx: u16 = 0,
+    generation: u32 = 0,
+    /// The last frame handed to the connection.
+    sent: u64 = no_frame,
+    /// The greatest frame sequence the compensator confirmed cumulatively.
+    confirmed: ?u64 = null,
+    /// Resends of the unconfirmed prefix without any progress.
+    retransmits: u8 = 0,
+    /// The deadline of the pending acknowledgement, `0` when none is pending.
+    ack_due_ns: u64 = 0,
+    /// Whether the head frame left the socket. Only then is a broken attempt an
+    /// attempt that started, which is what `park.bump` reports (§6.4).
+    started: bool = false,
+};
+
+/// One answer an applied session record owes its connection: the operation it
+/// answers, the session it settled and the refusal when the apply rejected it.
+pub const Answer = struct {
+    generation: u32 = 0,
+    conn_idx: u16 = 0,
+    op: client_protocol.Op = .ping,
+    session_id: u128 = 0,
+    correlation_id: u64 = 0,
+    err: ?client_protocol.Code = null,
+};
+
+/// One index's client connections: a dense table of slots plus the stack of the
+/// free ones. The slot number is also the fixed-file table index, so the two
+/// never have to be mapped into each other.
+pub const ClientPool = struct {
+    const Self = @This();
+
+    conns: []ClientConn,
+    /// The two buffers per slot, owned by the pool so a connection's borrows
+    /// outlive it.
+    bufs: []u8,
+    /// `free[0..free_len]` are the slots a new connection may take; a released
+    /// slot is pushed back.
+    free: []u16,
+    free_len: usize,
+    /// The dials this index requested and has not resolved yet, in request
+    /// order.
+    pending: []PendingDial,
+    pending_len: usize,
+    /// The session operations waiting for their record to apply, and the
+    /// answers the applied ones owe. Both live on the pool because they belong
+    /// to one index thread's connections; no map, no allocation, linear over at
+    /// most `max_answers` entries.
+    pending_ops: [max_answers]PendingOp = @splat(.{}),
+    pending_ops_len: usize = 0,
+    answers: [max_answers]Answer = @splat(.{}),
+    answer_head: usize = 0,
+    answer_len: usize = 0,
+    /// The compensations this index is delivering right now: at most
+    /// `max_deliveries` sessions, found by a linear pass. A full list drops the
+    /// attempt that needs the slot; its session stays active and the pulse
+    /// wheel parks it, so nothing is lost silently.
+    deliveries: [max_deliveries]Delivery = @splat(.{}),
+    delivery_len: usize = 0,
+
+    /// The bound on the delivery list: one attempt per session, and one index
+    /// cannot have more compensable sessions than its own pool has connections
+    /// to serve them.
+    pub const max_deliveries: usize = 256;
+
+    /// The bound on both queues. One connection may have one operation in
+    /// flight per session and the log window is far smaller than this, so the
+    /// bound is a guard against a leak, not a throughput limit.
+    pub const max_answers: usize = 64;
+
+    /// Builds the pool over the storage the controller allocated for it:
+    /// `conns.len` slots, the same number of free-stack entries and pending
+    /// dials, and two strides of buffer per slot.
+    pub fn init(self: *Self, conns: []ClientConn, free: []u16, pending: []PendingDial, bufs: []u8) void {
+        self.* = .{
+            .conns = conns,
+            .bufs = bufs,
+            .free = free,
+            .free_len = conns.len,
+            .pending = pending,
+            .pending_len = 0,
+        };
+        for (conns, 0..) |*conn, slot| {
+            const base = slot * 2 * client_frame_stride;
+            conn.* = .{
+                .slot = @intCast(slot),
+                .recv = bufs[base..][0..client_frame_stride],
+                .send = bufs[base + client_frame_stride ..][0..client_frame_stride],
+            };
+        }
+        // The stack is filled so that slot zero is taken first, which keeps the
+        // pool's numbering stable across runs.
+        for (free, 0..) |*slot, idx| slot.* = @intCast(idx);
+    }
+
+    /// Takes the next free slot, or null when the pool is full. The slot's
+    /// generation moves, so answers queued for its previous occupant are
+    /// recognisably stale.
+    pub fn acquire(self: *Self) ?u16 {
+        if (self.free_len == 0) return null;
+        self.free_len -= 1;
+        const slot = self.free[self.free_len];
+        if (self.at(slot)) |conn| conn.generation +%= 1;
+        return slot;
+    }
+
+    /// Returns a slot to the stack. Callers must have closed the socket and the
+    /// table slot first.
+    pub fn release(self: *Self, slot: u16) void {
+        const conn = self.at(slot) orelse return;
+        conn.clear();
+        self.free[self.free_len] = slot;
+        self.free_len += 1;
+    }
+
+    /// The connection in `slot`, or null when the number is outside the pool.
+    pub fn at(self: *Self, slot: u16) ?*ClientConn {
+        if (slot >= self.conns.len) return null;
+        return &self.conns[slot];
+    }
+
+    /// The first connection of `compensator_id` dialed at `addr_idx`, or null
+    /// when the address is unclaimed. A connection on its way out still holds
+    /// the address: the kernel has not released the file yet.
+    pub fn findKey(self: *Self, compensator_id: u16, addr_idx: u8) ?u16 {
+        for (self.conns, 0..) |*conn, slot| {
+            if (!conn.live and !conn.closing) continue;
+            if (conn.compensator_id != compensator_id) continue;
+            if (conn.addr_idx != addr_idx) continue;
+            return @intCast(slot);
+        }
+        return null;
+    }
+
+    /// Remembers one requested dial. A full list drops the request, exactly
+    /// like a full front table: the ticker asks again after its next delay.
+    pub fn notePending(self: *Self, compensator_id: u16, addr_idx: u8) void {
+        if (self.pending_len >= self.pending.len) return;
+        self.pending[self.pending_len] = .{ .compensator_id = compensator_id, .addr_idx = addr_idx };
+        self.pending_len += 1;
+    }
+
+    /// Takes the oldest outstanding request of `compensator_id`: the link slot
+    /// carries no address number, so the request remembers it.
+    pub fn takePending(self: *Self, compensator_id: u16) ?u8 {
+        for (self.pending[0..self.pending_len], 0..) |pending, idx| {
+            if (pending.compensator_id != compensator_id) continue;
+            const addr_idx = pending.addr_idx;
+            self.removePending(idx);
+            return addr_idx;
+        }
+        return null;
+    }
+
+    /// Drops one request because its dial failed.
+    pub fn dropPending(self: *Self, compensator_id: u16, addr_idx: u8) void {
+        for (self.pending[0..self.pending_len], 0..) |pending, idx| {
+            if (pending.compensator_id != compensator_id) continue;
+            if (pending.addr_idx != addr_idx) continue;
+            self.removePending(idx);
+            return;
+        }
+    }
+
+    /// Remembers one recorded session operation, keyed by the log position and
+    /// host of its record: a create carries no session id before it applies, so
+    /// the position is the only name the receive path and the apply path share
+    /// (§9).
+    pub fn notePendingOp(self: *Self, entry: PendingOp) void {
+        if (self.pending_ops_len == self.pending_ops.len) {
+            // A full list means an answer will be lost, not that the record is
+            // refused: the oldest entry goes and the connection waits forever.
+            _ = self.takePendingOp(self.pending_ops[0].host, self.pending_ops[0].position);
+        }
+        self.pending_ops[self.pending_ops_len] = entry;
+        self.pending_ops_len += 1;
+    }
+
+    /// Takes the entry of one record, or null when the record belongs to a log
+    /// this index does not answer for.
+    pub fn takePendingOp(self: *Self, host: u8, position: u64) ?PendingOp {
+        for (self.pending_ops[0..self.pending_ops_len], 0..) |entry, idx| {
+            if (entry.host != host or entry.position != position) continue;
+            const found = entry;
+            var k = idx;
+            while (k + 1 < self.pending_ops_len) : (k += 1) self.pending_ops[k] = self.pending_ops[k + 1];
+            self.pending_ops_len -= 1;
+            return found;
+        }
+        return null;
+    }
+
+    /// Queues one answer for its connection. A full queue drops its oldest
+    /// answer: the client sees no answer and its own timeout is the signal.
+    pub fn pushAnswer(self: *Self, answer: Answer) void {
+        if (self.answer_len == self.answers.len) self.dropAnswer();
+        const slot = (self.answer_head + self.answer_len) % self.answers.len;
+        self.answers[slot] = answer;
+        self.answer_len += 1;
+    }
+
+    /// The oldest queued answer, still owned by the pool.
+    pub fn peekAnswer(self: *Self) ?*Answer {
+        if (self.answer_len == 0) return null;
+        return &self.answers[self.answer_head];
+    }
+
+    /// Releases the oldest queued answer: sent, or dropped for a slot that no
+    /// longer holds its connection.
+    pub fn dropAnswer(self: *Self) void {
+        if (self.answer_len == 0) return;
+        self.answer_head = (self.answer_head + 1) % self.answers.len;
+        self.answer_len -= 1;
+    }
+
+    /// Starts one delivery attempt for `session_id`. A session already being
+    /// delivered keeps the attempt it has: a repeated `compensate` cannot open
+    /// a second one, and the frames already in flight stay meaningful.
+    pub fn addDelivery(self: *Self, session_id: u128) ?*Delivery {
+        if (self.findDelivery(session_id)) |existing| return existing;
+        if (self.delivery_len == self.deliveries.len) return null;
+        const delivery = &self.deliveries[self.delivery_len];
+        delivery.* = .{ .session_id = session_id };
+        self.delivery_len += 1;
+        return delivery;
+    }
+
+    /// The position of `session_id`'s attempt in the delivery list.
+    pub fn deliveryIndexOf(self: *Self, session_id: u128) ?usize {
+        for (self.deliveries[0..self.delivery_len], 0..) |*delivery, idx| {
+            if (delivery.session_id == session_id) return idx;
+        }
+        return null;
+    }
+
+    /// The attempt of `session_id`, or null when the session is not being
+    /// delivered.
+    pub fn findDelivery(self: *Self, session_id: u128) ?*Delivery {
+        const idx = self.deliveryIndexOf(session_id) orelse return null;
+        return &self.deliveries[idx];
+    }
+
+    /// The attempt in position `idx` of the list, or null past its end.
+    pub fn deliveryAt(self: *Self, idx: usize) ?*Delivery {
+        if (idx >= self.delivery_len) return null;
+        return &self.deliveries[idx];
+    }
+
+    /// Drops the attempt in position `idx`, keeping the list compact.
+    pub fn removeDelivery(self: *Self, idx: usize) void {
+        if (idx >= self.delivery_len) return;
+        var k = idx;
+        while (k + 1 < self.delivery_len) : (k += 1) self.deliveries[k] = self.deliveries[k + 1];
+        self.delivery_len -= 1;
+    }
+
+    /// Releases the pool's storage. Every socket must already be closed by the
+    /// caller: the slots are the fixed-file table's, not the pool's.
+    pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
+        allocator.free(self.conns);
+        allocator.free(self.bufs);
+        allocator.free(self.free);
+        allocator.free(self.pending);
+        self.* = .{ .conns = &.{}, .bufs = &.{}, .free = &.{}, .free_len = 0, .pending = &.{}, .pending_len = 0 };
+    }
+
+    fn removePending(self: *Self, idx: usize) void {
+        var k = idx;
+        while (k + 1 < self.pending_len) : (k += 1) self.pending[k] = self.pending[k + 1];
+        self.pending_len -= 1;
+    }
+};
+
 /// The controller that owns all shared process resources.
 pub const Controller = struct {
     const Self = @This();
@@ -249,11 +679,17 @@ pub const Controller = struct {
     elephant_cursor: std.atomic.Value(u32),
 
     /// The compensator registry: built once at startup from the config's
-    /// `compensators` block; key names immutable once created. The siggy
-    /// grammar for the block is a follow-up; until it lands the registry is
-    /// built from whatever the config offers (empty today) and tests populate
-    /// it directly.
+    /// `compensators` block; key names immutable once created.
     compensators: state.CompensatorMap,
+
+    /// The reverse of the registry: `compensator_names[id - 1]` is the name of
+    /// `compensator_id` `id`. A delivery slot carries the number, and this is
+    /// what turns it back into an endpoint. The strings are the config's.
+    compensator_names: [][]const u8,
+
+    /// SHA-256 of the registry topology (§4.4 of the design). Every host of the
+    /// group must derive the same value; the peer greeting exchanges it.
+    compensators_digest: [32]u8,
 
     /// Lifetime-owned timer arguments. The kernel reads these asynchronously,
     /// so they must outlive the helper that armed the timer. Keeping them here
@@ -297,6 +733,16 @@ pub const Controller = struct {
     /// empty when the transport is dark (`hosts == 1`). The entries themselves
     /// are allocated on a link's first promotion.
     link_tables: []LinkTable,
+
+    /// One client-connection pool per index, indexed by `inbox_idx`: a dense
+    /// array of `max_client_conns` slots whose numbers are also the ring's
+    /// fixed-file table indices.
+    client_pools: []ClientPool,
+
+    /// The front's greeting buffers, one stride per hand-off entry. The front
+    /// table belongs to a thread, but the buffers outlive it here, exactly like
+    /// a connection's own pair.
+    client_handshake_bufs: []u8 = &.{},
 
     /// Test seam: `rewriteRegistry` stops after the staging file's commit and
     /// reports the rename as failed — the "pending write landed, line never
@@ -346,6 +792,15 @@ pub const Controller = struct {
             try link_tables[tables_ready].init(allocator, cfg);
         }
 
+        // The client pools are windows of `max_client_conns` slots, one per
+        // index. Their storage is allocated by each index thread on its first
+        // use and released here, so a thread's pool needs no lock.
+        const client_pools = try allocator.alloc(ClientPool, cfg.indexes);
+        errdefer allocator.free(client_pools);
+        for (client_pools) |*pool| {
+            pool.* = .{ .conns = &.{}, .bufs = &.{}, .free = &.{}, .free_len = 0, .pending = &.{}, .pending_len = 0 };
+        }
+
         self.* = .{
             .allocator = allocator,
             .cfg = cfg,
@@ -358,6 +813,8 @@ pub const Controller = struct {
             .snapshot_slots = undefined,
             .elephant_cursor = std.atomic.Value(u32).init(0),
             .compensators = state.CompensatorMap.init(allocator),
+            .compensator_names = &.{},
+            .compensators_digest = @splat(0),
             .threads = threads,
             .thread_ctx = thread_ctx,
             .spawned = 0,
@@ -369,8 +826,12 @@ pub const Controller = struct {
             .wal_battery_lock = .unlocked,
             .peer_addrs = peer_addrs,
             .link_tables = link_tables,
+            .client_pools = client_pools,
         };
         errdefer self.compensators.deinit();
+
+        try self.fillCompensators(cfg.compensators);
+        errdefer allocator.free(self.compensator_names);
 
         try self.ring_factory.init(allocator, cfg.sqpoll_threads);
         errdefer self.ring_factory.deinit();
@@ -410,11 +871,24 @@ pub const Controller = struct {
         self.allocator.free(self.link_tables);
         self.allocator.free(self.peer_addrs);
 
+        // A client connection that outlived its index thread is closed here:
+        // the ring that carried its fixed-file table is already gone, so the
+        // descriptor is all that is left to release.
+        for (self.client_pools) |*pool| {
+            for (pool.conns) |*conn| {
+                if (conn.fd.isHeld()) _ = self.closeSocket(&conn.fd);
+            }
+            pool.deinit(self.allocator);
+        }
+        self.allocator.free(self.client_pools);
+        if (self.client_handshake_bufs.len != 0) self.allocator.free(self.client_handshake_bufs);
+
         self.allocator.free(self.thread_ctx);
         self.allocator.free(self.threads);
         self.allocator.free(self.rings);
         self.allocator.free(self.accepting);
 
+        self.allocator.free(self.compensator_names);
         self.compensators.deinit();
         self.cross_slots.deinit();
         self.snapshot_slots.deinit();
@@ -1490,10 +1964,13 @@ pub const Controller = struct {
 
     fn initGivenRing(self: *Self, stuff: *RingStuff, weight: u32) !void {
         stuff.ready = false;
+        stuff.wheel_scratch = &.{};
         try self.ring_factory.acquireRing(&stuff.ring, self.cfg.queue_depth, weight);
         errdefer stuff.ring.deinit();
         stuff.ring.streamedSQ(&stuff.sqstream);
         try stuff.slots.init(self.allocator, self.cfg.ring_slots_capacity);
+        errdefer stuff.slots.deinit();
+        stuff.wheel = try RingStuff.Wheel.init(self.allocator);
         stuff.ready = true;
     }
 
@@ -1605,6 +2082,77 @@ pub const Controller = struct {
     pub fn dialTcp(self: *Self) !res_handle.SocketHandle {
         _ = self;
         return res_handle.adopt(try zigring.createTCPClientSocket(null));
+    }
+
+    /// One index's client-connection pool. The caller must pass an
+    /// `inbox_idx` the config's `indexes` covers, which every role derivation
+    /// already guarantees.
+    pub fn clientPool(self: *Self, index_idx: u16) *ClientPool {
+        return &self.client_pools[index_idx];
+    }
+
+    /// Allocates one index's connection pool: `max_client_conns` slots with two
+    /// buffers each. The index thread calls it once before its service loop, so
+    /// two pools never race for the same storage.
+    pub fn initClientPool(self: *Self, index_idx: u16) !void {
+        const count: usize = self.cfg.max_client_conns;
+        const conns = try self.allocator.alloc(ClientConn, count);
+        errdefer self.allocator.free(conns);
+        const bufs = try self.allocator.alloc(u8, count * 2 * client_frame_stride);
+        errdefer self.allocator.free(bufs);
+        const free = try self.allocator.alloc(u16, count);
+        errdefer self.allocator.free(free);
+        const pending = try self.allocator.alloc(PendingDial, count);
+        errdefer self.allocator.free(pending);
+
+        self.client_pools[index_idx].init(conns, free, pending, bufs);
+    }
+
+    /// Allocates the front's greeting buffers, one stride per hand-off entry.
+    pub fn initHandshakeBufs(self: *Self) !void {
+        if (self.client_handshake_bufs.len != 0) return;
+        self.client_handshake_bufs = try self.allocator.alloc(
+            u8,
+            @as(usize, self.cfg.pendingHandoffs()) * client_frame_stride,
+        );
+    }
+
+    /// The front's greeting buffer of one hand-off entry: one frame and its
+    /// prefix, borrowed for the life of the front.
+    pub fn handshakeBuffer(self: *Self, entry: usize) []u8 {
+        const base = entry * client_frame_stride;
+        return self.client_handshake_bufs[base..][0..client_frame_stride];
+    }
+
+    /// Registers the ring's fixed-file table with `max_client_conns` empty
+    /// slots. The table is what lets a connection arrive or leave for the cost
+    /// of one slot update instead of a whole re-registration.
+    pub fn registerClientFiles(self: *Self, ring: *RingStuff) !void {
+        const empty = try self.allocator.alloc(posix.fd_t, self.cfg.max_client_conns);
+        defer self.allocator.free(empty);
+        @memset(empty, -1);
+        try ring.ring.registerFiles(empty);
+    }
+
+    /// Puts `fd` into `slot` of the ring's fixed-file table.
+    pub fn updateClientFile(self: *Self, ring: *RingStuff, slot: u16, fd: posix.fd_t) !void {
+        _ = self;
+        return ring.ring.updateFiles(slot, &[_]posix.fd_t{fd});
+    }
+
+    /// Empties `slot` of the ring's fixed-file table without closing the
+    /// descriptor the table held: only the controller's handle is closed.
+    pub fn clearClientFile(self: *Self, ring: *RingStuff, slot: u16) void {
+        _ = self;
+        ring.ring.updateFiles(slot, &[_]posix.fd_t{-1}) catch {};
+    }
+
+    /// Drops the registered table. Explicit rather than left to `Ring.deinit`,
+    /// whose release is asynchronous: the port a registered listener held stays
+    /// busy until the poller thread is gone.
+    pub fn unregisterClientFiles(self: *Self, ring: *RingStuff) void {
+        _ = self;
+        ring.ring.unregisterFiles() catch {};
     }
 
     /// Creates, binds and listens on the server socket described by the
@@ -1752,8 +2300,8 @@ pub const Controller = struct {
 
     pub const IndexError = error{
         OutOfMemory,
-        UnknownCompensator,
         UnknownSession,
+        CorruptInput,
     };
 
     /// Initializes one data set. The caller assigns `st.state` before the
@@ -1919,22 +2467,71 @@ pub const Controller = struct {
         consensus.free_len += 1;
     }
 
+    /// What one applied session operation settled: the id a `create` minted, or
+    /// the protocol code that rejected it. Both replicas reach the same
+    /// outcome, so the author's answer and the mirror's state agree (§9).
+    pub const Outcome = union(enum) {
+        applied: ?u128,
+        rejected: client_protocol.Code,
+    };
+
+    /// Whether `session_id` was minted on another index. Ids of this build carry
+    /// no index field yet (the slice alone is the ordinal), so an unstamped id
+    /// is never foreign; a stamped one is foreign unless it names this data
+    /// set's own index.
+    pub fn foreignSession(st: *const state.IndexState, session_id: u128) bool {
+        const stamped = state.indexIdOf(session_id);
+        if (stamped == 0) return false;
+        return stamped != state.indexIdOf(st.state);
+    }
+
+    /// The stored size of one chunk, prefix included: the limit counts what a
+    /// session actually keeps.
+    fn chunkBytes(payload: []const u8) usize {
+        return binary.uvarintLen(payload.len) + payload.len;
+    }
+
+    /// The session an op names, or null for one without an id in its payload.
+    fn sessionIdOf(op: state.Op) ?u128 {
+        return switch (op) {
+            .create => null,
+            .append => |value| value.session_id,
+            .overwrite => |value| value.session_id,
+            .close => |value| value.session_id,
+            .restart_at => |value| value.session_id,
+            .park => |value| value.session_id,
+        };
+    }
+
     /// Applies one accepted op. The caller (the consensus driver) has already
     /// set `st.state` to this op's state; `create` mints the session id from
-    /// it.
-    pub fn applyIndexOp(self: *Self, st: *state.IndexState, op: state.Op) IndexError!void {
+    /// it. The four refusals the design names are outcomes, not errors: the
+    /// record stays on the log and every replica reads the same result.
+    pub fn applyIndexOp(self: *Self, st: *state.IndexState, op: state.Op) IndexError!Outcome {
+        const outcome = try self.applyOpBody(st, op);
+        // A settled operation frees its session's half-duplex slot, whether it
+        // was applied or refused.
+        if (sessionIdOf(op)) |id| {
+            if (st.sessions.get(id)) |session| session.state = .ExpectOp;
+        }
+        return outcome;
+    }
+
+    fn applyOpBody(self: *Self, st: *state.IndexState, op: state.Op) IndexError!Outcome {
+        const limit = self.sessionLimit();
         switch (op) {
             .create => |create| {
                 // Validate before any state change: an unknown name rejects
                 // the op and leaves the data set exactly as it was.
-                if (!self.validateCompensator(create.compensator)) return error.UnknownCompensator;
+                if (!self.validateCompensator(create.compensator)) return .{ .rejected = .unknown_compensator };
 
                 const id = st.state;
+                const chunk_len = chunkBytes(create.payload);
+                if (chunk_len > limit) return .{ .rejected = .session_too_large };
 
                 const compensator = try self.allocator.dupe(u8, create.compensator);
                 errdefer self.allocator.free(compensator);
 
-                const chunk_len = binary.uvarintLen(create.payload.len) + create.payload.len;
                 const backing = try self.allocator.alloc(u8, chunk_len);
                 errdefer self.allocator.free(backing);
                 const written = binary.putUvarint(backing, create.payload.len) catch unreachable;
@@ -1946,8 +2543,9 @@ pub const Controller = struct {
                     .id = id,
                     .index_idx = id,
                     .upgrade_idx = id,
-                    .wheel_idx = 0,
-                    .state = .ExpectOp,
+                    // The create is applied, but its answer (and with it the
+                    // flush the client waits for) is still to come.
+                    .state = .ExpectAcceptedFlush,
                     .data = .{
                         .original_id = id,
                         .compensator = compensator,
@@ -1959,13 +2557,20 @@ pub const Controller = struct {
                 session.order_idx = try st.order.push(id);
                 errdefer st.order.remove(session.order_idx);
                 try st.sessions.put(id, session);
+                return .{ .applied = id };
             },
             .append => |append| {
+                if (foreignSession(st, append.session_id)) return .{ .rejected = .foreign_index };
                 const session = st.sessions.get(append.session_id) orelse
-                    return error.UnknownSession;
+                    return .{ .rejected = .unknown_session };
 
-                const chunk_len = binary.uvarintLen(append.payload.len) + append.payload.len;
-                const new_len = session.data.data.len + chunk_len;
+                const chunk_len = chunkBytes(append.payload);
+                const new_len = std.math.add(usize, session.data.data.len, chunk_len) catch
+                    return .{ .rejected = .session_too_large };
+
+                // The limit is checked before the session changes: a refused
+                // append leaves it byte for byte as it was.
+                if (new_len > limit) return .{ .rejected = .session_too_large };
 
                 if (new_len > session.data.data.backing.len) {
                     var new_capacity = @max(session.data.data.backing.len, 16);
@@ -1982,12 +2587,16 @@ pub const Controller = struct {
                 const written = binary.putUvarint(session.data.data.backing[at..], append.payload.len) catch unreachable;
                 @memcpy(session.data.data.backing[at + written ..][0..append.payload.len], append.payload);
                 session.data.data.len = new_len;
+                return .{ .applied = null };
             },
             .overwrite => |overwrite| {
+                if (foreignSession(st, overwrite.session_id)) return .{ .rejected = .foreign_index };
                 const session = st.sessions.get(overwrite.session_id) orelse
-                    return error.UnknownSession;
+                    return .{ .rejected = .unknown_session };
 
-                const chunk_len = binary.uvarintLen(overwrite.payload.len) + overwrite.payload.len;
+                const chunk_len = chunkBytes(overwrite.payload);
+                if (chunk_len > limit) return .{ .rejected = .session_too_large };
+
                 const backing = try self.allocator.alloc(u8, chunk_len);
                 errdefer self.allocator.free(backing);
                 const written = binary.putUvarint(backing, overwrite.payload.len) catch unreachable;
@@ -1995,8 +2604,10 @@ pub const Controller = struct {
 
                 self.allocator.free(session.data.data.backing);
                 session.data.data = .{ .backing = backing, .len = chunk_len };
+                return .{ .applied = null };
             },
             .close => |close| {
+                if (foreignSession(st, close.session_id)) return .{ .rejected = .foreign_index };
                 if (st.sessions.get(close.session_id)) |session| {
                     if (session.order_idx != 0) st.order.remove(session.order_idx);
                     _ = st.sessions.remove(close.session_id);
@@ -2004,29 +2615,88 @@ pub const Controller = struct {
                 } else if (try st.replay_queue.removeSessionId(close.session_id)) |blob| {
                     self.allocator.free(blob);
                 } else {
-                    return error.UnknownSession;
+                    return .{ .rejected = .unknown_session };
                 }
+                return .{ .applied = null };
             },
-            .restart_in => |restart| {
-                const session = st.sessions.get(restart.session_id) orelse
-                    return error.UnknownSession;
-
-                const sd_bytes = try self.encodeSessionData(&session.data);
-                defer self.allocator.free(sd_bytes);
-
-                const retry_time = nowRealtimeNs() +
-                    @as(u64, restart.seconds) * std.time.ns_per_s;
-                const blob = try self.makeReplayBlob(retry_time, restart.session_id, sd_bytes);
-                defer self.allocator.free(blob);
-
-                try st.replay_queue.push(blob);
-
-                // The session's content lives in the blob now.
-                if (session.order_idx != 0) st.order.remove(session.order_idx);
-                _ = st.sessions.remove(restart.session_id);
-                self.freeSession(session);
+            .restart_at => |restart| {
+                // The due time is the record author's: applying it never reads
+                // the clock, so two replicas park into the same queue order.
+                if (foreignSession(st, restart.session_id)) return .{ .rejected = .foreign_index };
+                self.parkSession(st, restart.session_id, restart.retry_time, false) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return .{ .rejected = .unknown_session },
+                };
+                return .{ .applied = null };
+            },
+            .park => |park| {
+                if (foreignSession(st, park.session_id)) return .{ .rejected = .foreign_index };
+                self.parkSession(st, park.session_id, park.retry_time, park.bump) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return .{ .rejected = .unknown_session },
+                };
+                return .{ .applied = null };
             },
         }
+    }
+
+    /// The stored-byte cap of one session, from the config.
+    pub fn sessionLimit(self: *const Self) usize {
+        return std.math.cast(usize, self.cfg.session_max_bytes.value64() catch 0) orelse std.math.maxInt(usize);
+    }
+
+    /// Turns the outcome of one applied record into the answer its connection
+    /// waits for. A position this index did not record (a foreign log, a
+    /// session of another index) answers nothing.
+    pub fn noteOutcome(self: *Self, index_idx: u16, host: u8, position: u64, outcome: Outcome) void {
+        if (index_idx >= self.client_pools.len) return;
+        const pool = &self.client_pools[index_idx];
+        const pending = pool.takePendingOp(host, position) orelse return;
+
+        const session_id = switch (outcome) {
+            .applied => |minted| minted orelse pending.session_id,
+            .rejected => pending.session_id,
+        };
+        pool.pushAnswer(.{
+            .generation = pending.generation,
+            .conn_idx = pending.conn_idx,
+            .op = pending.op,
+            .session_id = session_id,
+            .correlation_id = pending.correlation_id,
+            .err = switch (outcome) {
+                .applied => null,
+                .rejected => |code| code,
+            },
+        });
+    }
+
+    /// Moves one active session into the data set's replay queue with the
+    /// given absolute due time. `bump` raises `retry_count`: only a failed
+    /// delivery, whose attempt had already started, says so.
+    fn parkSession(
+        self: *Self,
+        st: *state.IndexState,
+        session_id: u128,
+        retry_time: u64,
+        bump: bool,
+    ) !void {
+        const session = st.sessions.get(session_id) orelse
+            return error.UnknownSession;
+
+        if (bump) session.data.retry_count +|= 1;
+
+        const sd_bytes = try self.encodeSessionData(&session.data);
+        defer self.allocator.free(sd_bytes);
+
+        const blob = try self.makeReplayBlob(retry_time, session_id, sd_bytes);
+        defer self.allocator.free(blob);
+
+        try st.replay_queue.push(blob);
+
+        // The session's content lives in the blob now.
+        if (session.order_idx != 0) st.order.remove(session.order_idx);
+        _ = st.sessions.remove(session_id);
+        self.freeSession(session);
     }
 
     /// The head drain: take the first blob out of the queue, decode it, mint
@@ -2056,19 +2726,18 @@ pub const Controller = struct {
     }
 
     /// Parking: the first `count` sessions of `source`'s order list move into
-    /// `dest`'s replay queue with the configured compensation delay. The
+    /// `dest`'s replay queue with the due time the record carries. The
     /// session order is the order list's, and every session of one call gets
-    /// the same due time. Membership and payload are copied into the blob, so
-    /// the runtime session is freed here.
+    /// the same due time. No clock is read: the author of the record computed
+    /// the deadline, so every replica parks identically. Membership and
+    /// payload are copied into the blob, so the runtime session is freed here.
     pub fn parkSessions(
         self: *Self,
         source: *state.IndexState,
         dest: *state.IndexState,
         count: u32,
+        retry_time: u64,
     ) !void {
-        const delay: u64 = @intCast(self.cfg.compensation_delay.value());
-        const retry_time = nowRealtimeNs() + delay;
-
         var i: u32 = 0;
         while (i < count) : (i += 1) {
             const id = source.order.front() orelse return error.UnknownSession;
@@ -2085,6 +2754,29 @@ pub const Controller = struct {
             if (session.order_idx != 0) source.order.remove(session.order_idx);
             _ = source.sessions.remove(id);
             self.freeSession(session);
+        }
+    }
+
+    /// Moves the first `count` blobs of `source`'s replay queue into `dest`'s
+    /// queue. The blobs travel byte for byte: `SessionData` is not decoded and
+    /// the due time is not recomputed, so the order survives by the queue's
+    /// own `(retry_time, session_id)` pair.
+    pub fn moveQueue(
+        self: *Self,
+        source: *state.IndexState,
+        dest: *state.IndexState,
+        count: usize,
+    ) !void {
+        // Refuse before moving anything: a half-moved queue would leave the
+        // two data sets disagreeing with the record.
+        if (source.replay_queue.count() < count) return error.CorruptInput;
+
+        var i: usize = 0;
+        while (i < count) : (i += 1) {
+            const blob = (try source.replay_queue.pop()) orelse return error.UnknownSession;
+            errdefer self.allocator.free(blob);
+            try dest.replay_queue.push(blob);
+            self.allocator.free(blob);
         }
     }
 
@@ -2113,7 +2805,7 @@ pub const Controller = struct {
             .id = new_id,
             .index_idx = new_id,
             .upgrade_idx = new_id,
-            .wheel_idx = 0,
+            .wheel_idx = state.Session.no_wheel_handle,
             .state = .ExpectOp,
             .data = sd,
         };
@@ -2326,7 +3018,7 @@ pub const Controller = struct {
                 .id = id,
                 .index_idx = id,
                 .upgrade_idx = id,
-                .wheel_idx = 0,
+                .wheel_idx = state.Session.no_wheel_handle,
                 .state = .ExpectOp,
                 .data = sd,
             };
@@ -2806,8 +3498,58 @@ pub const Controller = struct {
         return @intCast(first + cursor % self.cfg.elephants);
     }
 
+    /// Resolves the config's `compensators` block into the registry. Names keep
+    /// their config bytes; `id` is the alphabetical position from one, which is
+    /// what every host derives independently from the same document. The
+    /// digest is computed once here.
+    fn fillCompensators(self: *Self, compensators: config.Compensators) !void {
+        const entries = compensators.entries;
+        self.compensator_names = try self.allocator.alloc([]const u8, entries.len);
+        errdefer self.allocator.free(self.compensator_names);
+
+        const endpoints = try self.allocator.alloc(state.CompensatorEndpoint, entries.len);
+        defer self.allocator.free(endpoints);
+
+        for (entries, 0..) |entry, idx| {
+            const endpoint: state.CompensatorEndpoint = .{
+                .name = entry.name,
+                .id = @intCast(idx + 1),
+                .addrs = entry.conns,
+                .yellow = entry.policy.yellow,
+                .red = entry.policy.red,
+                .backpressure = entry.backpressure,
+            };
+            endpoints[idx] = endpoint;
+            self.compensator_names[idx] = entry.name;
+            try self.compensators.put(entry.name, endpoint);
+        }
+
+        self.compensators_digest = state.digestCompensators(endpoints);
+    }
+
+    /// Whether the name is configured. An empty name is always unknown: `0` is
+    /// the "no name" id and the config cannot declare it.
     pub fn validateCompensator(self: *const Self, name: []const u8) bool {
-        return self.compensators.contains(name);
+        return self.compensatorIdOf(name) != 0;
+    }
+
+    /// The configured name's `compensator_id`, or `0` when the name is unknown.
+    pub fn compensatorIdOf(self: *const Self, name: []const u8) u16 {
+        if (name.len == 0) return 0;
+        const endpoint = self.compensators.get(name) orelse return 0;
+        return endpoint.id;
+    }
+
+    /// The configured endpoint, or null when the name is unknown.
+    pub fn compensatorEndpoint(self: *const Self, name: []const u8) ?state.CompensatorEndpoint {
+        return self.compensators.get(name);
+    }
+
+    /// The name behind a `compensator_id`, or null for `0` and for numbers
+    /// outside the registry.
+    pub fn compensatorNameOf(self: *const Self, id: u16) ?[]const u8 {
+        if (id == 0 or id > self.compensator_names.len) return null;
+        return self.compensator_names[id - 1];
     }
 
     /// Encodes the persisted part of a session: `original_id`,
@@ -2996,11 +3738,33 @@ pub const RingStuff = struct {
     /// asynchronously, so it must outlive the loop frame that armed the timer;
     /// it lives here until `deinit`, after the thread has been joined.
     tick_spec: std.os.linux.kernel_timespec = .{ .sec = 0, .nsec = 0 },
+    /// Timer argument of the compensation ticker. A second spec is needed
+    /// because `tick_spec` already carries the snapshot period, and the kernel
+    /// keeps reading whichever spec a timer was armed with.
+    wheel_tick_spec: std.os.linux.kernel_timespec = .{ .sec = 0, .nsec = 0 },
+    /// The session pulse wheel: one entry per active session, one stripe per
+    /// 500 ms tick. Owned here because the index thread only borrows it from
+    /// the ring.
+    wheel: ?*Wheel = null,
+    /// The wheel's shift placeholder, grown on demand and reused tick after
+    /// tick. The index thread hands it back after every shift.
+    wheel_scratch: []u64 = &.{},
     /// Whether `initGivenRing` reached the end for this slot.
     ready: bool = false,
 
+    /// The pulse wheel's shape: eight stripes of 64 payloads each, a 4 s
+    /// horizon at one stripe per 500 ms tick, which is the default shard pulse
+    /// timeout.
+    pub const Wheel = timing_wheel.TimingWheel(8, 64, 8);
+
     pub fn deinit(self: *Self) void {
         if (!self.ready) return;
+        if (self.wheel) |wheel| {
+            if (self.wheel_scratch.len != 0) wheel.allocator.free(self.wheel_scratch);
+            self.wheel_scratch = &.{};
+            wheel.deinit();
+            self.wheel = null;
+        }
         self.slots.deinit();
         self.ring.deinit();
         self.ready = false;
@@ -3058,6 +3822,7 @@ fn layoutFixture() config.Config {
     cfg.wal = .{ .plain = .{ .dir = "wal" } };
     cfg.cluster = null;
     cfg.snapshots = .{};
+    cfg.compensators = .{};
     cfg.ring_slots_capacity = 4096;
     cfg.logging = .{
         .method = .{ .pretty = .dark },
@@ -3169,6 +3934,7 @@ test "roles map to the shared arrays" {
     cfg.wal = .{ .plain = .{ .dir = "wal" } };
     cfg.cluster = null;
     cfg.snapshots = .{};
+    cfg.compensators = .{};
     cfg.ring_slots_capacity = 4096;
     cfg.logging = .{
         .method = .{ .json = {} },
@@ -3215,6 +3981,7 @@ test "the derived role addresses the thread's own slot" {
     cfg.wal = .{ .plain = .{ .dir = "wal" } };
     cfg.cluster = null;
     cfg.snapshots = .{};
+    cfg.compensators = .{};
     cfg.ring_slots_capacity = 4096;
     cfg.logging = .{
         .method = .{ .json = {} },
@@ -3410,9 +4177,9 @@ const TestController = struct {
                 .pool_capacity = 64,
                 .pool_frame_size = config.bytes(1024),
             },
+            .compensators = config.Compensators.marker,
         };
         try self.ctrl.init(std.testing.allocator, &self.cfg);
-        try self.ctrl.compensators.put("marker", .{ .bind = "10.0.0.1", .port = 20301 });
     }
 
     fn deinit(self: *TestController) void {
@@ -3523,22 +4290,22 @@ test "create append and overwrite shape the chunks" {
     defer ctx.ctrl.deinitIndexState(&st);
 
     st.state = 1;
-    try ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "marker", .payload = "ab" } });
+    _ = try ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "marker", .payload = "ab" } });
     const session = st.sessions.get(1).?;
     try std.testing.expectEqualSlices(u8, &.{ 2, 'a', 'b' }, session.data.data.backing[0..session.data.data.len]);
 
     st.state = 2;
-    try ctx.ctrl.applyIndexOp(&st, .{ .append = .{ .session_id = 1, .payload = "" } });
+    _ = try ctx.ctrl.applyIndexOp(&st, .{ .append = .{ .session_id = 1, .payload = "" } });
     try std.testing.expectEqualSlices(u8, &.{ 2, 'a', 'b', 0 }, session.data.data.backing[0..session.data.data.len]);
 
     var big: [130]u8 = @splat('q');
     st.state = 3;
-    try ctx.ctrl.applyIndexOp(&st, .{ .append = .{ .session_id = 1, .payload = &big } });
+    _ = try ctx.ctrl.applyIndexOp(&st, .{ .append = .{ .session_id = 1, .payload = &big } });
     try std.testing.expectEqual(@as(u8, 0x82), session.data.data.backing[4]);
     try std.testing.expectEqual(@as(u8, 0x01), session.data.data.backing[5]);
 
     st.state = 4;
-    try ctx.ctrl.applyIndexOp(&st, .{ .overwrite = .{ .session_id = 1, .payload = "xyz" } });
+    _ = try ctx.ctrl.applyIndexOp(&st, .{ .overwrite = .{ .session_id = 1, .payload = "xyz" } });
     try std.testing.expectEqualSlices(u8, &.{ 3, 'x', 'y', 'z' }, session.data.data.backing[0..session.data.data.len]);
 
     const encoded = try ctx.ctrl.encodeSessionData(&session.data);
@@ -3549,7 +4316,7 @@ test "create append and overwrite shape the chunks" {
 
     // An empty payload is still one chunk: a zero length byte.
     st.state = 5;
-    try ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "marker", .payload = "" } });
+    _ = try ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "marker", .payload = "" } });
     const empty = st.sessions.get(5).?;
     try std.testing.expectEqualSlices(u8, &.{0}, empty.data.data.backing[0..empty.data.data.len]);
 }
@@ -3565,14 +4332,15 @@ test "create restart and drain preserve identity and retry count" {
 
     st.state = 0x0000_0000_0000_0001_0000_0000_0000_0100;
     const original_id = st.state;
-    try ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "marker", .payload = "body" } });
+    _ = try ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "marker", .payload = "body" } });
     st.sessions.get(original_id).?.data.retry_count = 7;
 
+    const due = nowRealtimeNs();
     st.state += 1;
-    try ctx.ctrl.applyIndexOp(&st, .{ .restart_in = .{ .session_id = original_id, .seconds = 0 } });
+    _ = try ctx.ctrl.applyIndexOp(&st, .{ .restart_at = .{ .session_id = original_id, .retry_time = due } });
     try std.testing.expectEqual(@as(usize, 0), st.sessions.count());
     try std.testing.expectEqual(@as(usize, 1), st.replay_queue.count());
-    try std.testing.expect((try st.replay_queue.peekRetryTime()).? <= nowRealtimeNs());
+    try std.testing.expectEqual(@as(?u64, due), try st.replay_queue.peekRetryTime());
 
     st.state += 1;
     const reactivated = (try ctx.ctrl.popReplayHead(&st)).?;
@@ -3597,9 +4365,9 @@ test "two mints at two states produce two ids" {
     defer ctx.ctrl.deinitIndexState(&st);
 
     st.state = 10;
-    try ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "marker", .payload = "a" } });
+    _ = try ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "marker", .payload = "a" } });
     st.state = 11;
-    try ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "marker", .payload = "b" } });
+    _ = try ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "marker", .payload = "b" } });
 
     try std.testing.expectEqual(@as(usize, 2), st.sessions.count());
     try std.testing.expect(st.sessions.get(10) != null);
@@ -3616,16 +4384,148 @@ test "close removes an active session and then a queued one" {
     defer ctx.ctrl.deinitIndexState(&st);
 
     st.state = 20;
-    try ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "marker", .payload = "x" } });
+    _ = try ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "marker", .payload = "x" } });
 
     st.state = 21;
-    try ctx.ctrl.applyIndexOp(&st, .{ .restart_in = .{ .session_id = 20, .seconds = 60 } });
+    _ = try ctx.ctrl.applyIndexOp(&st, .{ .restart_at = .{ .session_id = 20, .retry_time = 60 } });
     try std.testing.expectEqual(@as(usize, 1), st.replay_queue.count());
 
     // A queued session is closed by id without an active entry.
-    try ctx.ctrl.applyIndexOp(&st, .{ .close = .{ .session_id = 20 } });
+    _ = try ctx.ctrl.applyIndexOp(&st, .{ .close = .{ .session_id = 20 } });
     try std.testing.expectEqual(@as(usize, 0), st.replay_queue.count());
-    try std.testing.expectError(error.UnknownSession, ctx.ctrl.applyIndexOp(&st, .{ .close = .{ .session_id = 20 } }));
+    const again = try ctx.ctrl.applyIndexOp(&st, .{ .close = .{ .session_id = 20 } });
+    try std.testing.expectEqual(client_protocol.Code.unknown_session, again.rejected);
+}
+
+test "the registry is filled from the config and numbered by alphabet" {
+    var ctx: TestController = .{};
+    try ctx.init();
+    defer ctx.deinit();
+
+    try std.testing.expectEqual(@as(u16, 1), ctx.ctrl.compensatorIdOf("marker"));
+    try std.testing.expectEqualStrings("marker", ctx.ctrl.compensatorNameOf(1).?);
+    try std.testing.expectEqual(@as(u16, 0), ctx.ctrl.compensatorIdOf("nobody"));
+    try std.testing.expect(ctx.ctrl.compensatorNameOf(0) == null);
+    try std.testing.expect(ctx.ctrl.compensatorNameOf(2) == null);
+    try std.testing.expect(ctx.ctrl.validateCompensator("marker"));
+    try std.testing.expect(!ctx.ctrl.validateCompensator("nobody"));
+    try std.testing.expect(!ctx.ctrl.validateCompensator(""));
+
+    const endpoint = ctx.ctrl.compensatorEndpoint("marker").?;
+    try std.testing.expectEqualStrings("10.0.0.1", endpoint.addrs[0].host);
+    try std.testing.expectEqual(@as(u16, 20301), endpoint.addrs[0].port);
+    try std.testing.expectEqual(state.Backpressure.respect_red, endpoint.backpressure);
+
+    const expected = state.digestCompensators(&.{endpoint});
+    try std.testing.expectEqualSlices(u8, &expected, &ctx.ctrl.compensators_digest);
+}
+
+test "names are numbered by alphabet starting at one" {
+    const entry = config.Compensators.Entry;
+    var cfg: config.Config = .{
+        .indexes = 1,
+        .elephants = 1,
+        .queue_depth = 64,
+        .cross_task_slots = 8,
+        .sqpoll_threads = 1,
+        .ring_slots_capacity = 4096,
+        .wal = .{ .plain = .{ .dir = "wal" } },
+        .compensators = .{ .entries = &.{
+            entry{
+                .name = "alpha",
+                .conns = &.{.{ .host = "10.0.0.1", .port = 1 }},
+                .policy = .{
+                    .yellow = .{ .cpu = 0.5, .io = 0.5, .mem = 0.5 },
+                    .red = .{ .cpu = 0.7, .io = 0.7, .mem = 0.7 },
+                },
+            },
+            entry{
+                .name = "bravo",
+                .conns = &.{
+                    .{ .host = "10.0.0.2", .port = 2 },
+                    .{ .host = "10.0.0.3", .port = 2 },
+                },
+                .policy = .{
+                    .yellow = .{ .cpu = 0.5, .io = 0.5, .mem = 0.5 },
+                    .red = .{ .cpu = 0.7, .io = 0.7, .mem = 0.7 },
+                },
+            },
+            entry{
+                .name = "zulu",
+                .conns = &.{.{ .host = "10.0.0.4", .port = 3 }},
+                .policy = .{
+                    .yellow = .{ .cpu = 0.5, .io = 0.5, .mem = 0.5 },
+                    .red = .{ .cpu = 0.7, .io = 0.7, .mem = 0.7 },
+                },
+                .backpressure = .ignore_red,
+            },
+        } },
+    };
+
+    var ctrl: Controller = undefined;
+    try ctrl.init(std.testing.allocator, &cfg);
+    defer ctrl.deinit();
+
+    try std.testing.expectEqual(@as(u16, 1), ctrl.compensatorIdOf("alpha"));
+    try std.testing.expectEqual(@as(u16, 2), ctrl.compensatorIdOf("bravo"));
+    try std.testing.expectEqual(@as(u16, 3), ctrl.compensatorIdOf("zulu"));
+    try std.testing.expectEqualStrings("alpha", ctrl.compensatorNameOf(1).?);
+    try std.testing.expectEqualStrings("bravo", ctrl.compensatorNameOf(2).?);
+    try std.testing.expectEqualStrings("zulu", ctrl.compensatorNameOf(3).?);
+
+    // The digest covers names and addresses in id order; two hosts handing the
+    // same document to `init` derive the same bytes.
+    const first = ctrl.compensators_digest;
+
+    var twin: Controller = undefined;
+    try twin.init(std.testing.allocator, &cfg);
+    defer twin.deinit();
+    try std.testing.expectEqualSlices(u8, &first, &twin.compensators_digest);
+
+    // Reordering the conns under one name changes the `addr_idx`, hence the
+    // digest.
+    var shuffled = cfg;
+    shuffled.compensators = .{ .entries = &.{
+        cfg.compensators.entries[0],
+        entry{
+            .name = "bravo",
+            .conns = &.{
+                .{ .host = "10.0.0.3", .port = 2 },
+                .{ .host = "10.0.0.2", .port = 2 },
+            },
+            .policy = .{
+                .yellow = .{ .cpu = 0.5, .io = 0.5, .mem = 0.5 },
+                .red = .{ .cpu = 0.7, .io = 0.7, .mem = 0.7 },
+            },
+        },
+        cfg.compensators.entries[2],
+    } };
+
+    var other: Controller = undefined;
+    try other.init(std.testing.allocator, &shuffled);
+    defer other.deinit();
+    try std.testing.expect(!std.mem.eql(u8, &first, &other.compensators_digest));
+
+    // Policy and backpressure shape no number and no address, so they stay out.
+    var retuned = cfg;
+    retuned.compensators = .{ .entries = &.{
+        entry{
+            .name = "alpha",
+            .conns = &.{.{ .host = "10.0.0.1", .port = 1 }},
+            .policy = .{
+                .yellow = .{ .cpu = 0.1, .io = 0.1, .mem = 0.1 },
+                .red = .{ .cpu = 0.9, .io = 0.9, .mem = 0.9 },
+            },
+            .backpressure = .ignore_red,
+        },
+        cfg.compensators.entries[1],
+        cfg.compensators.entries[2],
+    } };
+
+    var third: Controller = undefined;
+    try third.init(std.testing.allocator, &retuned);
+    defer third.deinit();
+    try std.testing.expectEqualSlices(u8, &first, &third.compensators_digest);
 }
 
 test "unknown compensators are rejected before any state change" {
@@ -3638,17 +4538,13 @@ test "unknown compensators are rejected before any state change" {
     defer ctx.ctrl.deinitIndexState(&st);
 
     st.state = 30;
-    try std.testing.expectError(
-        error.UnknownCompensator,
-        ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "nobody", .payload = "x" } }),
-    );
+    const nobody = try ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "nobody", .payload = "x" } });
+    try std.testing.expectEqual(client_protocol.Code.unknown_compensator, nobody.rejected);
     try std.testing.expectEqual(@as(usize, 0), st.sessions.count());
 
     // Validation is by exact name bytes.
-    try std.testing.expectError(
-        error.UnknownCompensator,
-        ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "Marker", .payload = "x" } }),
-    );
+    const wrong_case = try ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "Marker", .payload = "x" } });
+    try std.testing.expectEqual(client_protocol.Code.unknown_compensator, wrong_case.rejected);
     try std.testing.expectEqual(@as(usize, 0), st.sessions.count());
 }
 
@@ -3666,13 +4562,13 @@ test "the drain is deterministic for the same queue and state" {
 
     first.state = 100;
     second.state = 100;
-    try ctx.ctrl.applyIndexOp(&first, .{ .create = .{ .compensator = "marker", .payload = "same" } });
-    try ctx.ctrl.applyIndexOp(&second, .{ .create = .{ .compensator = "marker", .payload = "same" } });
+    _ = try ctx.ctrl.applyIndexOp(&first, .{ .create = .{ .compensator = "marker", .payload = "same" } });
+    _ = try ctx.ctrl.applyIndexOp(&second, .{ .create = .{ .compensator = "marker", .payload = "same" } });
 
     first.state = 101;
     second.state = 101;
-    try ctx.ctrl.applyIndexOp(&first, .{ .restart_in = .{ .session_id = 100, .seconds = 60 } });
-    try ctx.ctrl.applyIndexOp(&second, .{ .restart_in = .{ .session_id = 100, .seconds = 60 } });
+    _ = try ctx.ctrl.applyIndexOp(&first, .{ .restart_at = .{ .session_id = 100, .retry_time = 60 } });
+    _ = try ctx.ctrl.applyIndexOp(&second, .{ .restart_at = .{ .session_id = 100, .retry_time = 60 } });
 
     first.state = 102;
     second.state = 102;
@@ -3698,11 +4594,11 @@ test "dump and load round trip the whole data set" {
     defer ctx.ctrl.deinitIndexState(&st);
 
     st.state = 40;
-    try ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "marker", .payload = "first" } });
+    _ = try ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "marker", .payload = "first" } });
     st.state = 41;
-    try ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "marker", .payload = "second" } });
+    _ = try ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "marker", .payload = "second" } });
     st.state = 42;
-    try ctx.ctrl.applyIndexOp(&st, .{ .restart_in = .{ .session_id = 41, .seconds = 60 } });
+    _ = try ctx.ctrl.applyIndexOp(&st, .{ .restart_at = .{ .session_id = 41, .retry_time = 60 } });
 
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(std.testing.allocator);
@@ -3761,7 +4657,7 @@ test "the dump never contains the runtime state" {
     defer ctx.ctrl.deinitIndexState(&st);
 
     st.state = 51;
-    try ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "marker", .payload = "x" } });
+    _ = try ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "marker", .payload = "x" } });
     // The consensus driver moves the state on after the op; the new value is
     // runtime-only and must not appear in the dump.
     st.state = 0xDEAD_BEEF_0000_0000_0000_0000_0000_0001;
@@ -3811,7 +4707,7 @@ test "cloneIndexState is a deep copy" {
     defer ctx.ctrl.deinitIndexState(&st);
 
     st.state = 50;
-    try ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "marker", .payload = "live" } });
+    _ = try ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "marker", .payload = "live" } });
 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -3866,9 +4762,9 @@ test "a queued session can be removed and re-armed with a new deadline" {
     defer ctx.ctrl.deinitIndexState(&st);
 
     st.state = 70;
-    try ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "marker", .payload = "x" } });
+    _ = try ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "marker", .payload = "x" } });
     st.state = 71;
-    try ctx.ctrl.applyIndexOp(&st, .{ .restart_in = .{ .session_id = 70, .seconds = 60 } });
+    _ = try ctx.ctrl.applyIndexOp(&st, .{ .restart_at = .{ .session_id = 70, .retry_time = 60 } });
 
     const old = (try st.replay_queue.removeSessionId(70)).?;
     defer std.testing.allocator.free(old);
@@ -3889,15 +4785,15 @@ test "dump and load preserve the queue order" {
     defer ctx.ctrl.deinitIndexState(&st);
 
     st.state = 80;
-    try ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "marker", .payload = "a" } });
+    _ = try ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "marker", .payload = "a" } });
     st.state = 81;
-    try ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "marker", .payload = "b" } });
+    _ = try ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "marker", .payload = "b" } });
 
     // The later-created session is due first; the dump must sort by due time.
     st.state = 82;
-    try ctx.ctrl.applyIndexOp(&st, .{ .restart_in = .{ .session_id = 80, .seconds = 120 } });
+    _ = try ctx.ctrl.applyIndexOp(&st, .{ .restart_at = .{ .session_id = 80, .retry_time = 200 } });
     st.state = 83;
-    try ctx.ctrl.applyIndexOp(&st, .{ .restart_in = .{ .session_id = 81, .seconds = 60 } });
+    _ = try ctx.ctrl.applyIndexOp(&st, .{ .restart_at = .{ .session_id = 81, .retry_time = 100 } });
 
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(std.testing.allocator);
@@ -3925,9 +4821,9 @@ test "dump and load roundtrip every new section" {
     defer ctx.ctrl.deinitIndexState(&st);
 
     st.state = 10;
-    try ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "marker", .payload = "a" } });
+    _ = try ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "marker", .payload = "a" } });
     st.state = 11;
-    try ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "marker", .payload = "b" } });
+    _ = try ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "marker", .payload = "b" } });
     st.terminal = 0x55;
     st.applied[0] = 11;
 
@@ -4868,6 +5764,7 @@ test "nextElephantRing round-robins over the elephant rings" {
     cfg.wal = .{ .plain = .{ .dir = "wal" } };
     cfg.cluster = null;
     cfg.snapshots = .{};
+    cfg.compensators = .{};
     cfg.ring_slots_capacity = 4096;
     cfg.logging = .{
         .method = .{ .json = {} },
@@ -5038,6 +5935,7 @@ const PmemFixture = struct {
                 .pool_capacity = 64,
                 .pool_frame_size = config.bytes(1024),
             },
+            .compensators = config.Compensators.marker,
         };
 
         try self.sizeDevice();
@@ -5064,7 +5962,6 @@ const PmemFixture = struct {
 
     fn openCtrl(self: *PmemFixture) !void {
         try self.ctrl.init(std.testing.allocator, &self.cfg);
-        try self.ctrl.compensators.put("marker", .{ .bind = "10.0.0.1", .port = 20301 });
         self.live = true;
     }
 
@@ -5714,4 +6611,147 @@ test "the guard tells a forbidden call from its neighbours and from fixtures" {
     const hit = firstForbidden("// setup\nconst fd = try std.os.linux.openat(path);\n_ = posix.close(fd);\n").?;
     try testing.expectEqual(@as(usize, 3), hit.line);
     try testing.expectEqualStrings("posix.close", hit.token);
+}
+
+test "busy force overrides the metrics until the next busy" {
+    const testing = std.testing;
+
+    const cfg: config.Config = .{ .wal = .{ .plain = .{ .dir = "wal" } } };
+    const yellow: state.Thresholds = .{ .cpu = 0.5, .io = 0.5, .mem = 0.5 };
+    const red: state.Thresholds = .{ .cpu = 0.7, .io = 0.7, .mem = 0.7 };
+
+    var conn = ClientConn{ .compensator_id = 1, .live = true };
+
+    // Without a `Busy` the connection is green.
+    try testing.expectEqual(ClientConn.Level.green, conn.levelAt(&cfg, yellow, red, 10));
+
+    // The metrics alone put it in red: any parameter over the threshold counts.
+    conn.metrics = .{ .cpu = 0.9, .io = 0.1, .mem = 0.1 };
+    conn.busy_ns = 10;
+    try testing.expectEqual(ClientConn.Level.red, conn.levelAt(&cfg, yellow, red, 10));
+    conn.metrics = .{ .cpu = 0.1, .io = 0.6, .mem = 0.1 };
+    try testing.expectEqual(ClientConn.Level.yellow, conn.levelAt(&cfg, yellow, red, 10));
+
+    // `force` wins over the metrics and holds until the next `Busy` carries one.
+    conn.metrics.force = .green;
+    try testing.expectEqual(ClientConn.Level.green, conn.levelAt(&cfg, yellow, red, 10));
+    conn.metrics.force = .red;
+    try testing.expectEqual(ClientConn.Level.red, conn.levelAt(&cfg, yellow, red, 10));
+
+    // A later `Busy` without a force returns the estimate by the metrics.
+    conn.metrics = .{ .cpu = 0.9, .io = 0.1, .mem = 0.1 };
+    conn.busy_ns = 20;
+    try testing.expectEqual(ClientConn.Level.red, conn.levelAt(&cfg, yellow, red, 20));
+}
+
+test "a stale busy is green" {
+    const testing = std.testing;
+
+    const cfg: config.Config = .{ .wal = .{ .plain = .{ .dir = "wal" } } };
+    const yellow: state.Thresholds = .{ .cpu = 0.5, .io = 0.5, .mem = 0.5 };
+    const red: state.Thresholds = .{ .cpu = 0.7, .io = 0.7, .mem = 0.7 };
+    const stale_ns: u64 = @intCast(cfg.compensator_metrics_stale.value());
+
+    var conn = ClientConn{ .compensator_id = 1, .live = true };
+    conn.metrics = .{ .cpu = 0.9, .io = 0.1, .mem = 0.1 };
+    conn.busy_ns = 100;
+
+    // One nanosecond before the stale threshold the estimate still holds.
+    try testing.expectEqual(ClientConn.Level.red, conn.levelAt(&cfg, yellow, red, 100 + stale_ns - 1));
+    // At the threshold the connection is green again: there is no hysteresis.
+    try testing.expectEqual(ClientConn.Level.green, conn.levelAt(&cfg, yellow, red, 100 + stale_ns));
+}
+
+test "the client pool keys an address and remembers its dials" {
+    const testing = std.testing;
+
+    const count = 2;
+    const conns = try testing.allocator.alloc(ClientConn, count);
+    const bufs = try testing.allocator.alloc(u8, count * 2 * client_frame_stride);
+    const free = try testing.allocator.alloc(u16, count);
+    // The dial list is bounded by the front's table, not by the pool size.
+    const pending = try testing.allocator.alloc(PendingDial, 4);
+
+    var pool: ClientPool = undefined;
+    pool.init(conns, free, pending, bufs);
+    defer pool.deinit(testing.allocator);
+
+    // The slots come out of the stack in order and go back the same way.
+    const first = pool.acquire().?;
+    const second = pool.acquire().?;
+    try testing.expect(first != second);
+    try testing.expectEqual(@as(?u16, null), pool.acquire());
+    pool.release(first);
+    try testing.expectEqual(first, pool.acquire().?);
+    pool.release(first);
+    pool.release(second);
+
+    // A live connection claims its `(name, address)` pair; a closing one still
+    // holds it, because the kernel has not released the file yet.
+    const conn = pool.at(0).?;
+    conn.live = true;
+    conn.compensator_id = 3;
+    conn.addr_idx = 1;
+    try testing.expectEqual(@as(?u16, 0), pool.findKey(3, 1));
+    try testing.expectEqual(@as(?u16, null), pool.findKey(3, 2));
+    try testing.expectEqual(@as(?u16, null), pool.findKey(4, 1));
+    conn.live = false;
+    conn.closing = true;
+    try testing.expectEqual(@as(?u16, 0), pool.findKey(3, 1));
+    conn.closing = false;
+    try testing.expectEqual(@as(?u16, null), pool.findKey(3, 1));
+
+    // Dials are remembered in request order and taken by name.
+    pool.notePending(5, 1);
+    pool.notePending(6, 2);
+    pool.notePending(5, 3);
+    try testing.expectEqual(@as(usize, 3), pool.pending_len);
+    try testing.expectEqual(@as(?u8, 1), pool.takePending(5));
+    try testing.expectEqual(@as(?u8, 3), pool.takePending(5));
+    try testing.expectEqual(@as(?u8, null), pool.takePending(5));
+    try testing.expectEqual(@as(usize, 1), pool.pending_len);
+    pool.dropPending(7, 0);
+    pool.dropPending(6, 2);
+    try testing.expectEqual(@as(usize, 0), pool.pending_len);
+}
+
+test "the delivery list finds, removes and bounds its attempts" {
+    const testing = std.testing;
+
+    const count = 2;
+    const conns = try testing.allocator.alloc(ClientConn, count);
+    const bufs = try testing.allocator.alloc(u8, count * 2 * client_frame_stride);
+    const free = try testing.allocator.alloc(u16, count);
+    const pending = try testing.allocator.alloc(PendingDial, 2);
+
+    var pool: ClientPool = undefined;
+    pool.init(conns, free, pending, bufs);
+    defer pool.deinit(testing.allocator);
+
+    // An attempt is born pending, and asking twice for the same session keeps
+    // the attempt it already has: a repeated `compensate` cannot open a second.
+    const first = pool.addDelivery(7).?;
+    first.stage = .riding;
+    first.conn_idx = 1;
+    try testing.expect(first == pool.findDelivery(7).?);
+    try testing.expectEqual(@as(?usize, 0), pool.deliveryIndexOf(7));
+    try testing.expectEqual(@as(?u16, 1), pool.findDelivery(7).?.conn_idx);
+
+    _ = pool.addDelivery(8).?;
+    try testing.expectEqual(@as(usize, 2), pool.delivery_len);
+
+    // Removing the first keeps the list compact and the second attempt where a
+    // later lookup expects it.
+    pool.removeDelivery(0);
+    try testing.expectEqual(@as(usize, 1), pool.delivery_len);
+    try testing.expect(pool.findDelivery(7) == null);
+    try testing.expectEqual(@as(?usize, 0), pool.deliveryIndexOf(8));
+
+    // The list is bounded: a full one refuses rather than overwriting an
+    // attempt that is already on the wire.
+    var session: u128 = 100;
+    while (pool.delivery_len < ClientPool.max_deliveries) : (session += 1) {
+        try testing.expect(pool.addDelivery(session) != null);
+    }
+    try testing.expectEqual(@as(?*Delivery, null), pool.addDelivery(session));
 }

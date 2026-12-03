@@ -12,7 +12,7 @@
     "path": ".contexts/SIGGY-SDK.md"
   },
   "zigring": {
-    "version": 2,
+    "version": 3,
     "path": ".contexts/ZIGRING-SDK.md"
   },
   "zunit": {

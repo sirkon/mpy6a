@@ -71,13 +71,48 @@ pub const CrossTask = union(enum) {
     /// Elephant -> index: terminal reply; the in-flight flag clears on it.
     SnapshotDone: struct {},
 
+    /// Index -> front: dial one address of a compensator name on the index's
+    /// behalf (§9.1 of the client protocol). The index names the exact
+    /// `addr_idx` because it already holds the rest of the name's addresses;
+    /// the front refuses a number its registry does not have.
+    CompensationRequest: struct {
+        compensator_id: u16,
+        index_idx: u16,
+        addr_idx: u8,
+    },
+
     /// Front -> index: an accepted client socket. The front hands the
     /// descriptor over once and never touches it again; `index_idx` is the
     /// receiver's self-check, because the message is addressed to ring
     /// `1 + index_idx` and a miss would silently start the session elsewhere.
+    ///
+    /// `compensator_id` is the name the connection declared, `0` when it
+    /// declared none, and the two timeouts are the ones the greeting settled.
     ClientLink: struct {
         fd: posix.fd_t,
         index_idx: u16,
+        compensator_id: u16 = 0,
+        ping_timeout_s: u16 = 0,
+        pulse_refresh_ms: u16 = 0,
+    },
+
+    /// Front -> index: the dial and the reverse greeting succeeded. The
+    /// descriptor is handed over once; the two timeouts are the compensator's
+    /// own values, which the index keeps the link alive with.
+    CompensationLink: struct {
+        fd: posix.fd_t,
+        index_idx: u16,
+        compensator_id: u16,
+        ping_timeout_s: u16,
+        pulse_refresh_ms: u16,
+    },
+
+    /// Front -> index: the dial failed for one address. The reason stays in the
+    /// front's log; the index only needs to know it must not expect the link.
+    CompensationLinkFailed: struct {
+        index_idx: u16,
+        compensator_id: u16,
+        addr_idx: u8,
     },
 
     /// Front -> index: a promoted peer socket. The front hands the descriptor
@@ -124,9 +159,15 @@ comptime {
     }
     std.debug.assert(@sizeOf(CrossTask) <= 16);
     std.debug.assert(@sizeOf(SnapshotSlot) <= 16);
-    // The client hand-over is two words: the descriptor and the receiver's
-    // index. The tag then fits the same sixteen bytes as the peer payload.
-    std.debug.assert(@sizeOf(@FieldType(CrossTask, "ClientLink")) == 8);
+    // Both client-side payloads are three words each: the descriptor (or the
+    // address number) plus the fields a pool keys or arms a link with. The tag
+    // still fits the same sixteen bytes as the peer payload.
+    std.debug.assert(@sizeOf(@FieldType(CrossTask, "ClientLink")) == 12);
+    std.debug.assert(@sizeOf(@FieldType(CrossTask, "CompensationLink")) == 12);
+    // The request and the failure report are two `u16` fields and one `u8`:
+    // six bytes once the pair's alignment pads the tail.
+    std.debug.assert(@sizeOf(@FieldType(CrossTask, "CompensationRequest")) == 6);
+    std.debug.assert(@sizeOf(@FieldType(CrossTask, "CompensationLinkFailed")) == 6);
 }
 
 const expect = std.testing.expect;
@@ -185,15 +226,64 @@ test "a client link payload roundtrips through a slot" {
     try slots.init(std.testing.allocator, 1);
     defer slots.deinit();
 
-    // Both words survive the hand-over: the descriptor the receiver adopts and
-    // the index it checks itself against.
+    // Every field survives the hand-over: the descriptor the receiver adopts,
+    // the index it checks itself against and the name and timeouts the
+    // greeting settled.
     const slot = try slots.acquire();
-    slots.at(slot).* = .{ .ClientLink = .{ .fd = 21, .index_idx = 2 } };
+    slots.at(slot).* = .{ .ClientLink = .{
+        .fd = 21,
+        .index_idx = 2,
+        .compensator_id = 7,
+        .ping_timeout_s = 4,
+        .pulse_refresh_ms = 1800,
+    } };
 
     const link = slots.at(slot).ClientLink;
     try expectEqual(@as(posix.fd_t, 21), link.fd);
     try expectEqual(@as(u16, 2), link.index_idx);
-    try expectEqual(@as(usize, 8), @sizeOf(@FieldType(CrossTask, "ClientLink")));
+    try expectEqual(@as(u16, 7), link.compensator_id);
+    try expectEqual(@as(u16, 4), link.ping_timeout_s);
+    try expectEqual(@as(u16, 1800), link.pulse_refresh_ms);
+    try expectEqual(@as(usize, 12), @sizeOf(@FieldType(CrossTask, "ClientLink")));
+}
+
+test "the link payload and the union stay within sixteen bytes" {
+    // The index keys its pool by the name and the address number, and arms the
+    // link with the compensator's own two timeouts: all of it travels in the
+    // three words the slot holds.
+    try expectEqual(@as(usize, 12), @sizeOf(@FieldType(CrossTask, "CompensationLink")));
+    try expectEqual(@as(usize, 6), @sizeOf(@FieldType(CrossTask, "CompensationRequest")));
+    try expectEqual(@as(usize, 6), @sizeOf(@FieldType(CrossTask, "CompensationLinkFailed")));
+    try expect(@sizeOf(CrossTask) <= 16);
+
+    var slots: @import("cross_task_slots.zig").CrossTaskSlots = undefined;
+    try slots.init(std.testing.allocator, 4);
+    defer slots.deinit();
+
+    const request = try slots.acquire();
+    slots.at(request).* = .{ .CompensationRequest = .{ .compensator_id = 3, .index_idx = 1, .addr_idx = 2 } };
+    try expectEqual(@as(u16, 3), slots.at(request).CompensationRequest.compensator_id);
+    try expectEqual(@as(u16, 1), slots.at(request).CompensationRequest.index_idx);
+    try expectEqual(@as(u8, 2), slots.at(request).CompensationRequest.addr_idx);
+
+    const link = try slots.acquire();
+    slots.at(link).* = .{ .CompensationLink = .{
+        .fd = 31,
+        .index_idx = 1,
+        .compensator_id = 3,
+        .ping_timeout_s = 4,
+        .pulse_refresh_ms = 1800,
+    } };
+    const payload = slots.at(link).CompensationLink;
+    try expectEqual(@as(posix.fd_t, 31), payload.fd);
+    try expectEqual(@as(u16, 1), payload.index_idx);
+    try expectEqual(@as(u16, 3), payload.compensator_id);
+    try expectEqual(@as(u16, 4), payload.ping_timeout_s);
+    try expectEqual(@as(u16, 1800), payload.pulse_refresh_ms);
+
+    const failed = try slots.acquire();
+    slots.at(failed).* = .{ .CompensationLinkFailed = .{ .index_idx = 1, .compensator_id = 3, .addr_idx = 2 } };
+    try expectEqual(@as(u8, 2), slots.at(failed).CompensationLinkFailed.addr_idx);
 }
 
 test "the snapshot requests carry a job and the replies carry status alone" {

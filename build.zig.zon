@@ -40,8 +40,8 @@
             .hash = "jsonescape-0.0.2-AjQcMAgsAQDGi9rSvRrEsll7y0WlaIM6XcPTNC8Cd6kv",
         },
         .zigring = .{
-            .url = "git+https://github.com/sirkon/zigring.git?ref=master#60de2ada8d1609b4fcc0d49b06b471191febd8d7",
-            .hash = "zigring-0.0.15-Srja3xkvAwCRPqiod2LMZXBPlPPuA7Upu6qe7fwH_nCh",
+            .url = "git+https://github.com/sirkon/zigring.git?ref=master#65acccabf9eece0f91d2a71d8f1a61132e565f18",
+            .hash = "zigring-0.0.17-Srja33jYAwCDhcwsXlBR_2ok-Iupk1we8g3i1ZZkAF4Z",
         },
         .blog = .{
             .url = "git+https://github.com/sirkon/blog.git?ref=master#1d66a408a8347a579870485dbe2db1bf9cfa1c6e",

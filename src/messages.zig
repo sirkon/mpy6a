@@ -22,6 +22,7 @@
 //! | `ShutdownTickIdx`       | tick number                | the process timer  |
 //! | `InitTimeoutIdx`        | n/a                        | the init deadline  |
 //! | `SnapshotTickIdx`       | tick number                | the snapshot ticker|
+//! | `WheelTickIdx`          | tick number                | the wheel ticker   |
 //! | `ProcessStopRequestIdx` | n/a                        | elephant -> init   |
 //!
 //! Payloads that do not fit into the two words a `MSG_RING` CQE carries go
@@ -78,6 +79,11 @@ pub const InitTimeoutIdx: u64 = std.math.maxInt(u64) - 9;
 /// itself; `res` is the tick number.
 pub const SnapshotTickIdx: u64 = std.math.maxInt(u64) - 7;
 
+/// Index ring: the repeating compensation ticker, one timeout CQE every 500 ms.
+/// `res` is the tick number. The period is fixed: the head's due time is the
+/// only thing the tick decides, so it is not a config key.
+pub const WheelTickIdx: u64 = std.math.maxInt(u64) - 10;
+
 /// Elephant -> init ring: a runtime fatality demands a graceful process stop.
 /// Payload-free: the request is the whole signal.
 pub const ProcessStopRequestIdx: u64 = std.math.maxInt(u64) - 11;
@@ -93,6 +99,7 @@ pub const reserved_task_indices = [_]u64{
     ShutdownTickIdx,
     InitTimeoutIdx,
     SnapshotTickIdx,
+    WheelTickIdx,
     ProcessStopRequestIdx,
 };
 
@@ -175,6 +182,7 @@ test "the startup and shutdown indices are reserved" {
     try std.testing.expect(isReserved(ShutdownDoneIdx));
     try std.testing.expect(isReserved(ShutdownTickIdx));
     try std.testing.expect(isReserved(SnapshotTickIdx));
+    try std.testing.expect(isReserved(WheelTickIdx));
     try std.testing.expect(isReserved(ProcessStopRequestIdx));
     // A slotter index never reaches the reserved range.
     try std.testing.expect(!isReserved(0));
@@ -194,4 +202,12 @@ test "the snapshot ticker stays out of the shared space" {
     try std.testing.expect(ProcessStopRequestIdx != InitializedIdx);
     try std.testing.expect(ProcessStopRequestIdx != ShutdownTickIdx);
     try std.testing.expect(max_slot_capacity - 1 < ProcessStopRequestIdx);
+}
+
+test "the wheel ticker is its own reserved index" {
+    try std.testing.expectEqual(std.math.maxInt(u64) - 10, WheelTickIdx);
+    try std.testing.expect(WheelTickIdx != SnapshotTickIdx);
+    try std.testing.expect(WheelTickIdx != InitTimeoutIdx);
+    try std.testing.expect(WheelTickIdx != ProcessStopRequestIdx);
+    try std.testing.expect(isReserved(WheelTickIdx));
 }

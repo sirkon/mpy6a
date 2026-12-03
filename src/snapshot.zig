@@ -760,6 +760,7 @@ pub const Elephant = struct {
                 self.log.warn("elephant read a snapshot reply it does not handle", .{ .ring_idx = self.ring_idx });
             },
             .ServerSocket, .ClientLink, .PeerLink, .PeerServerSocket => return false,
+            .CompensationRequest, .CompensationLink, .CompensationLinkFailed => return false,
         }
         return true;
     }
@@ -1035,7 +1036,7 @@ const StartupReplay = struct {
     fn apply(ctx: ?*anyopaque, state_idx: u128, op: []const u8) anyerror!void {
         const self: *StartupReplay = @ptrCast(@alignCast(ctx.?));
         self.st.state = state_idx;
-        try self.ctrl.applyIndexOp(self.st, .{ .create = .{ .compensator = "marker", .payload = op } });
+        _ = try self.ctrl.applyIndexOp(self.st, .{ .create = .{ .compensator = "marker", .payload = op } });
     }
 };
 
@@ -1203,6 +1204,7 @@ fn testConfig(dir: []const u8, hosts: u32, elephants: u16, snapshots: config.Sna
             .pool_capacity = 64,
             .pool_frame_size = config.bytes(1024),
         },
+        .compensators = config.Compensators.marker,
     };
 }
 
@@ -1706,7 +1708,6 @@ test "the handler pass marks, clones, adopts, composites and re-dispatches the d
     defer ctrl.rings[1].deinit();
     try ctrl.initRing(2, 1);
     defer ctrl.rings[2].deinit();
-    try ctrl.compensators.put("marker", .{ .bind = "10.0.0.1", .port = 20301 });
 
     const logger = try ctrl.getLogger(1);
     defer dropTestLogger(&ctrl, logger);
@@ -1745,7 +1746,7 @@ test "the handler pass marks, clones, adopts, composites and re-dispatches the d
 
     // The pair kept serving between the tick and the reply: Y is ahead of X.
     sets[0].state = 0x102;
-    try ctrl.applyIndexOp(&sets[0], .{ .create = .{ .compensator = "marker", .payload = "served" } });
+    _ = try ctrl.applyIndexOp(&sets[0], .{ .create = .{ .compensator = "marker", .payload = "served" } });
     try testing.expectEqual(@as(u128, 0x102), sets[0].state);
 
     st.onReply(host, .{ .SnapshotFd = .{ .fd = fd } });
@@ -1829,7 +1830,6 @@ test "a clone allocation failure unwinds A, clears the mark and dispatches clean
     defer ctrl.rings[1].deinit();
     try ctrl.initRing(2, 1);
     defer ctrl.rings[2].deinit();
-    try ctrl.compensators.put("marker", .{ .bind = "10.0.0.1", .port = 20301 });
 
     const logger = try ctrl.getLogger(1);
     defer dropTestLogger(&ctrl, logger);
@@ -1860,7 +1860,7 @@ test "a clone allocation failure unwinds A, clears the mark and dispatches clean
 
     // A served session makes the clone allocate; the poisoned arena refuses it.
     sets[0].state = 0x102;
-    try ctrl.applyIndexOp(&sets[0], .{ .create = .{ .compensator = "marker", .payload = "served" } });
+    _ = try ctrl.applyIndexOp(&sets[0], .{ .create = .{ .compensator = "marker", .payload = "served" } });
     job.arena.deinit();
     var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
     job.arena = std.heap.ArenaAllocator.init(failing.allocator());
@@ -2467,7 +2467,6 @@ const StartupPmem = struct {
 
     fn openCtrl(self: *StartupPmem) !void {
         try self.ctrl.init(std.testing.allocator, &self.cfg);
-        try self.ctrl.compensators.put("marker", .{ .bind = "10.0.0.1", .port = 20301 });
         self.live = true;
     }
 
@@ -2498,7 +2497,6 @@ const StartupPlain = struct {
         errdefer allocator.free(self.dir);
         self.cfg = testConfig(self.dir, 1, 0, .{ .registry_keep = 2 });
         try self.ctrl.init(allocator, &self.cfg);
-        try self.ctrl.compensators.put("marker", .{ .bind = "10.0.0.1", .port = 20301 });
     }
 
     fn deinit(self: *StartupPlain) void {
@@ -2533,9 +2531,9 @@ test "startup recovers a snapshotted pair: snapshot, walked head and replay" {
     try f.ctrl.initIndexState(&live);
     defer f.ctrl.deinitIndexState(&live);
     live.state = 0x10;
-    try f.ctrl.applyIndexOp(&live, .{ .create = .{ .compensator = "marker", .payload = "pre-a" } });
+    _ = try f.ctrl.applyIndexOp(&live, .{ .create = .{ .compensator = "marker", .payload = "pre-a" } });
     live.state = 0x11;
-    try f.ctrl.applyIndexOp(&live, .{ .create = .{ .compensator = "marker", .payload = "pre-b" } });
+    _ = try f.ctrl.applyIndexOp(&live, .{ .create = .{ .compensator = "marker", .payload = "pre-b" } });
     live.state = y;
 
     try f.ctrl.ensureIndexDir(index);
@@ -2850,7 +2848,6 @@ const ElephantFixture = struct {
         self.cfg = testConfig(self.dir, 1, 1, .{ .registry_keep = 2 });
         try self.ctrl.init(std.testing.allocator, &self.cfg);
         errdefer self.ctrl.deinit();
-        try self.ctrl.compensators.put("marker", .{ .bind = "10.0.0.1", .port = 20301 });
         try self.ctrl.initRing(1, 1);
         self.logger = try self.ctrl.getInitLogger();
     }
@@ -3032,7 +3029,7 @@ fn makeClone(f: *ElephantFixture, job: *resources.SnapshotJob, state_y: u128) !v
     defer f.ctrl.deinitIndexState(&live);
 
     live.state = state_y;
-    try f.ctrl.applyIndexOp(&live, .{ .create = .{ .compensator = "marker", .payload = "snapshotted" } });
+    _ = try f.ctrl.applyIndexOp(&live, .{ .create = .{ .compensator = "marker", .payload = "snapshotted" } });
 
     job.clone = try f.ctrl.cloneIndexState(&live, job.arena.allocator());
 }

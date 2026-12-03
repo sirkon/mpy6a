@@ -13,10 +13,15 @@ const res_handle = @import("resources_handle.zig");
 const config = @import("config.zig");
 const messages = @import("messages.zig");
 const state = @import("state.zig");
+const binary = @import("binary.zig");
 const wal = @import("wal.zig");
+const replay_queue = @import("replay_queue.zig");
 const cross_task = @import("cross_task.zig");
+const slots = @import("slots.zig");
 const snapshot = @import("snapshot.zig");
 const cluster_transport = @import("cluster_transport.zig");
+const consensus_driver = @import("consensus_driver.zig");
+const client_protocol = @import("client_protocol.zig");
 
 /// The most completions one loop pass drains before publishing the window. It
 /// bounds the pass so a busy ring never starves the steps that follow it.
@@ -38,6 +43,16 @@ const Frame = struct {
     /// without consensus the sections stay empty.
     logs: []const state.Log = &.{},
     stream_io: wal.FileReadProcess.Io,
+    /// The consensus driver, once `run` has wired it. Without it no record can
+    /// be authored, so the wheel ticker has nothing to plan.
+    logic: ?*consensus_driver.IndexLogic = null,
+    /// This index's client connections: the dense pool whose slot numbers are
+    /// the ring's fixed-file table indices. Null for a frame that never takes a
+    /// client connection.
+    pool: ?*resources.ClientPool = null,
+    /// Set when one of this log's records has applied: the ticker looks at the
+    /// next head at once instead of waiting for the periodic tick.
+    wheel_due: bool = false,
     soft_draining: bool = false,
     /// Set by a hard shutdown demand: the loop leaves on its next pass, after
     /// `teardownLinks` and the report, whatever sessions are still open.
@@ -104,11 +119,46 @@ pub fn run(ctrl: *resources.Controller, role: resources.Role, logger: *resources
         for (data_sets) |*st| ctrl.deinitIndexState(st);
     }
 
+    // The consensus side of the thread: one log replica per host of the
+    // replication group, on the controller's operation buffers, and the driver
+    // that authors and applies records on them. Without it no record can be
+    // written, so the loop either has a driver or has nothing to do with client
+    // session operations.
+    var consensus = ctrl.initConsensus(ctrl.cfg.wal.hosts(), ctrl.cfg.ring_ops_exponent) catch |err| {
+        log.err("consensus logs allocation failed", .{
+            .ring_idx = role.index.ring_idx,
+            .err = @errorName(err),
+        });
+        std.process.exit(1);
+    };
+    defer ctrl.deinitConsensus(&consensus);
+
+    const state_refs = ctrl.allocator.alloc(*state.IndexState, data_sets.len) catch |err| {
+        log.err("index state reference allocation failed", .{
+            .ring_idx = role.index.ring_idx,
+            .err = @errorName(err),
+        });
+        std.process.exit(1);
+    };
+    defer ctrl.allocator.free(state_refs);
+    for (data_sets, 0..) |*st, idx| state_refs[idx] = st;
+
+    var logic = consensus_driver.IndexLogic.init(ctrl, &consensus, state_refs, role.index.inbox_idx);
+
     // The cold per-pair startup sequence (§7.1): adoption rule, registry,
     // snapshot, writer, bring-tail and replay. It runs before the service loop
-    // and before any open of a pair; a failed pair is a startup fatality.
+    // and before any open of a pair; a failed pair is a startup fatality. The
+    // snapshot's consensus sections land in this thread's log replicas.
     for (0..ctrl.cfg.wal.hosts()) |host| {
-        snapshot.recoverPair(ctrl, ring, log, role.index.inbox_idx, @intCast(host), &data_sets[host]) catch |err| {
+        snapshot.recoverPairInto(
+            ctrl,
+            ring,
+            log,
+            role.index.inbox_idx,
+            @intCast(host),
+            &data_sets[host],
+            consensus.logs,
+        ) catch |err| {
             log.err("index recovery failed", .{
                 .ring_idx = role.index.ring_idx,
                 .host_idx = host,
@@ -127,9 +177,32 @@ pub fn run(ctrl: *resources.Controller, role: resources.Role, logger: *resources
         .ring_idx = role.index.ring_idx,
         .index_idx = role.index.inbox_idx,
         .data_sets = data_sets,
+        .logs = consensus.logs,
+        .logic = &logic,
         .stream_io = stream_io,
     };
+    // The client side of the thread: its own connection pool and the ring's
+    // fixed-file table. Both exist for the whole service loop, and the table is
+    // dropped explicitly rather than left to the ring's asynchronous teardown.
+    ctrl.initClientPool(role.index.inbox_idx) catch |err| {
+        log.err("client pool initialization failed", .{
+            .ring_idx = role.index.ring_idx,
+            .err = @errorName(err),
+        });
+        std.process.exit(1);
+    };
+    frame.pool = ctrl.clientPool(role.index.inbox_idx);
+    ctrl.registerClientFiles(ring) catch |err| {
+        log.err("client file table registration failed", .{
+            .ring_idx = role.index.ring_idx,
+            .err = @errorName(err),
+        });
+        std.process.exit(1);
+    };
+    defer ctrl.unregisterClientFiles(ring);
+
     snapshot.armTicker(frame.host());
+    armWheelTicker(&frame);
     dialPeers(&frame);
     frame.ring.ring.streamedSQ(&frame.ring.sqstream);
 
@@ -147,6 +220,10 @@ pub fn run(ctrl: *resources.Controller, role: resources.Role, logger: *resources
         // retried here, once per pass, never inside the receive completion.
         drainLinks(&frame);
 
+        // The client connections' own arms: a receive that the ring refused and
+        // an answer whose send is still queued are retried here.
+        drainClientConns(&frame);
+
         // A reply armed a continuation: finish it now that the CQ window is
         // committed. The pump's raw `popCQE` must never run inside an open
         // window (§5, D1).
@@ -158,13 +235,18 @@ pub fn run(ctrl: *resources.Controller, role: resources.Role, logger: *resources
         // Every drain path closes the links before it reports (§3.7).
         if (frame.stopping) {
             teardownLinks(&frame);
+            logic.logCounters(&logger.logger);
             reportDone(ctrl, ring, role.index.ring_idx);
             return;
         }
 
-        // The queue entry itself carries the future due time; checking it
-        // against the clock is the loop's outer logic, not the drain's.
-        drainReplay(ctrl, own_state, logger, role.index.ring_idx);
+        // The queue entry itself carries the future due time, so the pass is
+        // driven by the ticker: a tick examines the head, and an applied record
+        // of this log re-examines it at once instead of waiting for the tick.
+        if (frame.wheel_due) {
+            frame.wheel_due = false;
+            onWheelDue(&frame);
+        }
 
         // A soft shutdown may have been requested while the last session was
         // still open; once it closes, the index is done. The replay queue does
@@ -172,6 +254,7 @@ pub fn run(ctrl: *resources.Controller, role: resources.Role, logger: *resources
         // survives the restart.
         if (frame.soft_draining and own_state.sessions.count() == 0) {
             teardownLinks(&frame);
+            logic.logCounters(&logger.logger);
             reportDone(ctrl, ring, role.index.ring_idx);
             return;
         }
@@ -269,12 +352,16 @@ fn stepCQE(frame: *Frame, cqe: zigring.CQE) void {
             frame.snap.resync(frame.host());
             switch (task) {
                 .ClientLink => |link| onClientLink(frame, link),
+                .CompensationLink => |link| onCompensationLink(frame, link),
+                .CompensationLinkFailed => |failed| onCompensationLinkFailed(frame, failed),
                 .PeerLink => |link| onPeerLink(frame, link),
                 else => frame.snap.onReply(frame.host(), task),
             }
         },
         // The repeating snapshot ticker's own timeout completion (§1.1).
         messages.SnapshotTickIdx => frame.snap.onTick(frame.host()),
+        // The repeating compensation ticker's timeout completion.
+        messages.WheelTickIdx => onWheelTick(frame),
         else => {
             // A tracked operation's completion: the slot says what it was and
             // what steps it (§6). Reserved control indices and already-retired
@@ -313,7 +400,7 @@ fn stepCQE(frame: *Frame, cqe: zigring.CQE) void {
                 },
                 .frame_send => |send| {
                     const entry = linkEntry(frame, send.host_idx) orelse return;
-                    onFrameSend(frame, entry, send.epoch, cqe);
+                    onFrameSendPlaced(frame, entry, send.epoch, send.record, cqe);
                 },
                 .frame_recv => |recv| {
                     const entry = linkEntry(frame, recv.host_idx) orelse return;
@@ -356,6 +443,9 @@ fn stepCQE(frame: *Frame, cqe: zigring.CQE) void {
                     const entry = linkEntry(frame, retry.host_idx) orelse return;
                     onRetryTimer(frame, entry, retry.epoch, cqe);
                 },
+                .client_recv => |recv| onClientRecv(frame, recv.conn, cqe),
+                .client_send => |send| onClientSend(frame, send.conn, cqe),
+                .client_close => |close| onClientClose(frame, close.conn, cqe),
                 .timeout => frame.ring.slots.del(cqe.taskIdx()),
                 else => {},
             }
@@ -579,6 +669,7 @@ fn onConnect(
         .host_idx = @intCast(frame.ctrl.cfg.host_index),
         .index_idx = frame.index_idx,
         .ring_ops_exponent = frame.ctrl.cfg.ring_ops_exponent,
+        .compensators_digest = frame.ctrl.compensators_digest,
     }, &entry.greet);
 
     const task_idx = frame.ring.slots.add(.{ .greet_send = .{
@@ -743,6 +834,17 @@ fn onVerdictComplete(frame: *Frame, entry: *cluster_transport.LinkEntry) void {
         return;
     }
 
+    // The accept side has already checked the greet; this is the dialer's own
+    // half of the registry agreement.
+    if (!std.mem.eql(u8, &reply.compensators_digest, &frame.ctrl.compensators_digest)) {
+        frame.logger.logger.warn("peer registry mismatch", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = entry.host_idx,
+        });
+        failDial(frame, entry, "peer registry mismatch");
+        return;
+    }
+
     entry.state = .up;
     entry.retry_backoff = cluster_transport.RETRY_MIN;
     entry.retry_pending = false;
@@ -787,71 +889,1338 @@ fn onRetryTimer(
     startDial(frame, entry.host_idx);
 }
 
-/// The front handed a freshly accepted client socket over (§3.3). The common
-/// dispatch released the slot before this call, so the number has exactly one
-/// owner from here on: this thread.
-///
-/// Every check is a refusal: the descriptor is closed and the reason is logged.
-/// The skeleton owns no session state yet, so a link that passes every check is
-/// logged and closed again, exactly as the queue's `.create` used to do.
+/// Whether the front may still hand this index connections: the thread is
+/// serving, not draining and its accept gate is open.
+fn clientGateOpen(frame: *const Frame) bool {
+    if (!frame.ctrl.accepts(frame.index_idx)) return false;
+    if (frame.snap.serve != .serving) return false;
+    if (frame.soft_draining) return false;
+    return !frame.links_closed;
+}
+
+/// The served endpoint of a name, or null when the number names nothing.
+fn clientEndpoint(frame: *const Frame, compensator_id: u16) ?state.CompensatorEndpoint {
+    const name = frame.ctrl.compensatorNameOf(compensator_id) orelse return null;
+    return frame.ctrl.compensatorEndpoint(name);
+}
+
+/// Puts `accepted` into the pool: one slot of the fixed-file table, one receive
+/// armed and the liveness clock started. The socket changes owner here.
+fn installClientConn(
+    frame: *Frame,
+    accepted: *res_handle.SocketHandle,
+    compensator_id: u16,
+    addr_idx: ?u8,
+    ping_timeout_s: u16,
+    pulse_refresh_ms: u16,
+) void {
+    const pool = frame.pool orelse {
+        frame.ctrl.closeSocket(accepted);
+        return;
+    };
+
+    // The pool key of a dialed address is unique (§8.1). A connection that came
+    // through the direct greeting claims no address, so it never collides.
+    if (addr_idx) |address| {
+        if (pool.findKey(compensator_id, address)) |earlier| {
+            frame.logger.logger.warn("duplicate client pool key, closing the later connection", .{
+                .ring_idx = frame.ring_idx,
+                .compensator_id = compensator_id,
+                .addr_idx = address,
+                .earlier_slot = earlier,
+            });
+            frame.ctrl.closeSocket(accepted);
+            return;
+        }
+    }
+
+    const slot = pool.acquire() orelse {
+        frame.logger.logger.warn("client pool is full, closing the connection", .{
+            .ring_idx = frame.ring_idx,
+            .compensator_id = compensator_id,
+            .conns = pool.conns.len,
+        });
+        frame.ctrl.closeSocket(accepted);
+        return;
+    };
+
+    frame.ctrl.updateClientFile(frame.ring, slot, frame.ctrl.borrowSocket(accepted)) catch |err| {
+        frame.logger.logger.err("client connection could not enter the file table", .{
+            .ring_idx = frame.ring_idx,
+            .slot = slot,
+            .err = @errorName(err),
+        });
+        pool.release(slot);
+        frame.ctrl.closeSocket(accepted);
+        return;
+    };
+
+    const conn = pool.at(slot).?;
+    frame.ctrl.moveSocket(&conn.fd, accepted);
+    conn.live = true;
+    conn.compensator_id = compensator_id;
+    conn.addr_idx = addr_idx;
+    conn.ping_timeout_s = ping_timeout_s;
+    conn.pulse_refresh_ms = pulse_refresh_ms;
+    conn.filled = 0;
+    conn.recv_pos = 0;
+    conn.last_frame_ns = zigring.monotonicNs();
+    conn.ping_sent = false;
+    conn.close_after_send = false;
+
+    armClientRecv(frame, pool, slot);
+    frame.logger.logger.info("client connection installed", .{
+        .ring_idx = frame.ring_idx,
+        .slot = slot,
+        .compensator_id = compensator_id,
+        .addr_idx = addr_idx orelse 0,
+        .pooled = addr_idx != null,
+    });
+}
+
+/// The front handed a freshly accepted client socket over after greeting it
+/// (§4.1). The front chose the index, answered the greeting and settled the
+/// timeouts; this thread starts at the first frame after the greeting.
 fn onClientLink(frame: *Frame, link: @FieldType(cross_task.CrossTask, "ClientLink")) void {
     var accepted = frame.ctrl.adoptSocket(link.fd);
-    const fd = frame.ctrl.borrowSocket(&accepted);
 
     if (link.index_idx != frame.index_idx) {
         frame.logger.logger.warn("client link refused: foreign index", .{
             .ring_idx = frame.ring_idx,
             .index_idx = frame.index_idx,
             .link_index_idx = link.index_idx,
-            .fd = fd,
         });
         frame.ctrl.closeSocket(&accepted);
         return;
     }
-    if (!frame.ctrl.accepts(frame.index_idx)) {
-        frame.logger.logger.warn("client link refused: index not accepting", .{
-            .ring_idx = frame.ring_idx,
-            .index_idx = frame.index_idx,
-            .fd = fd,
-        });
-        frame.ctrl.closeSocket(&accepted);
-        return;
-    }
-    if (frame.snap.serve != .serving) {
-        frame.logger.logger.warn("client link refused: the WAL stopped this thread", .{
+    if (!clientGateOpen(frame)) {
+        frame.logger.logger.warn("client link refused: the index takes no connections", .{
             .ring_idx = frame.ring_idx,
             .index_idx = frame.index_idx,
             .wal_serve = @tagName(frame.snap.serve),
-            .fd = fd,
-        });
-        frame.ctrl.closeSocket(&accepted);
-        return;
-    }
-    if (frame.soft_draining) {
-        frame.logger.logger.warn("client link refused: index draining", .{
-            .ring_idx = frame.ring_idx,
-            .index_idx = frame.index_idx,
-            .fd = fd,
-        });
-        frame.ctrl.closeSocket(&accepted);
-        return;
-    }
-    if (frame.links_closed) {
-        frame.logger.logger.warn("client link refused: index drained", .{
-            .ring_idx = frame.ring_idx,
-            .index_idx = frame.index_idx,
-            .fd = fd,
         });
         frame.ctrl.closeSocket(&accepted);
         return;
     }
 
-    frame.logger.logger.info("index received session", .{
+    installClientConn(frame, &accepted, link.compensator_id, null, link.ping_timeout_s, link.pulse_refresh_ms);
+}
+
+/// The front finished the reverse greeting of one requested address (§9.2).
+/// The link slot carries no address number, so the request this index made is
+/// what names it.
+fn onCompensationLink(frame: *Frame, link: @FieldType(cross_task.CrossTask, "CompensationLink")) void {
+    var accepted = frame.ctrl.adoptSocket(link.fd);
+
+    if (link.index_idx != frame.index_idx) {
+        frame.logger.logger.warn("compensation link refused: foreign index", .{
+            .ring_idx = frame.ring_idx,
+            .index_idx = frame.index_idx,
+            .link_index_idx = link.index_idx,
+        });
+        frame.ctrl.closeSocket(&accepted);
+        return;
+    }
+    if (!clientGateOpen(frame)) {
+        frame.logger.logger.warn("compensation link refused: the index takes no connections", .{
+            .ring_idx = frame.ring_idx,
+            .index_idx = frame.index_idx,
+        });
+        frame.ctrl.closeSocket(&accepted);
+        return;
+    }
+
+    const pool = frame.pool orelse {
+        frame.ctrl.closeSocket(&accepted);
+        return;
+    };
+    const addr_idx = pool.takePending(link.compensator_id) orelse blk: {
+        frame.logger.logger.warn("compensation link without a requested address", .{
+            .ring_idx = frame.ring_idx,
+            .compensator_id = link.compensator_id,
+        });
+        break :blk null;
+    };
+    installClientConn(frame, &accepted, link.compensator_id, addr_idx, link.ping_timeout_s, link.pulse_refresh_ms);
+}
+
+/// The dial of one address failed. The reason stays in the front's log; the head
+/// is already delayed by its own record, so this is a line and nothing more
+/// (§9.1).
+fn onCompensationLinkFailed(frame: *Frame, failed: @FieldType(cross_task.CrossTask, "CompensationLinkFailed")) void {
+    frame.logger.logger.warn("compensation link failed", .{
         .ring_idx = frame.ring_idx,
-        .index_idx = frame.index_idx,
-        .fd = fd,
+        .compensator_id = failed.compensator_id,
+        .addr_idx = failed.addr_idx,
     });
-    frame.ctrl.closeSocket(&accepted);
+    const pool = frame.pool orelse return;
+    pool.dropPending(failed.compensator_id, failed.addr_idx);
+}
+
+/// Arms the one receive of a live connection, reading into whatever space is
+/// left of its buffer. A ring that refuses leaves the arm to the next pass.
+fn armClientRecv(frame: *Frame, pool: *resources.ClientPool, slot: u16) void {
+    const conn = pool.at(slot) orelse return;
+    if (!conn.live or conn.recv_task != null) return;
+    // Nothing can land on the consumed prefix now, so it leaves the buffer
+    // before the next receive is armed past it.
+    if (conn.recv_pos != 0) {
+        const left = conn.filled - conn.recv_pos;
+        std.mem.copyForwards(u8, conn.recv[0..left], conn.recv[conn.recv_pos..conn.filled]);
+        conn.filled = left;
+        conn.recv_pos = 0;
+    }
+    if (conn.filled >= conn.recv.len) {
+        failClientConn(frame, pool, slot, .frame_too_large);
+        return;
+    }
+
+    const task = frame.ring.slots.add(.{ .client_recv = .{ .conn = slot } }) catch |err| {
+        frame.logger.logger.err("client receive could not be armed", .{
+            .ring_idx = frame.ring_idx,
+            .slot = slot,
+            .err = @errorName(err),
+        });
+        closeClientConn(frame, pool, slot);
+        return;
+    };
+    conn.recv_task = task;
+    frame.ring.ring.pushRecvFixed(slot, task, conn.recv[conn.filled..], .{}) catch |err| {
+        frame.ring.slots.del(task);
+        conn.recv_task = null;
+        if (err == error.RingFull) return;
+        frame.logger.logger.err("client receive could not be armed", .{
+            .ring_idx = frame.ring_idx,
+            .slot = slot,
+            .err = @errorName(err),
+        });
+        closeClientConn(frame, pool, slot);
+    };
+}
+
+/// Arms the connection's one queued answer, if any.
+fn armClientSend(frame: *Frame, pool: *resources.ClientPool, slot: u16) void {
+    const conn = pool.at(slot) orelse return;
+    if (!conn.live or conn.send_task != null or conn.send_len == 0) return;
+
+    const task = frame.ring.slots.add(.{ .client_send = .{ .conn = slot } }) catch |err| {
+        frame.logger.logger.err("client answer could not be armed", .{
+            .ring_idx = frame.ring_idx,
+            .slot = slot,
+            .err = @errorName(err),
+        });
+        closeClientConn(frame, pool, slot);
+        return;
+    };
+    conn.send_task = task;
+    frame.ring.ring.pushSendFixed(slot, task, conn.send.ptr, conn.send_len, .{}) catch |err| {
+        frame.ring.slots.del(task);
+        conn.send_task = null;
+        if (err == error.RingFull) return;
+        frame.logger.logger.err("client answer could not be armed", .{
+            .ring_idx = frame.ring_idx,
+            .slot = slot,
+            .err = @errorName(err),
+        });
+        closeClientConn(frame, pool, slot);
+    };
+}
+
+/// Encodes one frame into the connection's send buffer and arms it. A false
+/// answer means nothing left the slot: the connection is closing or could not
+/// take the frame.
+fn sendClientFrame(
+    frame: *Frame,
+    pool: *resources.ClientPool,
+    slot: u16,
+    op: client_protocol.Op,
+    args: client_protocol.Args,
+) bool {
+    const conn = pool.at(slot) orelse return false;
+    if (!conn.live) return false;
+    // The one send buffer belongs to the frame in flight; overwriting it would
+    // desynchronise that send.
+    if (conn.send_task != null or conn.send_len != 0) return false;
+    conn.send_len = client_protocol.encodeFrame(conn.send, op, args) catch |err| {
+        frame.logger.logger.err("client answer could not be encoded", .{
+            .ring_idx = frame.ring_idx,
+            .slot = slot,
+            .op = @tagName(op),
+            .err = @errorName(err),
+        });
+        closeClientConn(frame, pool, slot);
+        return false;
+    };
+    armClientSend(frame, pool, slot);
+    return true;
+}
+
+/// The client connection pump: a receive the ring refused, an answer still
+/// queued and a session answer waiting for its connection are all retried once
+/// per pass. The compensation deliveries get their step in the same pass: a
+/// connection that just freed its send buffer carries the next frame now, not
+/// at the next tick.
+fn drainClientConns(frame: *Frame) void {
+    const pool = frame.pool orelse return;
+    answerReady(frame);
+    deliveryPump(frame, zigring.monotonicNs());
+    for (pool.conns, 0..) |*conn, idx| {
+        if (!conn.live) continue;
+        const slot: u16 = @intCast(idx);
+        armClientSend(frame, pool, slot);
+        if (conn.send_len == 0 and conn.send_task == null and conn.filled != 0) {
+            clientFrames(frame, pool, slot);
+        }
+        armClientRecv(frame, pool, slot);
+    }
+}
+
+fn onClientRecv(frame: *Frame, slot: u16, cqe: zigring.CQE) void {
+    frame.ring.slots.del(cqe.taskIdx());
+    const pool = frame.pool orelse return;
+    const conn = pool.at(slot) orelse return;
+    if (conn.recv_task != cqe.taskIdx()) return;
+    conn.recv_task = null;
+    if (!conn.live) return;
+
+    if (cqe.res <= 0) {
+        frame.logger.logger.info("client connection ended", .{
+            .ring_idx = frame.ring_idx,
+            .slot = slot,
+            .res = cqe.res,
+        });
+        closeClientConn(frame, pool, slot);
+        return;
+    }
+    conn.filled += @intCast(cqe.res);
+    conn.last_frame_ns = zigring.monotonicNs();
+    conn.ping_sent = false;
+
+    clientFrames(frame, pool, slot);
+    armClientRecv(frame, pool, slot);
+}
+
+/// Delivers every complete frame the buffer holds. A partial frame stays where
+/// it is and the next receive appends to it, so a frame split by the socket is
+/// reassembled without a second buffer.
+fn clientFrames(frame: *Frame, pool: *resources.ClientPool, slot: u16) void {
+    const start = pool.at(slot) orelse return;
+    if (!start.live) return;
+
+    var pos = start.recv_pos;
+    while (true) {
+        const conn = pool.at(slot) orelse return;
+        if (!conn.live) return;
+        if (pos >= conn.filled) break;
+        // One answer at a time: the connection has a single send buffer, so the
+        // next frame waits in the receive buffer until the previous answer is
+        // out. `drainClientConns` comes back for it.
+        if (conn.send_task != null or conn.send_len != 0) break;
+
+        const length = client_protocol.readFramePrefix(conn.recv[pos..conn.filled]) catch |err| {
+            failClientConn(frame, pool, slot, client_protocol.protocolCode(err) orelse .protocol_error);
+            return;
+        };
+        const declared = length orelse break;
+        const total = client_protocol.FRAME_PREFIX + @as(usize, declared);
+        if (conn.filled - pos < total) break;
+
+        const body = conn.recv[pos + client_protocol.FRAME_PREFIX ..][0..declared];
+        const decoded = client_protocol.decode(body) catch |err| {
+            failClientConn(frame, pool, slot, client_protocol.protocolCode(err) orelse .protocol_error);
+            return;
+        };
+        onClientOp(frame, pool, slot, decoded);
+        pos += total;
+    }
+
+    // The served prefix stays where it is: the receive armed at `filled` reads
+    // past it, and moving the bytes under that receive would replay them. The
+    // next arm compacts the buffer instead.
+    const conn = pool.at(slot) orelse return;
+    if (!conn.live) return;
+    conn.recv_pos = pos;
+}
+
+/// One decoded client frame of a live connection: the control class is served
+/// here and a session operation goes through its gates to the log.
+fn onClientOp(
+    frame: *Frame,
+    pool: *resources.ClientPool,
+    slot: u16,
+    decoded: client_protocol.Decoded,
+) void {
+    const conn = pool.at(slot) orelse return;
+    conn.last_frame_ns = zigring.monotonicNs();
+    conn.ping_sent = false;
+
+    switch (decoded.op) {
+        .ping => {
+            _ = sendClientFrame(frame, pool, slot, .commit_ping, .commit_ping);
+        },
+        .commit_ping => {},
+        .busy => {
+            const metrics = switch (decoded.args) {
+                .busy => |value| value,
+                else => unreachable,
+            };
+            conn.metrics = metrics;
+            conn.busy_ns = zigring.monotonicNs();
+            frame.logger.logger.info("client reported its load", .{
+                .ring_idx = frame.ring_idx,
+                .slot = slot,
+                .force = @tagName(metrics.force),
+            });
+        },
+        .close_conn => closeClientConn(frame, pool, slot),
+        // A compensator's cumulative acknowledgement. It confirms the frames of
+        // one session, not the connection's, and the session it names keeps its
+        // pulse timer alive (§6.3).
+        .commit_compensation_delivery => {
+            if (frameSessionId(decoded)) |id| refreshSessionWheel(frame, id);
+            deliveryAck(frame, pool, slot, decoded);
+        },
+        .pulse => pulseSession(frame, pool, slot, decoded),
+        .create, .append, .overwrite, .close_session, .repeat => {
+            recordClientOp(frame, pool, slot, decoded);
+        },
+        // A server-to-client op or a greeting after the greeting: no client
+        // ever sends one, so the connection is at fault.
+        else => failClientConn(frame, pool, slot, .protocol_error),
+    }
+}
+
+/// The data set this thread owns: the one its own host log mutates. Client
+/// sessions live there, so the local gates and the pulse wheel look at it.
+fn localSet(frame: *Frame) ?*state.IndexState {
+    const host = ownHost(frame);
+    if (host >= frame.data_sets.len) return null;
+    return &frame.data_sets[host];
+}
+
+/// The session a frame names, or null for a frame that names none.
+fn frameSessionId(decoded: client_protocol.Decoded) ?u128 {
+    return switch (decoded.args) {
+        .append => |value| value.session_id,
+        .overwrite => |value| value.session_id,
+        .close_session => |value| value.session_id,
+        .repeat => |value| value.session_id,
+        .pulse => |value| value.session_id,
+        .commit_compensation_delivery => |value| value.session_id,
+        else => null,
+    };
+}
+
+/// The stored size of one chunk, prefix included: the cap counts what a
+/// session actually keeps.
+fn chunkBytes(payload: []const u8) usize {
+    return binary.uvarintLen(payload.len) + payload.len;
+}
+
+/// The protocol refusal for a code, or null when the operation was accepted.
+fn refusalOf(code: ?client_protocol.Code) ?client_protocol.CommitError {
+    const value = code orelse return null;
+    return .{ .code = @backingInt(value), .desc = @tagName(value) };
+}
+
+/// The local gates of one session operation, checked before anything is
+/// written (§9): a foreign index, a session that is not active, a second
+/// operation while the first is still in flight and, for the size-bearing
+/// operations, the session's byte cap. A refusal here costs no record.
+fn sessionGate(frame: *Frame, decoded: client_protocol.Decoded) ?client_protocol.Code {
+    const st = localSet(frame) orelse return null;
+    const limit = frame.ctrl.sessionLimit();
+
+    switch (decoded.args) {
+        .create => |create| {
+            if (chunkBytes(create.payload) > limit) return .session_too_large;
+        },
+        .append => |append| {
+            if (resources.Controller.foreignSession(st, append.session_id)) return .foreign_index;
+            const session = st.sessions.get(append.session_id) orelse return .unknown_session;
+            if (session.state != .ExpectOp) return .backpressured;
+            const total = std.math.add(usize, session.data.data.len, chunkBytes(append.payload)) catch
+                return .session_too_large;
+            if (total > limit) return .session_too_large;
+        },
+        .overwrite => |overwrite| {
+            if (resources.Controller.foreignSession(st, overwrite.session_id)) return .foreign_index;
+            const session = st.sessions.get(overwrite.session_id) orelse return .unknown_session;
+            if (session.state != .ExpectOp) return .backpressured;
+            if (chunkBytes(overwrite.payload) > limit) return .session_too_large;
+        },
+        .close_session => |close| {
+            if (resources.Controller.foreignSession(st, close.session_id)) return .foreign_index;
+            const session = st.sessions.get(close.session_id) orelse return .unknown_session;
+            if (session.state != .ExpectOp) return .backpressured;
+        },
+        .repeat => |repeat| {
+            if (resources.Controller.foreignSession(st, repeat.session_id)) return .foreign_index;
+            const session = st.sessions.get(repeat.session_id) orelse return .unknown_session;
+            if (session.state != .ExpectOp) return .backpressured;
+        },
+        // A pulse is liveness only: it neither writes nor waits for the
+        // session's in-flight operation, so half-duplex does not apply to it.
+        .pulse => |pulse| {
+            if (resources.Controller.foreignSession(st, pulse.session_id)) return .foreign_index;
+            if (st.sessions.get(pulse.session_id) == null) return .unknown_session;
+        },
+        else => {},
+    }
+    return null;
+}
+
+/// Marks the session of a recorded operation as in flight, so a second
+/// operation on it is refused until the record applies. Done before the
+/// commit: a dev apply settles the operation inside it.
+fn markInFlight(frame: *Frame, decoded: client_protocol.Decoded) void {
+    const id = frameSessionId(decoded) orelse return;
+    const st = localSet(frame) orelse return;
+    if (st.sessions.get(id)) |session| session.state = .ExpectConsensus;
+}
+
+/// One client session operation: checked against the author's local gates,
+/// planned as a record, committed and handed to the peer links (§9). A refusal
+/// before the plan writes nothing and is answered with its own code; a recorded
+/// operation is answered when its record applies.
+fn recordClientOp(
+    frame: *Frame,
+    pool: *resources.ClientPool,
+    slot: u16,
+    decoded: client_protocol.Decoded,
+) void {
+    const logic = frame.logic orelse {
+        answerClientOp(frame, pool, slot, decoded, .internal);
+        return;
+    };
+    const conn = pool.at(slot) orelse return;
+    const host = ownHost(frame);
+
+    // `timeout_secs` is the client's own liveness request and must be a
+    // positive interval; the author turns it into an absolute due time, so the
+    // record carries the same deadline on every replica.
+    const op: consensus_driver.LogOp = switch (decoded.args) {
+        .create => |create| .{ .create = .{
+            .compensator = create.compensator,
+            .payload = create.payload,
+        } },
+        .append => |append| .{ .append = .{ .session_id = append.session_id, .payload = append.payload } },
+        .overwrite => |overwrite| .{ .overwrite = .{ .session_id = overwrite.session_id, .payload = overwrite.payload } },
+        .close_session => |close| .{ .close = .{ .session_id = close.session_id } },
+        .repeat => |repeat| blk: {
+            if (repeat.timeout_secs == 0) {
+                answerClientOp(frame, pool, slot, decoded, .bad_argument);
+                return;
+            }
+            break :blk .{ .repeat = .{
+                .session_id = repeat.session_id,
+                .retry_time = repeatDue(repeat.timeout_secs),
+            } };
+        },
+        else => {
+            answerClientOp(frame, pool, slot, decoded, .bad_argument);
+            return;
+        },
+    };
+
+    if (sessionGate(frame, decoded)) |code| {
+        frame.logger.logger.warn("client session operation refused", .{
+            .ring_idx = frame.ring_idx,
+            .slot = slot,
+            .op = @tagName(decoded.op),
+            .code = @tagName(code),
+        });
+        answerClientOp(frame, pool, slot, decoded, code);
+        return;
+    }
+
+    const admission = logic.admit(host, op) catch |err| switch (err) {
+        // The session's predecessor is still in flight: nothing was written and
+        // the operation may be repeated later.
+        error.Backpressured => {
+            answerClientOp(frame, pool, slot, decoded, .backpressured);
+            return;
+        },
+    };
+    switch (admission) {
+        .ok => {},
+        .verdict => {
+            answerClientOp(frame, pool, slot, decoded, .consensus_refused);
+            return;
+        },
+    }
+
+    const plans = logic.onMutation(host, op) catch |err| {
+        const code: client_protocol.Code = switch (err) {
+            error.Backpressured => .backpressured,
+            else => .internal,
+        };
+        if (code == .internal) {
+            frame.logger.logger.err("client operation could not be planned", .{
+                .ring_idx = frame.ring_idx,
+                .slot = slot,
+                .op = @tagName(decoded.op),
+                .err = @errorName(err),
+            });
+        }
+        answerClientOp(frame, pool, slot, decoded, code);
+        return;
+    };
+
+    // The record the answer waits on is the last plan of the sequence: a `Base`
+    // may precede it, and it settles before the operation does.
+    const last = plans.items[plans.len - 1];
+    pool.notePendingOp(.{
+        .host = host,
+        .position = last.position,
+        .generation = conn.generation,
+        .conn_idx = slot,
+        .op = decoded.op,
+        .session_id = frameSessionId(decoded) orelse 0,
+        .correlation_id = switch (decoded.args) {
+            .create => |create| create.correlation_id,
+            else => 0,
+        },
+    });
+    markInFlight(frame, decoded);
+
+    commitPlans(frame, host, plans.slice());
+    finishBatch(frame, host);
+    answerReady(frame);
+}
+
+/// The pulse: it resets the session's liveness timer and is answered at once,
+/// because it writes no record. Its answer is not itself a pulse and changes
+/// nothing (§9).
+fn pulseSession(
+    frame: *Frame,
+    pool: *resources.ClientPool,
+    slot: u16,
+    decoded: client_protocol.Decoded,
+) void {
+    const pulse = switch (decoded.args) {
+        .pulse => |value| value,
+        else => return,
+    };
+    refreshSessionWheel(frame, pulse.session_id);
+    if (sessionGate(frame, decoded)) |code| {
+        answerClientOp(frame, pool, slot, decoded, code);
+        return;
+    }
+    answerClientOp(frame, pool, slot, decoded, null);
+}
+
+/// The absolute due time of a `Repeat`: the author's now plus the client's
+/// interval, in `CLOCK_REALTIME` nanoseconds.
+fn repeatDue(timeout_secs: u64) u64 {
+    const delta = std.math.mul(u64, timeout_secs, std.time.ns_per_s) catch std.math.maxInt(u64);
+    return std.math.add(u64, resources.nowRealtimeNs(), delta) catch std.math.maxInt(u64);
+}
+
+/// Queues the answer to one session operation the author settled locally: its
+/// own commit frame with the code the local gate produced, or no code at all.
+/// The queue keeps the receive path and the apply path on one code path, so an
+/// answer is never lost to a busy send buffer and never overtakes an earlier
+/// one (§9).
+fn answerClientOp(
+    frame: *Frame,
+    pool: *resources.ClientPool,
+    slot: u16,
+    decoded: client_protocol.Decoded,
+    code: ?client_protocol.Code,
+) void {
+    const conn = pool.at(slot) orelse return;
+    pool.pushAnswer(.{
+        .generation = conn.generation,
+        .conn_idx = slot,
+        .op = decoded.op,
+        .session_id = frameSessionId(decoded) orelse 0,
+        .correlation_id = switch (decoded.args) {
+            .create => |create| create.correlation_id,
+            else => 0,
+        },
+        .err = code,
+    });
+    answerReady(frame);
+}
+
+/// Sends the answers the applying half queued, oldest first. A connection with
+/// a frame still in flight holds its answers back; a slot that changed hands
+/// drops them, which is what the generation guards against.
+fn answerReady(frame: *Frame) void {
+    const pool = frame.pool orelse return;
+    while (pool.peekAnswer()) |answer| {
+        const conn = pool.at(answer.conn_idx) orelse {
+            pool.dropAnswer();
+            continue;
+        };
+        if (!conn.live or conn.generation != answer.generation) {
+            pool.dropAnswer();
+            continue;
+        }
+        if (conn.send_task != null or conn.send_len != 0) return;
+
+        const err = refusalOf(answer.err);
+        const sent = switch (answer.op) {
+            .create => sendClientFrame(frame, pool, answer.conn_idx, .commit_create, .{ .commit_create = .{
+                .correlation_id = answer.correlation_id,
+                .session_id = answer.session_id,
+                .err = err,
+            } }),
+            .append => sendClientFrame(frame, pool, answer.conn_idx, .commit_append, .{ .commit_append = .{
+                .session_id = answer.session_id,
+                .err = err,
+            } }),
+            .overwrite => sendClientFrame(frame, pool, answer.conn_idx, .commit_overwrite, .{ .commit_overwrite = .{
+                .session_id = answer.session_id,
+                .err = err,
+            } }),
+            .close_session => sendClientFrame(frame, pool, answer.conn_idx, .commit_close, .{ .commit_close = .{
+                .session_id = answer.session_id,
+                .err = err,
+            } }),
+            .repeat => sendClientFrame(frame, pool, answer.conn_idx, .commit_repeat, .{ .commit_repeat = .{
+                .session_id = answer.session_id,
+                .err = err,
+            } }),
+            .pulse => sendClientFrame(frame, pool, answer.conn_idx, .commit_pulse, .{ .commit_pulse = .{
+                .session_id = answer.session_id,
+                .err = err,
+            } }),
+            else => false,
+        };
+
+        // A created session starts its liveness clock when its id reaches the
+        // client, and its flush window closes with that answer: until then
+        // nothing can name it and no second operation may start.
+        const created = answer.op == .create and err == null;
+        const session_id = answer.session_id;
+        pool.dropAnswer();
+        if (created and sent) {
+            if (localSet(frame)) |st| {
+                if (st.sessions.get(session_id)) |session| session.state = .ExpectOp;
+            }
+            refreshSessionWheel(frame, session_id);
+        }
+        if (!sent) return;
+    }
+}
+
+/// The pulse stripe length. The wheel is one stripe per tick, so the horizon is
+/// the tick times the stripe count.
+const wheel_tick_ms: u64 = 500;
+
+// ---------------------------------------------------------------------------
+// Compensation delivery (§6.3, §10 of the design)
+// ---------------------------------------------------------------------------
+//
+// The machine drains one compensated session into the client that declared the
+// session's name. It lives with the index thread: the queue that produced the
+// session is this thread's own log, the connections are its own pool, and the
+// only two things it ever writes — `park` and `close` — are records this thread
+// authors. Nothing about a delivery reaches the log: it is local state, like the
+// ticker's.
+
+/// One frame of a delivery attempt: where its payload starts in the session's
+/// stored bytes, how much it carries and whether it is the last one.
+const DeliveryFrame = struct {
+    offset: usize = 0,
+    len: usize = 0,
+    final: bool = false,
+};
+
+/// The payload capacity of frame `seq`: the head carries the metadata, a
+/// continuation only its own number, so the two differ by the metadata's width
+/// (§2.6).
+fn deliveryCapacity(session_id: u128, original_id: u128, repeats: u64, seq: u64) usize {
+    const meta: client_protocol.DeliveryMeta = if (seq == 0)
+        .{ .head = .{ .original_id = original_id, .repeats = repeats } }
+    else
+        .{ .seq_id = seq };
+    return client_protocol.payloadMax(.compensation_delivery, .{ .compensation_delivery = .{
+        .session_id = session_id,
+        .meta = meta,
+        .final = false,
+        .payload = &.{},
+    } });
+}
+
+/// Where frame `seq` of `stored` starts and how many bytes it carries, or null
+/// when the payload ends before that frame.
+fn deliveryFrameAt(
+    session_id: u128,
+    original_id: u128,
+    repeats: u64,
+    stored: []const u8,
+    wanted: u64,
+) ?DeliveryFrame {
+    var offset: usize = 0;
+    var seq: u64 = 0;
+    while (true) : (seq += 1) {
+        const capacity = deliveryCapacity(session_id, original_id, repeats, seq);
+        const take = @min(capacity, stored.len - offset);
+        const final = offset + take >= stored.len;
+        if (seq == wanted) return .{ .offset = offset, .len = take, .final = final };
+        if (final) return null;
+        offset += take;
+    }
+}
+
+/// The frame that carries the last stored byte: the head alone when the whole
+/// session fits its capacity.
+fn deliveryEnd(session_id: u128, original_id: u128, repeats: u64, stored: []const u8) u64 {
+    var offset: usize = 0;
+    var seq: u64 = 0;
+    while (true) : (seq += 1) {
+        const capacity = deliveryCapacity(session_id, original_id, repeats, seq);
+        const take = @min(capacity, stored.len - offset);
+        if (offset + take >= stored.len) return seq;
+        offset += take;
+    }
+}
+
+/// The frame that may go out now: the head when nothing has been sent, and a
+/// continuation only once the head is confirmed. After that the frames follow
+/// back to back, limited by the connection's one send buffer and nothing else
+/// (§6.3).
+fn nextDeliverySeq(delivery: *const resources.Delivery) ?u64 {
+    if (delivery.sent == resources.Delivery.no_frame) return 0;
+    // The head is acknowledged before the first `SeqID`; from then on the frames
+    // follow back to back, since the design fixes no window.
+    if (delivery.confirmed == null) return null;
+    return delivery.sent + 1;
+}
+
+/// The connection an attempt of `compensator_id` rides: the best class the
+/// policy allows, then a session-seeded pick inside that class (§7.5). The seed
+/// keeps two sessions of one name from always taking the same connection, and
+/// keeps a test reproducible.
+fn pickDeliveryConn(frame: *Frame, compensator_id: u16, session_id: u128) ?u16 {
+    const pool = frame.pool orelse return null;
+    const endpoint = clientEndpoint(frame, compensator_id) orelse return null;
+    const now = zigring.monotonicNs();
+
+    var best: ?resources.ClientConn.Level = null;
+    for (pool.conns) |*conn| {
+        if (!conn.live or conn.compensator_id != compensator_id) continue;
+        const level = conn.levelAt(frame.ctrl.cfg, endpoint.yellow, endpoint.red, now);
+        if (level == .red and endpoint.backpressure == .respect_red) continue;
+        if (best == null or @backingInt(level) < @backingInt(best.?)) best = level;
+    }
+    const wanted = best orelse return null;
+
+    var count: usize = 0;
+    for (pool.conns) |*conn| {
+        if (!conn.live or conn.compensator_id != compensator_id) continue;
+        if (conn.levelAt(frame.ctrl.cfg, endpoint.yellow, endpoint.red, now) != wanted) continue;
+        count += 1;
+    }
+    if (count == 0) return null;
+
+    var pick = @as(usize, @truncate(session_id)) % count;
+    for (pool.conns, 0..) |*conn, idx| {
+        if (!conn.live or conn.compensator_id != compensator_id) continue;
+        if (conn.levelAt(frame.ctrl.cfg, endpoint.yellow, endpoint.red, now) != wanted) continue;
+        if (pick == 0) return @intCast(idx);
+        pick -= 1;
+    }
+    return null;
+}
+
+/// Marks every attempt riding `slot` failed. The record such an attempt owes is
+/// written by the pump, never from inside the completion that closed the socket.
+fn markDeliveriesFailed(pool: *resources.ClientPool, slot: u16) void {
+    for (pool.deliveries[0..pool.delivery_len]) |*delivery| {
+        if (delivery.stage != .riding) continue;
+        if (delivery.conn_idx != slot) continue;
+        delivery.stage = .failed;
+    }
+}
+
+/// Whether a delivery of the session ever started: only then does an abandoned
+/// session count as a failed attempt (§6.4).
+fn deliveryStarted(frame: *Frame, session_id: u128) bool {
+    const st = localSet(frame) orelse return false;
+    const session = st.sessions.get(session_id) orelse return false;
+    return session.delivery_started;
+}
+
+/// One pass of the delivery machine: the sessions the applies just compensated
+/// get an attempt, then every attempt takes one step — a connection to ride, the
+/// next frame, or the record a broken one owes. At most one record leaves a
+/// pass, for the reason the ticker plans one: the log can be full.
+fn deliveryPump(frame: *Frame, now_ns: u64) void {
+    const pool = frame.pool orelse return;
+
+    if (frame.logic) |logic| {
+        for (logic.takeCompensated()) |session_id| {
+            if (pool.addDelivery(session_id) != null) {
+                refreshSessionWheel(frame, session_id);
+                continue;
+            }
+            frame.logger.logger.warn("delivery list is full, the session stays undelivered", .{
+                .ring_idx = frame.ring_idx,
+                .session_slice = state.sliceOf(session_id),
+            });
+        }
+    }
+
+    var idx: usize = 0;
+    while (idx < pool.delivery_len) : (idx += 1) {
+        const delivery = pool.deliveryAt(idx) orelse break;
+        switch (delivery.stage) {
+            .pending => deliveryAttach(frame, pool, idx),
+            .riding => deliveryStep(frame, pool, idx, now_ns),
+            .failed => {
+                deliverySettle(frame, pool, idx);
+                break;
+            },
+        }
+    }
+}
+
+/// Gives a pending attempt a connection to ride. No candidate means the attempt
+/// parks without a delivery: a connection that never came is not an attempt
+/// (§6.4).
+fn deliveryAttach(frame: *Frame, pool: *resources.ClientPool, idx: usize) void {
+    const delivery = pool.deliveryAt(idx) orelse return;
+    const st = localSet(frame) orelse {
+        delivery.stage = .failed;
+        return;
+    };
+    const session = st.sessions.get(delivery.session_id) orelse {
+        delivery.stage = .failed;
+        return;
+    };
+    const compensator_id = frame.ctrl.compensatorIdOf(session.data.compensator);
+    const slot = pickDeliveryConn(frame, compensator_id, delivery.session_id) orelse {
+        delivery.stage = .failed;
+        return;
+    };
+    const conn = pool.at(slot) orelse {
+        delivery.stage = .failed;
+        return;
+    };
+    delivery.conn_idx = slot;
+    delivery.generation = conn.generation;
+    delivery.stage = .riding;
+}
+
+/// One step of a riding attempt: the retransmit deadline, then the next frame.
+fn deliveryStep(frame: *Frame, pool: *resources.ClientPool, idx: usize, now_ns: u64) void {
+    const delivery = pool.deliveryAt(idx) orelse return;
+    const st = localSet(frame) orelse {
+        delivery.stage = .failed;
+        return;
+    };
+    const session = st.sessions.get(delivery.session_id) orelse {
+        delivery.stage = .failed;
+        return;
+    };
+    const conn = pool.at(delivery.conn_idx) orelse {
+        delivery.stage = .failed;
+        return;
+    };
+    if (!conn.live or conn.closing or conn.generation != delivery.generation) {
+        delivery.stage = .failed;
+        return;
+    }
+
+    // A frame that was never confirmed goes out again from the last confirmed
+    // sequence; the attempt is lost once the retransmit budget is spent (§6.3).
+    if (delivery.ack_due_ns != 0 and now_ns >= delivery.ack_due_ns) {
+        if (delivery.retransmits >= frame.ctrl.cfg.compensation_max_retransmits) {
+            delivery.stage = .failed;
+            return;
+        }
+        delivery.retransmits += 1;
+        delivery.sent = delivery.confirmed orelse resources.Delivery.no_frame;
+        // The resend arms a fresh deadline of its own; until then no timer is
+        // pending, so a full send buffer cannot burn the budget by the pass.
+        delivery.ack_due_ns = 0;
+        frame.logger.logger.info("compensation frame resent", .{
+            .ring_idx = frame.ring_idx,
+            .session_slice = state.sliceOf(delivery.session_id),
+            .seq = delivery.sent,
+            .retransmits = delivery.retransmits,
+        });
+    }
+
+    // The connection carries one frame at a time; the next goes out as soon as
+    // its send buffer is free.
+    if (conn.send_task != null or conn.send_len != 0) return;
+
+    const seq = nextDeliverySeq(delivery) orelse return;
+    const stored = session.data.data.backing[0..session.data.data.len];
+    const plan = deliveryFrameAt(
+        session.id,
+        session.data.original_id,
+        session.data.retry_count,
+        stored,
+        seq,
+    ) orelse return;
+
+    const meta: client_protocol.DeliveryMeta = if (seq == 0)
+        .{ .head = .{ .original_id = session.data.original_id, .repeats = session.data.retry_count } }
+    else
+        .{ .seq_id = seq };
+    const sent = sendClientFrame(frame, pool, delivery.conn_idx, .compensation_delivery, .{
+        .compensation_delivery = .{
+            .session_id = session.id,
+            .meta = meta,
+            .final = plan.final,
+            .payload = stored[plan.offset..][0..plan.len],
+        },
+    });
+    if (!sent) {
+        delivery.stage = .failed;
+        return;
+    }
+
+    delivery.sent = seq;
+    if (seq == 0) {
+        delivery.started = true;
+        session.delivery_started = true;
+    }
+    // The deadline covers the oldest unconfirmed frame: it is armed only when
+    // nothing is outstanding and survives the frames that follow.
+    if (delivery.ack_due_ns == 0) {
+        const ack_ns: u64 = @intCast(@max(frame.ctrl.cfg.compensation_ack_timeout.value(), 0));
+        delivery.ack_due_ns = std.math.add(u64, now_ns, ack_ns) catch std.math.maxInt(u64);
+    }
+}
+
+/// Settles a broken attempt with the record it owes: `park` with a bumped retry
+/// count when the attempt had started, `close` once the attempt budget is spent,
+/// and `park` without a bump when no delivery ever began (§6.4, §10).
+fn deliverySettle(frame: *Frame, pool: *resources.ClientPool, idx: usize) void {
+    const delivery = pool.deliveryAt(idx) orelse return;
+    const session_id = delivery.session_id;
+    const started = delivery.started;
+    pool.removeDelivery(idx);
+
+    const logic = frame.logic orelse return;
+    const st = localSet(frame) orelse return;
+    const session = st.sessions.get(session_id) orelse return;
+
+    const delay_ns: u64 = @intCast(@max(frame.ctrl.cfg.compensation_delay.value(), 0));
+    const retry_time = std.math.add(u64, resources.nowRealtimeNs(), delay_ns) catch std.math.maxInt(u64);
+    const budget = frame.ctrl.cfg.compensation_max_attempts;
+    const attempts: u64 = @as(u64, session.data.retry_count) + 1;
+    const terminal = started and budget != 0 and attempts >= budget;
+
+    const op: consensus_driver.LogOp = if (terminal)
+        .{ .close = .{ .session_id = session_id } }
+    else
+        .{ .park = .{ .session_id = session_id, .retry_time = retry_time, .bump = started } };
+
+    frame.logger.logger.warn("compensation delivery did not complete", .{
+        .ring_idx = frame.ring_idx,
+        .session_slice = state.sliceOf(session_id),
+        .started = started,
+        .attempts = attempts,
+        .terminal = terminal,
+    });
+
+    const host = ownHost(frame);
+    const plans = logic.onMutation(host, op) catch |err| {
+        frame.logger.logger.warn("delivery settlement could not be planned", .{
+            .ring_idx = frame.ring_idx,
+            .err = @errorName(err),
+        });
+        return;
+    };
+    commitPlans(frame, host, plans.slice());
+    finishBatch(frame, host);
+}
+
+/// One cumulative acknowledgement of a delivery: `0` confirms the head, a later
+/// value every frame up to it. A repeated or older value is ignored; the last
+/// frame's confirmation ends the attempt (§6.3).
+fn deliveryAck(
+    frame: *Frame,
+    pool: *resources.ClientPool,
+    slot: u16,
+    decoded: client_protocol.Decoded,
+) void {
+    const ack = switch (decoded.args) {
+        .commit_compensation_delivery => |value| value,
+        else => return,
+    };
+    const idx = pool.deliveryIndexOf(ack.session_id) orelse return;
+    const delivery = pool.deliveryAt(idx) orelse return;
+    if (delivery.stage != .riding) return;
+
+    // An acknowledgement rides the connection its frames went out on: a frame
+    // set in flight elsewhere cannot confirm this attempt.
+    const conn = pool.at(slot) orelse return;
+    if (delivery.conn_idx != slot or delivery.generation != conn.generation) return;
+
+    if (ack.err != null) {
+        delivery.stage = .failed;
+        return;
+    }
+    if (delivery.confirmed) |best| {
+        if (ack.seq_id <= best) return;
+    }
+
+    const st = localSet(frame) orelse return;
+    const session = st.sessions.get(delivery.session_id) orelse return;
+    const stored = session.data.data.backing[0..session.data.data.len];
+    const end = deliveryEnd(session.id, session.data.original_id, session.data.retry_count, stored);
+    if (ack.seq_id > end) {
+        delivery.stage = .failed;
+        return;
+    }
+
+    delivery.confirmed = ack.seq_id;
+    delivery.retransmits = 0;
+    delivery.ack_due_ns = 0;
+    if (ack.seq_id < end) return;
+
+    // Every stored byte reached the client: the session stays active and waits
+    // for its `CloseSession` or `Repeat`, and its pulse clock starts here.
+    pool.removeDelivery(idx);
+    refreshSessionWheel(frame, session.id);
+    frame.logger.logger.info("compensation delivered", .{
+        .ring_idx = frame.ring_idx,
+        .session_slice = state.sliceOf(session.id),
+    });
+}
+
+/// Restarts one session's liveness timer on the wheel. Any valid frame of the
+/// session calls this; the session's own operation and its commit are one
+/// event, because only the operation arrives.
+fn refreshSessionWheel(frame: *Frame, session_id: u128) void {
+    const st = localSet(frame) orelse return;
+    const session = st.sessions.get(session_id) orelse return;
+    const wheel = frame.ring.wheel orelse return;
+
+    if (session.wheel_idx != state.Session.no_wheel_handle) {
+        wheel.delete_by_index(session.wheel_idx);
+        session.wheel_idx = state.Session.no_wheel_handle;
+    }
+    session.last_active_ns = zigring.monotonicNs();
+    session.wheel_idx = wheel.add_value(state.sliceOf(session_id)) catch state.Session.no_wheel_handle;
+}
+
+/// One tick of the session pulse wheel: every session whose stripe matured is
+/// either parked, as abandoned, or put back for another round because it was
+/// active more recently than the shard's pulse timeout.
+fn tickSessionWheel(frame: *Frame, now_mono_ns: u64) void {
+    const wheel = frame.ring.wheel orelse return;
+
+    var result = wheel.shift(frame.ring.wheel_scratch) catch |err| {
+        // A failed shift leaves the placeholder invalid: dropping the slice is
+        // the only safe answer, and the next shift allocates a fresh one.
+        frame.ring.wheel_scratch = &.{};
+        frame.logger.logger.err("session pulse wheel shift failed", .{
+            .ring_idx = frame.ring_idx,
+            .err = @errorName(err),
+        });
+        return;
+    };
+    frame.ring.wheel_scratch = result.backing;
+
+    const timeout_ns: u64 = @intCast(frame.ctrl.cfg.shard_pulse_timeout.value());
+    const tick_ns: u64 = wheel_tick_ms * std.time.ns_per_ms;
+    // A stripe matures one cursor step before its own tick, so the deadline is
+    // judged with that step already elapsed.
+    const due_idle_ns = timeout_ns -| tick_ns;
+
+    for (result.backing[0..result.size]) |value| {
+        expireSession(frame, value, now_mono_ns, due_idle_ns);
+    }
+}
+
+/// One matured wheel entry: the session it names, or nothing when the session
+/// left the active set before its stripe came round.
+fn expireSession(frame: *Frame, value: u64, now_mono_ns: u64, due_idle_ns: u64) void {
+    const st = localSet(frame) orelse return;
+    const session_id = (st.state >> 64 << 64) | value;
+    const session = st.sessions.get(session_id) orelse return;
+
+    if (now_mono_ns -| session.last_active_ns < due_idle_ns) {
+        const wheel = frame.ring.wheel orelse return;
+        session.wheel_idx = wheel.add_value(value) catch state.Session.no_wheel_handle;
+        return;
+    }
+
+    parkExpiredSession(frame, session_id);
+}
+
+/// Parks a session the client abandoned: the due time is the author's now plus
+/// the compensation delay. A delivery that had already started makes this a
+/// failed attempt, so the record bumps the retry count; a session no delivery
+/// ever reached — an abandoned creation — parks without it (§6.4).
+fn parkExpiredSession(frame: *Frame, session_id: u128) void {
+    const logic = frame.logic orelse return;
+    const host = ownHost(frame);
+    const delay = frame.ctrl.cfg.compensation_delay.value();
+    const retry_time = std.math.add(u64, resources.nowRealtimeNs(), @as(u64, @intCast(@max(delay, 0)))) catch
+        std.math.maxInt(u64);
+
+    const plans = logic.onMutation(host, .{ .park = .{
+        .session_id = session_id,
+        .retry_time = retry_time,
+        .bump = deliveryStarted(frame, session_id),
+    } }) catch |err| {
+        frame.logger.logger.warn("session park could not be planned", .{
+            .ring_idx = frame.ring_idx,
+            .err = @errorName(err),
+        });
+        return;
+    };
+
+    commitPlans(frame, host, plans.slice());
+    finishBatch(frame, host);
+    answerReady(frame);
+}
+
+/// A protocol violation: one diagnostic frame, then the close. The frame is a
+/// `CommitRepeat` because a decoder-level refusal names no session operation of
+/// its own (§8.3).
+fn failClientConn(frame: *Frame, pool: *resources.ClientPool, slot: u16, code: client_protocol.Code) void {
+    const conn = pool.at(slot) orelse return;
+    if (!conn.live) return;
+
+    frame.logger.logger.warn("client protocol violation", .{
+        .ring_idx = frame.ring_idx,
+        .slot = slot,
+        .code = @tagName(code),
+    });
+    conn.close_after_send = true;
+    if (!sendClientFrame(frame, pool, slot, .commit_repeat, .{ .commit_repeat = .{
+        .session_id = 0,
+        .err = .{ .code = @backingInt(code), .desc = @tagName(code) },
+    } })) {
+        closeClientConn(frame, pool, slot);
+    }
+}
+
+/// Starts closing a connection: every operation it armed is cancelled and the
+/// slot is closed with a close-direct, which is also what frees the fixed-file
+/// table entry. The slot returns to the pool only on that completion.
+fn closeClientConn(frame: *Frame, pool: *resources.ClientPool, slot: u16) void {
+    const conn = pool.at(slot) orelse return;
+    if (!conn.live or conn.closing) return;
+    conn.live = false;
+    conn.closing = true;
+    conn.send_len = 0;
+    conn.close_after_send = false;
+    // The frames of an attempt riding this connection have nowhere to go. The
+    // attempt is settled by the pump, outside the completion, so no record is
+    // written from inside a close.
+    markDeliveriesFailed(pool, slot);
+    if (conn.recv_task) |task| {
+        cancelTask(frame, task);
+        conn.recv_task = null;
+    }
+    if (conn.send_task) |task| {
+        cancelTask(frame, task);
+        conn.send_task = null;
+    }
+
+    const task = frame.ring.slots.add(.{ .client_close = .{ .conn = slot } }) catch {
+        directCloseClientConn(frame, pool, slot);
+        return;
+    };
+    frame.ring.ring.pushCloseFixed(task, slot, .{}) catch |err| {
+        frame.ring.slots.del(task);
+        frame.logger.logger.warn("client close-direct could not be armed", .{
+            .ring_idx = frame.ring_idx,
+            .slot = slot,
+            .err = @errorName(err),
+        });
+        directCloseClientConn(frame, pool, slot);
+    };
+}
+
+/// The fallback close when the ring refuses the close-direct: the table entry is
+/// emptied first, so the descriptor the controller closes is the last reference
+/// the process holds.
+fn directCloseClientConn(frame: *Frame, pool: *resources.ClientPool, slot: u16) void {
+    const conn = pool.at(slot) orelse return;
+    frame.ctrl.clearClientFile(frame.ring, slot);
+    frame.ctrl.closeSocket(&conn.fd);
+    pool.release(slot);
+}
+
+fn onClientSend(frame: *Frame, slot: u16, cqe: zigring.CQE) void {
+    frame.ring.slots.del(cqe.taskIdx());
+    const pool = frame.pool orelse return;
+    const conn = pool.at(slot) orelse return;
+    if (conn.send_task != cqe.taskIdx()) return;
+    conn.send_task = null;
+    if (!conn.live) {
+        conn.send_len = 0;
+        return;
+    }
+
+    if (cqe.res < 0 or @as(usize, @intCast(cqe.res)) != conn.send_len) {
+        frame.logger.logger.warn("client answer did not leave whole", .{
+            .ring_idx = frame.ring_idx,
+            .slot = slot,
+            .res = cqe.res,
+            .expected = conn.send_len,
+        });
+        conn.send_len = 0;
+        closeClientConn(frame, pool, slot);
+        return;
+    }
+    conn.send_len = 0;
+    if (conn.close_after_send) closeClientConn(frame, pool, slot);
+}
+
+fn onClientClose(frame: *Frame, slot: u16, cqe: zigring.CQE) void {
+    frame.ring.slots.del(cqe.taskIdx());
+    const pool = frame.pool orelse return;
+    const conn = pool.at(slot) orelse return;
+    if (!conn.closing) return;
+    if (cqe.res < 0) {
+        frame.logger.logger.warn("client close-direct failed", .{
+            .ring_idx = frame.ring_idx,
+            .slot = slot,
+            .res = cqe.res,
+        });
+    }
+    frame.ctrl.closeSocket(&conn.fd);
+    pool.release(slot);
+}
+
+/// One liveness pass over the client connections (§4.3): a connection silent
+/// for the shard's whole ping timeout gets a `Ping`, and one still silent after
+/// another whole timeout is closed. Any valid frame resets both clocks.
+fn sweepClientConns(frame: *Frame, now_ns: u64) void {
+    const pool = frame.pool orelse return;
+    const ping_ns: u64 = @intCast(frame.ctrl.cfg.shard_ping_timeout.value());
+
+    for (pool.conns, 0..) |*conn, idx| {
+        if (!conn.live) continue;
+        if (now_ns -| conn.last_frame_ns < ping_ns) continue;
+        const slot: u16 = @intCast(idx);
+        if (conn.ping_sent) {
+            frame.logger.logger.warn("client connection is silent, closing it", .{
+                .ring_idx = frame.ring_idx,
+                .slot = slot,
+            });
+            closeClientConn(frame, pool, slot);
+            continue;
+        }
+        conn.ping_sent = true;
+        conn.last_frame_ns = now_ns;
+        if (!sendClientFrame(frame, pool, slot, .ping, .ping)) closeClientConn(frame, pool, slot);
+    }
+}
+
+/// Closes every client connection before the thread reports. The final drain
+/// then reclaims their slots, so no completion names a released pool entry.
+fn closeClientConns(frame: *Frame) void {
+    const pool = frame.pool orelse return;
+    for (pool.conns, 0..) |*conn, idx| {
+        if (!conn.live) continue;
+        closeClientConn(frame, pool, @intCast(idx));
+    }
 }
 
 /// The front handed a promoted peer socket over (§3.2). The index re-validates
@@ -972,6 +2341,7 @@ fn rejectLink(
         .index_idx = frame.index_idx,
         .ring_ops_exponent = frame.ctrl.cfg.ring_ops_exponent,
         .verdict = verdict,
+        .compensators_digest = frame.ctrl.compensators_digest,
     }, &entry.reply);
     armGreetingSend(frame, entry);
 }
@@ -1008,6 +2378,7 @@ fn acceptLink(
         .index_idx = frame.index_idx,
         .ring_ops_exponent = frame.ctrl.cfg.ring_ops_exponent,
         .verdict = .ok,
+        .compensators_digest = frame.ctrl.compensators_digest,
     }, &entry.reply);
     armGreetingSend(frame, entry);
 }
@@ -1119,6 +2490,7 @@ fn resolveProbe(frame: *Frame, entry: *cluster_transport.LinkEntry) void {
         .index_idx = entry.index_idx,
         .ring_ops_exponent = frame.ctrl.cfg.ring_ops_exponent,
         .verdict = .host_index_squatting,
+        .compensators_digest = frame.ctrl.compensators_digest,
     }, &entry.candidate_reply);
 
     const task_idx = frame.ring.slots.add(.{ .pulse = .{
@@ -1322,6 +2694,7 @@ fn promoteCandidate(
         .index_idx = entry.index_idx,
         .ring_ops_exponent = frame.ctrl.cfg.ring_ops_exponent,
         .verdict = .ok,
+        .compensators_digest = frame.ctrl.compensators_digest,
     }, &entry.reply);
 
     frame.logger.logger.warn("peer link replaced", .{
@@ -1372,6 +2745,10 @@ fn onGreetingSend(
         closeEntryFd(frame, entry);
         entry.state = .none;
         entry.resetConnection();
+        return;
+    }
+    if (!std.mem.eql(u8, &reply.compensators_digest, &frame.ctrl.compensators_digest)) {
+        killLink(frame, entry, "peer registry mismatch");
         return;
     }
 
@@ -1520,23 +2897,408 @@ fn dispatchFrame(
     bytes: []const u8,
 ) DispatchResult {
     const op = bytes[21];
-    switch (op) {
-        cluster_transport.OP_PULSE => {
-            sendFrame(frame, entry, cluster_transport.OP_PULSE_ACK, &.{}, null) catch |err| switch (err) {
-                error.Backpressure, error.RingFull => return .retry,
-                else => return .death,
-            };
-            return .consumed;
+    // The class of the op code decides the dispatcher (§3 of the transport
+    // design): control frames are served here, consensus frames go to the
+    // driver, and the transport class is not wired yet.
+    const class = cluster_transport.frameClass(op) orelse return .death;
+    switch (class) {
+        .control => switch (op) {
+            cluster_transport.OP_PULSE => {
+                sendFrame(frame, entry, cluster_transport.OP_PULSE_ACK, &.{}, null) catch |err| switch (err) {
+                    error.Backpressure, error.RingFull => return .retry,
+                    else => return .death,
+                };
+                return .consumed;
+            },
+            cluster_transport.OP_PULSE_ACK => {
+                entry.acked = true;
+                return .consumed;
+            },
+            cluster_transport.OP_DECISION => return onDecisionFrame(frame, entry, bytes),
+            // A control code this build does not know is a vocabulary
+            // mismatch, not a corrupt frame: a newer peer may send it.
+            else => return .retry,
         },
-        cluster_transport.OP_PULSE_ACK => {
-            entry.acked = true;
-            return .consumed;
-        },
-        else => {
-            if (op >= 0x10 and op <= 0x7F) return .retry;
-            return .death;
-        },
+        .consensus => return onConsensusFrame(frame, entry, bytes),
+        // Catch-up (log tails, snapshots) is its own work stream; until it
+        // lands, a transport frame waits at the delivery cursor.
+        .transport => return .retry,
     }
+}
+
+/// A consensus frame: a record a peer authored, or its vote on a record of
+/// this thread's own log. Without a driver there is no log to place anything
+/// on, so the frame keeps waiting at the delivery cursor.
+fn onConsensusFrame(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    bytes: []const u8,
+) DispatchResult {
+    if (frame.logic == null) return .retry;
+    const view = cluster_transport.decodeFrame(bytes) catch return .death;
+
+    return switch (view.op_code) {
+        cluster_transport.OP_CREATE,
+        cluster_transport.OP_APPEND,
+        cluster_transport.OP_OVERWRITE,
+        cluster_transport.OP_CLOSE,
+        cluster_transport.OP_REPEAT,
+        cluster_transport.OP_COMPENSATE,
+        cluster_transport.OP_ISOLATE,
+        cluster_transport.OP_CAPTURE,
+        cluster_transport.OP_CAPTURE_COMPENSATE,
+        cluster_transport.OP_CAPTURE_FINISH,
+        cluster_transport.OP_NOP,
+        cluster_transport.OP_BASE,
+        cluster_transport.OP_DELAY,
+        cluster_transport.OP_PARK,
+        => onRecordFrame(frame, entry, view),
+        // A consensus code this build does not know: a newer peer may send it.
+        else => .retry,
+    };
+}
+
+/// One decision of a mirror about a record the author's log carries. A
+/// decision is about a record this thread authored, so it belongs to the
+/// thread's own log; the link names the voter, and `onDecision` checks the
+/// position itself.
+fn onDecisionFrame(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    bytes: []const u8,
+) DispatchResult {
+    const logic = frame.logic orelse return .retry;
+    const view = cluster_transport.decodeFrame(bytes) catch return .death;
+    const decision = cluster_transport.decodeDecision(view.payload) catch return .death;
+
+    const host = ownHost(frame);
+    if (host >= logic.logs.len) return .death;
+
+    logic.onDecision(host, entry.host_idx, decision);
+    finishBatch(frame, host);
+    return .consumed;
+}
+
+/// One record a peer authored, placed on this thread's replica of the author's
+/// log and voted on.
+///
+/// The record travels as its own log body: the body is the record's canonical
+/// form, so every replica stores byte-identical bytes and the absolute due
+/// times the author computed are never recomputed from a local clock. The
+/// frame's op code names the kind; the body carries it as a tag and the
+/// envelope of a carrier, if any.
+fn onRecordFrame(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    view: cluster_transport.FrameView,
+) DispatchResult {
+    const logic = frame.logic orelse return .retry;
+    const host = entry.host_idx;
+    if (host >= logic.logs.len) return .death;
+    const log = &logic.logs[host];
+
+    // Positions are the log's own counter: a duplicate is already placed and a
+    // hole means a record was missed, which only catch-up can repair.
+    const pos = state.sliceOf(view.state_id);
+    if (pos < log.status.tail) return .consumed;
+    if (pos != log.status.tail) {
+        frame.logger.logger.warn("consensus record gap", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = host,
+            .position = pos,
+            .tail = log.status.tail,
+        });
+        return .consumed;
+    }
+    if (!log.canAccept()) return .retry;
+    if (logic.logs.len > max_frontier) return .death;
+
+    // The slice the author says this record depends on is the missing-record
+    // detector: a mismatch means this replica's copy of the log diverged from
+    // the author's, which no later envelope can repair.
+    if (pos > 1) {
+        if (log.ring.retainedAt(pos - 1)) |previous| {
+            if (previous.slice != view.prev_state_id) {
+                frame.logger.logger.warn("consensus record dependency mismatch", .{
+                    .ring_idx = frame.ring_idx,
+                    .host_idx = host,
+                    .position = pos,
+                });
+            }
+        }
+    }
+
+    var frontier: [max_frontier]u128 = undefined;
+    var r = binary.Reader.init(view.payload);
+    const decoded = consensus_driver.decodeLogBody(&r, frontier[0..logic.logs.len]) catch |err| {
+        frame.logger.logger.err("consensus record could not be decoded", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = host,
+            .position = pos,
+            .err = @errorName(err),
+        });
+        // A record this replica cannot represent diverges its copy of the log,
+        // so the honest vote is an integrity refusal: the author's position
+        // terminates instead of waiting for a vote that will never come.
+        sendDecision(frame, entry, view.state_id, .data_integrity_violated);
+        return .consumed;
+    };
+
+    const buffer = frame.ctrl.allocOpBuffer(logic.consensus) catch |err| {
+        frame.logger.logger.err("consensus record has no buffer", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = host,
+            .position = pos,
+            .err = @errorName(err),
+        });
+        return .retry;
+    };
+    if (view.payload.len > buffer.len) {
+        frame.ctrl.freeOpBuffer(logic.consensus, buffer);
+        frame.logger.logger.err("consensus record is larger than an operation buffer", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = host,
+            .position = pos,
+            .len = view.payload.len,
+        });
+        sendDecision(frame, entry, view.state_id, .data_integrity_violated);
+        return .consumed;
+    }
+    @memcpy(buffer[0..view.payload.len], view.payload);
+
+    const pushed = log.pushSlot();
+    log.entry(pushed.pos).* = .{
+        .slice = view.state_id,
+        .body = buffer[0..view.payload.len],
+        .kind = consensus_driver.tagOf(decoded.op),
+    };
+
+    // The verdict of this replica is its vote. `Nop` and `Base` are decided by
+    // their type on every replica, so nobody votes on them and their slot never
+    // waits for an envelope.
+    switch (decoded.op) {
+        .nop, .base => {
+            pushed.slot.decide(.committed);
+            log.noteDecided(pushed.pos);
+        },
+        else => sendDecision(frame, entry, view.state_id, voteOnRecord(logic, host, pos, decoded.op)),
+    }
+
+    if (decoded.envelope) |envelope| logic.onEnvelope(host, envelope);
+    finishBatch(frame, host);
+    return .consumed;
+}
+
+/// The widest horizon vector a `Base` record can carry: one `u128` per log of
+/// the replication group.
+const max_frontier: usize = 256;
+
+/// This replica's vote on one record. Isolation and capture commands carry
+/// their own uniqueness predicates; a user operation is confirmed, because its
+/// admission gates live with the author (`admit`).
+fn voteOnRecord(
+    logic: *consensus_driver.IndexLogic,
+    host: u8,
+    position: u64,
+    op: consensus_driver.LogOp,
+) cluster_transport.DecisionKind {
+    return switch (op) {
+        .isolate => |record| if (record.host_id < logic.states.len)
+            logic.voteIsolate(record.host_id, record.lost_host_state_id)
+        else
+            .rejected_you_are_late,
+        .capture, .capture_compensate, .capture_finish => if (consensus_driver.chainCommandOf(op)) |cmd|
+            logic.voteCapture(host, position, cmd)
+        else
+            .rejected_you_are_late,
+        else => .confirmed,
+    };
+}
+
+/// Sends one vote back to the author. A vote the ring refuses is lost, which
+/// is exactly what the author's delivery hopes account for.
+fn sendDecision(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    state_id: u128,
+    decision: cluster_transport.DecisionKind,
+) void {
+    var payload: [17]u8 = undefined;
+    const len = cluster_transport.encodeDecision(&payload, .{
+        .state_id = state_id,
+        .decision = decision,
+    }) catch |err| {
+        frame.logger.logger.err("consensus decision could not be encoded", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = entry.host_idx,
+            .err = @errorName(err),
+        });
+        return;
+    };
+    sendFrame(frame, entry, cluster_transport.OP_DECISION, payload[0..len], null) catch |err| {
+        frame.logger.logger.warn("consensus decision could not be sent", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = entry.host_idx,
+            .err = @errorName(err),
+        });
+    };
+}
+
+/// The end of one log's batch: apply what the depth-one queue allows and write
+/// the carrier that unblocks the applied head. A record of this thread's own
+/// log applying wakes the wheel ticker without waiting for the next tick
+/// (§7.3 of the compensation queue).
+fn finishBatch(frame: *Frame, host: u8) void {
+    const logic = frame.logic orelse return;
+    if (host >= logic.logs.len) return;
+    const log = &logic.logs[host];
+
+    // A replica of a foreign log only applies what the author's envelopes
+    // decided, and advances its own status ring with the applied prefix: the
+    // carrier of that log belongs to its author alone.
+    if (host != ownHost(frame)) {
+        logic.applyBatch(host) catch |err| {
+            frame.logger.logger.err("foreign consensus batch could not apply", .{
+                .ring_idx = frame.ring_idx,
+                .host_idx = host,
+                .err = @errorName(err),
+            });
+            return;
+        };
+        if (log.applied_head >= log.status.head) {
+            log.cover(@intCast(log.applied_head - log.status.head + 1));
+        }
+        answerReady(frame);
+        return;
+    }
+
+    const before = log.applied_head;
+    ensureSuccessor(frame, host);
+    const carrier = logic.onBatchEnd(host) catch |err| {
+        frame.logger.logger.err("consensus batch could not apply", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = host,
+            .err = @errorName(err),
+        });
+        return;
+    };
+    if (log.applied_head != before) frame.wheel_due = true;
+    if (carrier) |plan| {
+        const plans = [_]consensus_driver.Plan{plan};
+        commitPlans(frame, host, &plans);
+    }
+    // A decision that applied this thread's own record is what frees the
+    // client's answer; `recordClientOp` answers the dev path itself.
+    answerReady(frame);
+}
+
+/// The depth-one queue applies a mutating record only once the verdict of its
+/// successor is known. A batch that ends on such a record therefore writes the
+/// `Nop` successor, which every replica decides by its type, so the head
+/// applies without waiting for the next client operation.
+fn ensureSuccessor(frame: *Frame, host: u8) void {
+    const logic = frame.logic orelse return;
+    if (host != ownHost(frame)) return;
+    const log = &logic.logs[host];
+
+    if (log.status.tail <= log.applied_head + 1) return;
+    if (!log.entry(log.status.tail - 1).kind.mutatesState()) return;
+    if (!log.canAccept()) return;
+
+    const plans = logic.onMutation(host, .nop) catch return;
+    commitPlans(frame, host, plans.slice());
+}
+
+/// Writes every planned record of one log and hands it to the peer links.
+///
+/// The links that take the record are counted before the commit, because the
+/// verdict's hopes must match the frames actually submitted; a link whose send
+/// fails or is refused loses its hope through `onLostTask`, so the position can
+/// still reach its quorum without it.
+fn commitPlans(frame: *Frame, host: u8, plans: []const consensus_driver.Plan) void {
+    const logic = frame.logic orelse return;
+
+    const links = linkTable(frame);
+    var placed: u16 = 0;
+    if (links) |table| {
+        for (table.entries) |maybe| {
+            const entry = maybe orelse continue;
+            if (entry.state != .up) continue;
+            placed += 1;
+        }
+    }
+
+    logic.commitMutation(plans, placed);
+    for (plans) |plan| publish(frame, host, plan, links);
+}
+
+/// One record to every up peer link. The frame carries the record's slice, the
+/// slice it depends on and its position, so the receiver places it at exactly
+/// the author's point on its replica of the author's log.
+fn publish(
+    frame: *Frame,
+    host: u8,
+    plan: consensus_driver.Plan,
+    links: ?*resources.LinkTable,
+) void {
+    const logic = frame.logic orelse return;
+    const table = links orelse return;
+
+    // A record larger than one frame cannot travel at all: every link loses its
+    // hope at once, so the position is decided without them instead of waiting
+    // for votes that no frame could ever carry.
+    const fits = plan.body.len <= cluster_transport.maxPayload(frame.ctrl.cfg.ring_ops_exponent);
+    if (!fits) {
+        frame.logger.logger.err("consensus record does not fit one frame", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = host,
+            .position = plan.position,
+            .len = plan.body.len,
+        });
+    }
+
+    for (table.entries) |maybe| {
+        const entry = maybe orelse continue;
+        if (entry.state != .up) continue;
+        if (!fits) {
+            logic.onLostTask(host, plan.position, entry.host_idx);
+            continue;
+        }
+        sendRecordFrame(frame, entry, recordOpCode(plan.kind), plan, .{
+            .host = host,
+            .position = plan.position,
+        }) catch |err| {
+            logic.onLostTask(host, plan.position, entry.host_idx);
+            if (err != error.Backpressure and err != error.RingFull) {
+                frame.logger.logger.warn("consensus record could not be sent", .{
+                    .ring_idx = frame.ring_idx,
+                    .host_idx = entry.host_idx,
+                    .position = plan.position,
+                    .err = @errorName(err),
+                });
+            }
+        };
+    }
+}
+
+/// The op code that names one record's kind on the wire.
+fn recordOpCode(kind: state.LogOpTag) u8 {
+    return switch (kind) {
+        .create => cluster_transport.OP_CREATE,
+        .append => cluster_transport.OP_APPEND,
+        .overwrite => cluster_transport.OP_OVERWRITE,
+        .close => cluster_transport.OP_CLOSE,
+        .repeat => cluster_transport.OP_REPEAT,
+        .compensate => cluster_transport.OP_COMPENSATE,
+        .isolate => cluster_transport.OP_ISOLATE,
+        .capture => cluster_transport.OP_CAPTURE,
+        .capture_compensate => cluster_transport.OP_CAPTURE_COMPENSATE,
+        .capture_finish => cluster_transport.OP_CAPTURE_FINISH,
+        .nop => cluster_transport.OP_NOP,
+        .base => cluster_transport.OP_BASE,
+        .delay => cluster_transport.OP_DELAY,
+        .park => cluster_transport.OP_PARK,
+    };
 }
 
 /// Encodes one frame into a free send buffer and submits it. `seq_abs` advances
@@ -1547,6 +3309,40 @@ fn sendFrame(
     op: u8,
     payload: []const u8,
     envelope: ?cluster_transport.CommitEnvelope,
+) !void {
+    return sendFrameWith(frame, entry, op, payload, envelope, .{});
+}
+
+/// The consensus half of a frame: the two state fields every consensus class
+/// carries, and the record the frame places so its send completion reaches the
+/// driver.
+const FrameRecord = struct {
+    state_id: ?u128 = null,
+    prev_state_id: ?u128 = null,
+    placed: ?slots.PlacedRecord = null,
+};
+
+fn sendRecordFrame(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    op: u8,
+    plan: consensus_driver.Plan,
+    placed: slots.PlacedRecord,
+) !void {
+    return sendFrameWith(frame, entry, op, plan.body, null, .{
+        .state_id = plan.slice,
+        .prev_state_id = plan.floor,
+        .placed = placed,
+    });
+}
+
+fn sendFrameWith(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    op: u8,
+    payload: []const u8,
+    envelope: ?cluster_transport.CommitEnvelope,
+    record: FrameRecord,
 ) !void {
     const seq = entry.freeSendBuffer() orelse return error.Backpressure;
     const buf = entry.sendBuffer(seq);
@@ -1559,12 +3355,15 @@ fn sendFrame(
         .vector_clock_frame = .{ .host_idx = vc_host, .state = vc_state },
         .op_code = op,
         .op_payload = payload,
+        .state_id = record.state_id,
+        .prev_state_id = record.prev_state_id,
         .commit_envelope = envelope,
     });
 
     const task_idx = try frame.ring.slots.add(.{ .frame_send = .{
         .host_idx = entry.host_idx,
         .epoch = entry.epoch,
+        .record = record.placed,
     } });
     frame.ring.ring.pushSend(frame.ctrl.borrowSocket(&entry.fd), task_idx, buf.ptr, len, .{}) catch |err| {
         frame.ring.slots.del(task_idx);
@@ -1583,6 +3382,19 @@ fn onFrameSend(
     epoch: u32,
     cqe: zigring.CQE,
 ) void {
+    onFrameSendPlaced(frame, entry, epoch, null, cqe);
+}
+
+/// One send completion. A frame that carried a consensus record settles that
+/// record's delivery hope: a completed send is not a vote, and a failed one is
+/// a task the position can no longer count on (§2.2 of the driver design).
+fn onFrameSendPlaced(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    epoch: u32,
+    placed: ?slots.PlacedRecord,
+    cqe: zigring.CQE,
+) void {
     frame.ring.slots.del(cqe.taskIdx());
     if (entry.epoch != epoch) return;
 
@@ -1593,7 +3405,14 @@ fn onFrameSend(
     const buf = entry.sendBuffer(seq);
     const len: i32 = std.mem.readInt(u16, buf[2..4], .little);
     if (cqe.res != len) {
+        if (placed) |record| {
+            if (frame.logic) |logic| logic.onLostTask(record.host, record.position, entry.host_idx);
+        }
         killLink(frame, entry, "frame send failed");
+        return;
+    }
+    if (placed) |record| {
+        if (frame.logic) |logic| logic.onSendDone(record.host, record.position);
     }
 }
 
@@ -1629,6 +3448,7 @@ fn drainLinks(frame: *Frame) void {
 /// that raced the shutdown is released and its descriptor closed.
 fn teardownLinks(frame: *Frame) void {
     closeLinks(frame);
+    closeClientConns(frame);
     drainFinalCQ(frame);
 }
 
@@ -1760,36 +3580,177 @@ fn recordFits(lba: u32, op_len: usize) bool {
     return wal.framedLen(op_len) <= lba;
 }
 
-/// Drains every replay-queue head whose recorded retry time is already due.
-/// The due-ness check is the caller's job; `popReplayHead` itself does no time
-/// math.
-fn drainReplay(
-    ctrl: *resources.Controller,
-    st: *state.IndexState,
-    logger: *resources.LoggerStuff,
-    ring_idx: u16,
-) void {
-    const log = &logger.logger;
+/// The compensation ticker's period: the head's due time is the only thing a
+/// tick decides, so it is fixed rather than a config key.
+const wheel_tick_ns: i64 = 500 * std.time.ns_per_ms;
 
-    while (true) {
-        const retry_time = (st.replay_queue.peekRetryTime() catch |err| {
-            log.err("index replay queue peek failed", .{ .ring_idx = ring_idx, .err = @errorName(err) });
-            return;
-        }) orelse return;
-
-        if (retry_time > resources.nowRealtimeNs()) return;
-
-        const reactivated = ctrl.popReplayHead(st) catch |err| {
-            log.err("index replay drain failed", .{ .ring_idx = ring_idx, .err = @errorName(err) });
-            return;
-        };
-        const session = reactivated orelse return;
-
-        log.info("session reactivated for replay", .{
-            .ring_idx = ring_idx,
-            .new_id = @as(u64, @truncate(session.new_id)),
+/// Arms the compensation ticker: one timeout CQE every 500 ms on this index's
+/// own ring, for the life of the thread. The spec lives on the ring because the
+/// kernel keeps reading it asynchronously.
+fn armWheelTicker(frame: *Frame) void {
+    const ring = frame.ring;
+    ring.wheel_tick_spec = .{ .sec = 0, .nsec = wheel_tick_ns };
+    ring.ring.pushTicker(messages.WheelTickIdx, &ring.wheel_tick_spec, 0, .{}) catch |err| {
+        frame.logger.logger.err("wheel ticker arm failed", .{
+            .ring_idx = frame.ring_idx,
+            .err = @errorName(err),
         });
+    };
+}
+
+/// One period of the 500 ms ticker: the connection and session liveness
+/// sweeps, then one pass of the compensation ticker.
+fn onWheelTick(frame: *Frame) void {
+    const now = zigring.monotonicNs();
+    sweepClientConns(frame, now);
+    tickSessionWheel(frame, now);
+    compensationTick(frame);
+}
+
+/// The ticker pass an applied record triggers: the queue head changed, so it is
+/// examined at once instead of at the next period (§7.3). The liveness sweeps
+/// stay with the period.
+fn onWheelDue(frame: *Frame) void {
+    compensationTick(frame);
+}
+
+/// One pass of the compensation ticker: the driver looks at the replay queue's
+/// head and plans at most one record for it. Without the consensus driver there
+/// is no log to record into, so the pass is empty.
+///
+/// The record's buffers belong to the controller's op-buffer pool, and
+/// `commitMutation` takes them: a plan the driver returns is always committed.
+fn compensationTick(frame: *Frame) void {
+    const logic = frame.logic orelse return;
+
+    var view = WheelView{ .frame = frame };
+    const planned = logic.onWheelTicker(wheelHost(frame), view.ticker()) catch |err| {
+        switch (err) {
+            error.Backpressured => {},
+            else => frame.logger.logger.err("wheel ticker planning failed", .{
+                .ring_idx = frame.ring_idx,
+                .err = @errorName(err),
+            }),
+        }
+        return;
+    };
+    const plans = planned orelse return;
+    commitPlans(frame, wheelHost(frame), plans.slice());
+    answerReady(frame);
+}
+
+/// The index's own host slot: the log its thread authors into.
+fn ownHost(frame: *const Frame) u8 {
+    return @intCast(frame.ctrl.cfg.host_index);
+}
+
+/// The log the ticker works on: the index's own host slot.
+fn wheelHost(frame: *const Frame) u8 {
+    return ownHost(frame);
+}
+
+/// The ticker's view of the connection pool: which name has a usable
+/// connection, which address of a name is still unclaimed, and how to ask the
+/// front for one (§7.5).
+const WheelView = struct {
+    frame: *Frame,
+
+    fn ticker(self: *WheelView) consensus_driver.TickerView {
+        return .{
+            .ctx = self,
+            .has_suitable = hasSuitable,
+            .free_addr = freeAddr,
+            .request_addr = requestAddr,
+        };
     }
+
+    fn hasSuitable(ctx: *anyopaque, compensator_id: u16) bool {
+        const self: *WheelView = @ptrCast(@alignCast(ctx));
+        return suitableConn(self.frame, compensator_id);
+    }
+
+    fn freeAddr(ctx: *anyopaque, compensator_id: u16) ?u8 {
+        const self: *WheelView = @ptrCast(@alignCast(ctx));
+        return freeAddress(self.frame, compensator_id);
+    }
+
+    fn requestAddr(ctx: *anyopaque, compensator_id: u16, addr_idx: u8) void {
+        const self: *WheelView = @ptrCast(@alignCast(ctx));
+        requestAddress(self.frame, compensator_id, addr_idx);
+    }
+};
+
+/// Whether a name has a connection the policy allows: green, yellow, or red
+/// under `ignore_red`.
+fn suitableConn(frame: *Frame, compensator_id: u16) bool {
+    const pool = frame.pool orelse return false;
+    const endpoint = clientEndpoint(frame, compensator_id) orelse return false;
+    const now = zigring.monotonicNs();
+
+    for (pool.conns) |*conn| {
+        if (!conn.live) continue;
+        if (conn.compensator_id != compensator_id) continue;
+        switch (conn.levelAt(frame.ctrl.cfg, endpoint.yellow, endpoint.red, now)) {
+            .green, .yellow => return true,
+            .red => if (endpoint.backpressure == .ignore_red) return true,
+        }
+    }
+    return false;
+}
+
+/// The first address of the name's `conns` list with no connection yet, in the
+/// config's order.
+fn freeAddress(frame: *Frame, compensator_id: u16) ?u8 {
+    const pool = frame.pool orelse return null;
+    const endpoint = clientEndpoint(frame, compensator_id) orelse return null;
+
+    var idx: usize = 0;
+    while (idx < endpoint.addrs.len) : (idx += 1) {
+        const addr_idx: u8 = @intCast(idx);
+        if (pool.findKey(compensator_id, addr_idx) == null) return addr_idx;
+    }
+    return null;
+}
+
+/// Asks the front for one dial of one address. The request follows the delay
+/// record, and a refused slot or ring only means the ticker asks again after
+/// that record applies.
+fn requestAddress(frame: *Frame, compensator_id: u16, addr_idx: u8) void {
+    const pool = frame.pool orelse return;
+
+    const slot_idx = frame.ctrl.cross_slots.acquire() catch return;
+    frame.ctrl.cross_slots.at(slot_idx).* = .{ .CompensationRequest = .{
+        .compensator_id = compensator_id,
+        .index_idx = frame.index_idx,
+        .addr_idx = addr_idx,
+    } };
+
+    frame.ring.ring.pushMsgRingFd(
+        frame.ctrl.rings[0].ring.fd,
+        messages.CrossTaskMessageIdx,
+        slot_idx,
+        .{},
+    ) catch |err| {
+        frame.ctrl.cross_slots.release(slot_idx);
+        if (err != error.RingFull) {
+            frame.logger.logger.warn("compensation request could not be posted", .{
+                .ring_idx = frame.ring_idx,
+                .compensator_id = compensator_id,
+                .addr_idx = addr_idx,
+                .err = @errorName(err),
+            });
+        }
+        return;
+    };
+    // A direct push moves this ring's SQ tail past the stream window's cursors.
+    frame.ring.ring.streamedSQ(&frame.ring.sqstream);
+
+    pool.notePending(compensator_id, addr_idx);
+    frame.logger.logger.info("compensation address requested", .{
+        .ring_idx = frame.ring_idx,
+        .compensator_id = compensator_id,
+        .addr_idx = addr_idx,
+    });
 }
 
 /// Tells the process that this index has stopped.
@@ -1844,7 +3805,7 @@ const Replay = struct {
     fn apply(ctx: ?*anyopaque, state_idx: u128, op: []const u8) anyerror!void {
         const self: *Replay = @ptrCast(@alignCast(ctx.?));
         self.st.state = state_idx;
-        try self.ctrl.applyIndexOp(self.st, .{ .create = .{ .compensator = "marker", .payload = op } });
+        _ = try self.ctrl.applyIndexOp(self.st, .{ .create = .{ .compensator = "marker", .payload = op } });
         self.applied += 1;
     }
 };
@@ -1884,12 +3845,12 @@ test "plain-mode records replay into a fresh data set after a reopen" {
             .pool_capacity = 64,
             .pool_frame_size = config.bytes(1024),
         },
+        .compensators = config.Compensators.marker,
     };
 
     var ctrl: resources.Controller = undefined;
     try ctrl.init(testing.allocator, &cfg);
     defer ctrl.deinit();
-    try ctrl.compensators.put("marker", .{ .bind = "10.0.0.1", .port = 20301 });
 
     // The index thread's own ring carries both the flushes and the replay's
     // block reads, so the test drives the same two submission paths the
@@ -1953,7 +3914,7 @@ test "plain-mode records replay into a fresh data set after a reopen" {
     // The reference: the same ops applied live, in the order they were written.
     for (written, 0..) |state_idx, i| {
         reference.state = state_idx;
-        try ctrl.applyIndexOp(&reference, .{ .create = .{ .compensator = "marker", .payload = &ops[i] } });
+        _ = try ctrl.applyIndexOp(&reference, .{ .create = .{ .compensator = "marker", .payload = &ops[i] } });
     }
 
     try testing.expectEqual(reference.state, fresh.state);
@@ -1989,7 +3950,22 @@ fn testConfig(dir: []const u8, hosts: u32, elephants: u16, snapshots: config.Sna
             .pool_capacity = 64,
             .pool_frame_size = config.bytes(1024),
         },
+        .compensators = config.Compensators.marker,
+        // The snapshot and replay tests carry payloads far above the shipped
+        // session cap; a test that exercises the cap sets its own value.
+        .session_max_bytes = config.bytes(8 * 1024 * 1024),
+        .max_client_conns = 4,
+        .accept_backlog = 8,
+        .pending_handoffs = 4,
     };
+}
+
+/// The fixture's config with an acknowledgement deadline far beyond any test:
+/// only the tests that force a deadline themselves should ever see a resend.
+fn testConfigLongAck(dir: []const u8) config.Config {
+    var cfg = testConfig(dir, 1, 0, .{});
+    cfg.compensation_ack_timeout = config.milliseconds(60_000);
+    return cfg;
 }
 
 fn testFrame(
@@ -2200,7 +4176,162 @@ fn readsEndOfStream(fd: posix.fd_t) !bool {
     return try posix.read(fd, &byte) == 0;
 }
 
-test "an index adopts a client link" {
+/// The controller, the ring and the client pool a connection test needs: real
+/// descriptors, a real fixed-file table and a real service-loop frame.
+const ClientFixture = struct {
+    cfg: config.Config = undefined,
+    ctrl: resources.Controller = undefined,
+    logger: *resources.LoggerStuff = undefined,
+    frame: Frame = undefined,
+    /// The index's own data set and the consensus machinery a session
+    /// operation records through.
+    set: state.IndexState = undefined,
+    set_ptrs: [1]*state.IndexState = undefined,
+    consensus: resources.Controller.Consensus = undefined,
+    logic: consensus_driver.IndexLogic = undefined,
+    /// The test's ends of the pairs; the index keeps the other ends.
+    peers: [4]res_handle.SocketHandle = @splat(.{}),
+    peers_len: usize = 0,
+
+    fn init(self: *ClientFixture, dir: []const u8) !void {
+        try self.initWith(testConfig(dir, 1, 0, .{}));
+    }
+
+    fn initWith(self: *ClientFixture, cfg: config.Config) !void {
+        self.peers = @splat(.{});
+        self.peers_len = 0;
+        self.cfg = cfg;
+        try self.ctrl.init(std.testing.allocator, &self.cfg);
+        errdefer self.ctrl.deinit();
+        // Ring 0 stands in for the front's ring: a `ClientLink` is posted there
+        // and this fixture reads it the way the front would.
+        try self.ctrl.initRing(0, 1);
+        errdefer self.ctrl.rings[0].deinit();
+        try self.ctrl.initRing(1, 1);
+        errdefer self.ctrl.rings[1].deinit();
+        self.logger = try self.ctrl.getLogger(1);
+        try self.ctrl.initClientPool(0);
+        try self.ctrl.registerClientFiles(&self.ctrl.rings[1]);
+        self.consensus = try self.ctrl.initConsensus(1, self.cfg.ring_ops_exponent);
+        try self.ctrl.initIndexState(&self.set);
+        self.set_ptrs[0] = &self.set;
+        self.logic = consensus_driver.IndexLogic.init(&self.ctrl, &self.consensus, &self.set_ptrs, 0);
+        self.frame = testFrame(&self.ctrl, 1, self.logger, self.set_slice());
+        self.frame.logic = &self.logic;
+        self.frame.pool = self.ctrl.clientPool(0);
+        self.ctrl.setAccepting(0, true);
+    }
+
+    /// The one data set of the fixture, as the frame's slice.
+    fn set_slice(self: *ClientFixture) []state.IndexState {
+        return @as([*]state.IndexState, @ptrCast(&self.set))[0..1];
+    }
+
+    fn deinit(self: *ClientFixture) void {
+        for (self.peers[0..self.peers_len]) |*held| self.ctrl.closeSocket(held);
+        self.ctrl.unregisterClientFiles(&self.ctrl.rings[1]);
+        self.ctrl.deinitConsensus(&self.consensus);
+        self.ctrl.deinitIndexState(&self.set);
+        dropTestLogger(&self.ctrl, self.logger);
+        self.ctrl.rings[1].deinit();
+        self.ctrl.rings[0].deinit();
+        self.ctrl.deinit();
+    }
+
+    /// A connected pair: the index's end is installed, the test keeps the peer
+    /// end.
+    fn install(self: *ClientFixture, compensator_id: u16, addr_idx: ?u8) !void {
+        const fds = try socketPair();
+        self.peers[self.peers_len] = self.ctrl.adoptSocket(fds[1]);
+        self.peers_len += 1;
+        var own = self.ctrl.adoptSocket(fds[0]);
+        installClientConn(&self.frame, &own, compensator_id, addr_idx, 4, 1800);
+    }
+
+    fn peer(self: *ClientFixture, idx: usize) posix.fd_t {
+        return self.ctrl.borrowSocket(&self.peers[idx]);
+    }
+};
+
+/// The first live connection of the pool.
+fn installedSlot(fx: *ClientFixture) u16 {
+    const pool = fx.frame.pool.?;
+    for (pool.conns, 0..) |*conn, idx| {
+        if (conn.live or conn.closing) return @intCast(idx);
+    }
+    return 0;
+}
+
+/// Drives the index ring until it has been quiet for a moment: the receives and
+/// the sends the drain arms are submitted and their completions read. The quiet
+/// period is what lets an asynchronous completion land before a test asserts.
+fn driveIndex(fx: *ClientFixture, deadline_ns: u64) void {
+    driveFrame(&fx.frame, deadline_ns);
+}
+
+/// The same drain over another frame: the restart test drives a data set it
+/// loaded from a dump, on the fixture's ring and connection pool.
+fn driveFrame(frame: *Frame, deadline_ns: u64) void {
+    const quiet_ns: u64 = 50 * std.time.ns_per_ms;
+    var last_progress = zigring.monotonicNs();
+    while (zigring.monotonicNs() < deadline_ns) {
+        var popped = false;
+        while (frame.ring.ring.popCQE()) |cqe| {
+            popped = true;
+            stepCQE(frame, cqe);
+        }
+        drainClientConns(frame);
+        const now = zigring.monotonicNs();
+        if (popped) {
+            last_progress = now;
+        } else if (now -| last_progress >= quiet_ns) {
+            return;
+        }
+        std.atomic.spinLoopHint();
+    }
+}
+
+fn pollFd(fd: posix.fd_t, events: i16, deadline_ns: u64) !void {
+    const now = zigring.monotonicNs();
+    if (now >= deadline_ns) return error.IoTimeout;
+    const left_ns = deadline_ns - now;
+    const left_ms: i32 = @intCast(@min(
+        @divTrunc(left_ns, std.time.ns_per_ms) + 1,
+        @as(u64, std.math.maxInt(i32)),
+    ));
+    var fds = [1]posix.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
+    if (try posix.poll(&fds, left_ms) == 0) return error.IoTimeout;
+}
+
+fn readFdExact(fd: posix.fd_t, dst: []u8, deadline_ns: u64) !void {
+    var got: usize = 0;
+    while (got < dst.len) {
+        const rc = std.os.linux.read(fd, dst[got..].ptr, dst.len - got);
+        switch (std.os.linux.errno(rc)) {
+            .SUCCESS => {
+                if (rc == 0) return error.EndOfStream;
+                got += rc;
+            },
+            .AGAIN => try pollFd(fd, posix.POLL.IN, deadline_ns),
+            .INTR => {},
+            else => |err| return posix.unexpectedErrno(err),
+        }
+    }
+}
+
+/// Reads one whole answer frame from `fd` and returns its body length. The
+/// declared length is read directly: a one-byte frame is legal, and the codec
+/// only answers for it once the op byte is in hand.
+fn readAnswer(fd: posix.fd_t, body: []u8, deadline_ns: u64) !usize {
+    var prefix: [client_protocol.FRAME_PREFIX]u8 = undefined;
+    try readFdExact(fd, &prefix, deadline_ns);
+    const length = std.mem.readInt(u16, &prefix, .little);
+    if (length > body.len) return error.AnswerTooLong;
+    try readFdExact(fd, body[0..length], deadline_ns);
+    return length;
+}
+
+test "an index adopts a client link into its pool" {
     const testing = std.testing;
 
     var tmp = std.testing.tmpDir(.{});
@@ -2208,57 +4339,338 @@ test "an index adopts a client link" {
     const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     defer testing.allocator.free(dir);
 
-    var cfg = testConfig(dir, 1, 0, .{});
-    var ctrl: resources.Controller = undefined;
-    try ctrl.init(testing.allocator, &cfg);
-    defer ctrl.deinit();
-
-    // Ring 0 is the front's, ring 1 the index's own.
-    try ctrl.initRing(0, 1);
-    defer ctrl.rings[0].deinit();
-    try ctrl.initRing(1, 1);
-    defer ctrl.rings[1].deinit();
-
-    const logger = try ctrl.getLogger(1);
-    defer dropTestLogger(&ctrl, logger);
-
-    var frame = testFrame(&ctrl, 1, logger, &.{});
-    // The gate opens at startup, before `INITIALIZED`; without it the link is
-    // refused before any of the checks below run.
-    ctrl.setAccepting(frame.index_idx, true);
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
 
     const fds = try socketPair();
-    var front = ctrl.adoptSocket(fds[0]);
-    var peer = ctrl.adoptSocket(fds[1]);
-    defer ctrl.closeSocket(&front);
-    defer ctrl.closeSocket(&peer);
+    fx.peers[fx.peers_len] = fx.ctrl.adoptSocket(fds[1]);
+    fx.peers_len += 1;
+    var front = fx.ctrl.adoptSocket(fds[0]);
 
-    const full = ctrl.cross_slots.freeCount();
-    const slot_idx = try ctrl.cross_slots.acquire();
-    ctrl.cross_slots.at(slot_idx).* = .{ .ClientLink = .{
-        .fd = ctrl.borrowSocket(&front),
+    const full = fx.ctrl.cross_slots.freeCount();
+    const slot_idx = try fx.ctrl.cross_slots.acquire();
+    fx.ctrl.cross_slots.at(slot_idx).* = .{ .ClientLink = .{
+        .fd = fx.ctrl.borrowSocket(&front),
         .index_idx = 0,
+        .compensator_id = 1,
+        .ping_timeout_s = 4,
+        .pulse_refresh_ms = 1800,
     } };
     // The post is the ownership transfer: the front keeps nothing.
-    ctrl.disownSocket(&front);
+    fx.ctrl.disownSocket(&front);
 
-    try ctrl.rings[0].ring.pushMsgRingFd(
-        ctrl.rings[1].ring.fd,
+    try fx.ctrl.rings[0].ring.pushMsgRingFd(
+        fx.ctrl.rings[1].ring.fd,
         messages.CrossTaskMessageIdx,
         slot_idx,
         .{},
     );
 
-    const cqe = cqeBefore(&ctrl.rings[1].ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
+    const cqe = cqeBefore(&fx.ctrl.rings[1].ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
         return error.ClientLinkCqeTimeout;
     try testing.expectEqual(messages.CrossTaskMessageIdx, cqe.taskIdx());
-    stepCQE(&frame, cqe);
+    stepCQE(&fx.frame, cqe);
 
     // The common dispatch released the slot before the branch adopted the
-    // number, and the number it adopted was the front's end of the pair: the
-    // close the peer observes is the index's own.
-    try testing.expectEqual(full, ctrl.cross_slots.freeCount());
-    try testing.expect(try readsEndOfStream(ctrl.borrowSocket(&peer)));
+    // number, and the number it adopted went into the pool.
+    try testing.expectEqual(full, fx.ctrl.cross_slots.freeCount());
+    const pool = fx.frame.pool.?;
+    try testing.expectEqual(@as(usize, 3), pool.free_len);
+    const conn = pool.at(installedSlot(&fx)).?;
+    try testing.expect(conn.live);
+    try testing.expectEqual(@as(u16, 1), conn.compensator_id);
+    try testing.expectEqual(@as(?u8, null), conn.addr_idx);
+    try testing.expectEqual(@as(u16, 4), conn.ping_timeout_s);
+    try testing.expectEqual(@as(u16, 1800), conn.pulse_refresh_ms);
+    // The connection is not closed behind the hand-over: the peer end stays
+    // writable.
+    const byte = [1]u8{'x'};
+    try res_handle.writeAll(fx.peer(0), &byte);
+}
+
+test "a ping is answered with a commit ping on the fixed-file slot" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    try fx.install(1, null);
+
+    var ping_storage: [8]u8 = undefined;
+    const ping_len = try client_protocol.encodeFrame(&ping_storage, .ping, .ping);
+    try res_handle.writeAll(fx.peer(0), ping_storage[0..ping_len]);
+    driveIndex(&fx, deadline);
+
+    var body: [client_protocol.FRAME_CAP]u8 = undefined;
+    const body_len = try readAnswer(fx.peer(0), &body, deadline);
+    const decoded = try client_protocol.decode(body[0..body_len]);
+    try std.testing.expectEqual(client_protocol.Op.commit_ping, decoded.op);
+}
+
+test "a partial frame is reassembled from two reads" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    try fx.install(1, null);
+    const slot = installedSlot(&fx);
+
+    // The prefix lands first, the op byte only on the second write.
+    var ping_storage: [8]u8 = undefined;
+    const ping_len = try client_protocol.encodeFrame(&ping_storage, .ping, .ping);
+    try res_handle.writeAll(fx.peer(0), ping_storage[0..client_protocol.FRAME_PREFIX]);
+    driveIndex(&fx, deadline);
+    try std.testing.expectEqual(
+        @as(usize, client_protocol.FRAME_PREFIX),
+        fx.frame.pool.?.at(slot).?.filled,
+    );
+
+    try res_handle.writeAll(fx.peer(0), ping_storage[client_protocol.FRAME_PREFIX..ping_len]);
+    driveIndex(&fx, deadline);
+    try std.testing.expectEqual(@as(usize, 0), fx.frame.pool.?.at(slot).?.filled);
+
+    var body: [client_protocol.FRAME_CAP]u8 = undefined;
+    const body_len = try readAnswer(fx.peer(0), &body, deadline);
+    const decoded = try client_protocol.decode(body[0..body_len]);
+    try std.testing.expectEqual(client_protocol.Op.commit_ping, decoded.op);
+}
+
+test "an unknown op code closes the connection after a protocol error frame" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    try fx.install(0, null);
+
+    // `0x7f` belongs to no class at all.
+    const bad = [_]u8{ 0x01, 0x00, 0x7f };
+    try res_handle.writeAll(fx.peer(0), &bad);
+    driveIndex(&fx, deadline);
+
+    var body: [client_protocol.FRAME_CAP]u8 = undefined;
+    const body_len = try readAnswer(fx.peer(0), &body, deadline);
+    const decoded = try client_protocol.decode(body[0..body_len]);
+    try std.testing.expectEqual(client_protocol.Op.commit_repeat, decoded.op);
+    const refusal = switch (decoded.args) {
+        .commit_repeat => |value| value.err,
+        else => return error.UnexpectedAnswer,
+    };
+    try std.testing.expectEqual(
+        @backingInt(client_protocol.Code.protocol_error),
+        (refusal orelse return error.ExpectedRefusal).code,
+    );
+
+    // Then the close: the frame's completion starts it, and the close-direct
+    // completion frees the slot and the descriptor.
+    driveIndex(&fx, deadline);
+    try std.testing.expectEqual(@as(usize, 4), fx.frame.pool.?.free_len);
+    try std.testing.expect(try readsEndOfStream(fx.peer(0)));
+}
+
+test "the index starts at the first frame after the greeting" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    // The front performed the greeting, so the index's first frame is already a
+    // session operation. It is not a greeting and must not be read as one.
+    try fx.install(1, null);
+
+    var storage: [64]u8 = undefined;
+    const len = try client_protocol.encodeFrame(&storage, .pulse, .{ .pulse = .{ .session_id = 7 } });
+    try res_handle.writeAll(fx.peer(0), storage[0..len]);
+    driveIndex(&fx, deadline);
+
+    var body: [client_protocol.FRAME_CAP]u8 = undefined;
+    const body_len = try readAnswer(fx.peer(0), &body, deadline);
+    const decoded = try client_protocol.decode(body[0..body_len]);
+    try std.testing.expectEqual(client_protocol.Op.commit_pulse, decoded.op);
+    const answer = switch (decoded.args) {
+        .commit_pulse => |value| value,
+        else => return error.UnexpectedAnswer,
+    };
+    try std.testing.expectEqual(@as(u128, 7), answer.session_id);
+
+    // The connection stays open: an unservable session operation is an answer,
+    // not a protocol violation.
+    try std.testing.expect(fx.frame.pool.?.at(installedSlot(&fx)).?.live);
+}
+
+test "a silent client is closed after two shard ping timeouts" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    try fx.install(1, null);
+    const pool = fx.frame.pool.?;
+    const conn = pool.at(installedSlot(&fx)).?;
+    conn.last_frame_ns = zigring.monotonicNs();
+
+    // Before the timeout nothing happens.
+    sweepClientConns(&fx.frame, conn.last_frame_ns + 1);
+    try std.testing.expect(conn.live);
+    try std.testing.expect(!conn.ping_sent);
+
+    // The first whole timeout sends a ping and starts the second window.
+    const ping_ns: u64 = @intCast(fx.cfg.shard_ping_timeout.value());
+    sweepClientConns(&fx.frame, conn.last_frame_ns + ping_ns);
+    try std.testing.expect(conn.live);
+    try std.testing.expect(conn.ping_sent);
+
+    // A whole second timeout without a commit closes it.
+    sweepClientConns(&fx.frame, conn.last_frame_ns + ping_ns);
+    try std.testing.expect(!conn.live);
+    try std.testing.expect(conn.closing);
+
+    driveIndex(&fx, deadline);
+
+    var body: [client_protocol.FRAME_CAP]u8 = undefined;
+    const body_len = try readAnswer(fx.peer(0), &body, deadline);
+    const decoded = try client_protocol.decode(body[0..body_len]);
+    try std.testing.expectEqual(client_protocol.Op.ping, decoded.op);
+}
+
+test "a duplicate pool key closes the later connection and logs it" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+
+    try fx.install(1, 2);
+    const first = installedSlot(&fx);
+
+    // The second connection names the same address: it is closed at once and
+    // the pool keeps the first one.
+    const fds = try socketPair();
+    fx.peers[fx.peers_len] = fx.ctrl.adoptSocket(fds[1]);
+    fx.peers_len += 1;
+    var second = fx.ctrl.adoptSocket(fds[0]);
+    installClientConn(&fx.frame, &second, 1, 2, 4, 1800);
+    try std.testing.expect(!second.isHeld());
+
+    var byte: [1]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), try posix.read(fx.peer(1), &byte));
+
+    const pool = fx.frame.pool.?;
+    try std.testing.expectEqual(@as(usize, 3), pool.free_len);
+    try std.testing.expectEqual(@as(?u16, first), pool.findKey(1, 2));
+}
+
+test "a failed dial drops the request and claims no slot" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+
+    const pool = fx.frame.pool.?;
+    pool.notePending(1, 2);
+    try std.testing.expectEqual(@as(usize, 1), pool.pending_len);
+
+    onCompensationLinkFailed(&fx.frame, .{ .index_idx = 0, .compensator_id = 1, .addr_idx = 2 });
+    try std.testing.expectEqual(@as(usize, 0), pool.pending_len);
+
+    // Nothing was installed and no slot was claimed: the failure is a line in
+    // the log, not a connection.
+    try std.testing.expectEqual(@as(usize, 4), pool.free_len);
+}
+
+test "a compensation link takes the address its request named" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+
+    const pool = fx.frame.pool.?;
+    pool.notePending(1, 2);
+
+    const fds = try socketPair();
+    fx.peers[fx.peers_len] = fx.ctrl.adoptSocket(fds[1]);
+    fx.peers_len += 1;
+    var front = fx.ctrl.adoptSocket(fds[0]);
+
+    onCompensationLink(&fx.frame, .{
+        .fd = fx.ctrl.borrowSocket(&front),
+        .index_idx = 0,
+        .compensator_id = 1,
+        .ping_timeout_s = 4,
+        .pulse_refresh_ms = 1800,
+    });
+    fx.ctrl.disownSocket(&front);
+
+    try std.testing.expectEqual(@as(usize, 0), pool.pending_len);
+    const slot = installedSlot(&fx);
+    const conn = pool.at(slot).?;
+    try std.testing.expect(conn.live);
+    try std.testing.expectEqual(@as(?u8, 2), conn.addr_idx);
+    try std.testing.expectEqual(@as(?u16, slot), pool.findKey(1, 2));
+}
+
+test "the ticker asks for an address before it compensates" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+
+    // No connection yet: the name has one free address and no suitable link.
+    try std.testing.expect(!suitableConn(&fx.frame, 1));
+    try std.testing.expectEqual(@as(?u8, 0), freeAddress(&fx.frame, 1));
+
+    // Asking for it posts one request to the front and remembers the address.
+    requestAddress(&fx.frame, 1, 0);
+    const pool = fx.frame.pool.?;
+    try std.testing.expectEqual(@as(usize, 1), pool.pending_len);
+
+    // A live connection at that address makes the name suitable and the address
+    // claimed.
+    try fx.install(1, 0);
+    try std.testing.expect(suitableConn(&fx.frame, 1));
+    try std.testing.expectEqual(@as(?u8, null), freeAddress(&fx.frame, 1));
 }
 
 test "a client link with a foreign index is closed" {
@@ -2429,8 +4841,7 @@ const DemandFixture = struct {
     /// One live session in the index's own data set, so a soft drain has
     /// something to wait for.
     fn openSession(self: *DemandFixture) !void {
-        try self.ctrl.compensators.put("marker", .{ .bind = "10.0.0.1", .port = 20301 });
-        try self.ctrl.applyIndexOp(&self.sets[0], .{ .create = .{
+        _ = try self.ctrl.applyIndexOp(&self.sets[0], .{ .create = .{
             .compensator = "marker",
             .payload = "demand",
         } });
@@ -3199,7 +5610,6 @@ const StartupPmem = struct {
 
     fn openCtrl(self: *StartupPmem) !void {
         try self.ctrl.init(std.testing.allocator, &self.cfg);
-        try self.ctrl.compensators.put("marker", .{ .bind = "10.0.0.1", .port = 20301 });
         self.live = true;
     }
 
@@ -3296,7 +5706,6 @@ test "the end-to-end plain-mode procedure commits, swaps and replays" {
         var ctrl: resources.Controller = undefined;
         try ctrl.init(allocator, &cfg);
         defer ctrl.deinit();
-        try ctrl.compensators.put("marker", .{ .bind = "10.0.0.1", .port = 20301 });
 
         try ctrl.initRing(1, 1);
         defer ctrl.rings[1].deinit();
@@ -3325,7 +5734,7 @@ test "the end-to-end plain-mode procedure commits, swaps and replays" {
         while (i < 2) : (i += 1) {
             try pair.write(states[i], pair.head, op);
             sets[0].state = states[i];
-            try ctrl.applyIndexOp(&sets[0], .{ .create = .{ .compensator = "marker", .payload = op } });
+            _ = try ctrl.applyIndexOp(&sets[0], .{ .create = .{ .compensator = "marker", .payload = op } });
             drainWriterQuiet(&frame, pair);
         }
         try testing.expectEqual(@as(u128, states[1]), sets[0].state);
@@ -3341,7 +5750,7 @@ test "the end-to-end plain-mode procedure commits, swaps and replays" {
         // clone state Y is ahead of the name tag X.
         try pair.write(states[2], pair.head, op);
         sets[0].state = states[2];
-        try ctrl.applyIndexOp(&sets[0], .{ .create = .{ .compensator = "marker", .payload = op } });
+        _ = try ctrl.applyIndexOp(&sets[0], .{ .create = .{ .compensator = "marker", .payload = op } });
         drainWriterQuiet(&frame, pair);
 
         // F1, the real handler: the create request's slot is released on read.
@@ -3454,7 +5863,6 @@ test "the end-to-end plain-mode procedure commits, swaps and replays" {
         var ctrl: resources.Controller = undefined;
         try ctrl.init(allocator, &cfg);
         defer ctrl.deinit();
-        try ctrl.compensators.put("marker", .{ .bind = "10.0.0.1", .port = 20301 });
 
         try ctrl.initRing(1, 1);
         defer ctrl.rings[1].deinit();
@@ -3567,7 +5975,7 @@ fn j2State(ctrl: *resources.Controller, states: []const u128) !state.IndexState 
     for (states) |s| {
         st.state = s;
         var op = j2Op(s);
-        try ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "marker", .payload = &op } });
+        _ = try ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "marker", .payload = &op } });
     }
     return st;
 }
@@ -3991,7 +6399,6 @@ test "a failed registry rename leaves the old line winning and recovery-correct"
         var ctrl: resources.Controller = undefined;
         try ctrl.init(allocator, &cfg);
         defer ctrl.deinit();
-        try ctrl.compensators.put("marker", .{ .bind = "10.0.0.1", .port = 20301 });
 
         try ctrl.initRing(1, 1);
         defer ctrl.rings[1].deinit();
@@ -4033,7 +6440,7 @@ test "a failed registry rename leaves the old line winning and recovery-correct"
         while (i < 2) : (i += 1) {
             try pair.write(states[i], pair.head, op);
             sets[0].state = states[i];
-            try ctrl.applyIndexOp(&sets[0], .{ .create = .{ .compensator = "marker", .payload = op } });
+            _ = try ctrl.applyIndexOp(&sets[0], .{ .create = .{ .compensator = "marker", .payload = op } });
             drainWriterQuiet(&frame, pair);
         }
 
@@ -4044,7 +6451,7 @@ test "a failed registry rename leaves the old line winning and recovery-correct"
 
         try pair.write(states[2], pair.head, op);
         sets[0].state = states[2];
-        try ctrl.applyIndexOp(&sets[0], .{ .create = .{ .compensator = "marker", .payload = op } });
+        _ = try ctrl.applyIndexOp(&sets[0], .{ .create = .{ .compensator = "marker", .payload = op } });
         drainWriterQuiet(&frame, pair);
 
         const create_cqe = cqeBefore(&ctrl.rings[elephant_ring].ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
@@ -4108,7 +6515,6 @@ test "a failed registry rename leaves the old line winning and recovery-correct"
         var ctrl: resources.Controller = undefined;
         try ctrl.init(allocator, &cfg);
         defer ctrl.deinit();
-        try ctrl.compensators.put("marker", .{ .bind = "10.0.0.1", .port = 20301 });
 
         try ctrl.initRing(1, 1);
         defer ctrl.rings[1].deinit();
@@ -4128,7 +6534,7 @@ test "a failed registry rename leaves the old line winning and recovery-correct"
         defer ctrl.deinitIndexState(&reference);
         for (states) |s| {
             reference.state = s;
-            try ctrl.applyIndexOp(&reference, .{ .create = .{ .compensator = "marker", .payload = op } });
+            _ = try ctrl.applyIndexOp(&reference, .{ .create = .{ .compensator = "marker", .payload = op } });
         }
         try expectSameSessions(&reference, &st);
     }
@@ -4297,6 +6703,7 @@ test "the dialer greets and installs the link on an ok verdict" {
         .index_idx = 0,
         .ring_ops_exponent = f.ctrl.cfg.ring_ops_exponent,
         .verdict = .ok,
+        .compensators_digest = f.ctrl.compensators_digest,
     }, &reply_bytes);
     try writeExact(peer, &reply_bytes);
 
@@ -4347,6 +6754,7 @@ test "a non-ok verdict closes the dial and arms the retry" {
         .index_idx = 0,
         .ring_ops_exponent = f.ctrl.cfg.ring_ops_exponent,
         .verdict = .host_index_squatting,
+        .compensators_digest = f.ctrl.compensators_digest,
     }, &reply_bytes);
     try writeExact(peer, &reply_bytes);
 
@@ -5137,4 +7545,1259 @@ test "a hand-over that raced the drain is closed, never greeted" {
     // The final drain's hand-over is a plain close: no entry, no greeting.
     try testing.expect(fdClosed(cand[0]));
     try testing.expect(f.ctrl.link_tables[0].get(1) == null);
+}
+
+/// The consensus half of the index fixture: two log replicas, the driver that
+/// authors into this thread's own one, and the client pool the recording path
+/// answers through.
+const ReplicaFixture = struct {
+    tmp: std.testing.TmpDir = undefined,
+    dir: []u8 = &.{},
+    cfg: config.Config = undefined,
+    ctrl: resources.Controller = undefined,
+    logger: *resources.LoggerStuff = undefined,
+    consensus: resources.Controller.Consensus = undefined,
+    sets: [2]state.IndexState = undefined,
+    pointers: [2]*state.IndexState = undefined,
+    logic: consensus_driver.IndexLogic = undefined,
+    frame: Frame = undefined,
+
+    /// `own` is the host slot this replica authors into; the other slot is the
+    /// foreign log it replicates. The link table refuses a link to the own
+    /// slot, which is why the two peers of a pair pick different slots.
+    fn init(self: *ReplicaFixture, own: u16) !void {
+        self.tmp = std.testing.tmpDir(.{});
+        self.dir = try std.fmt.allocPrint(
+            std.testing.allocator,
+            ".zig-cache/tmp/{s}",
+            .{self.tmp.sub_path[0..]},
+        );
+        self.cfg = clusterTestConfig(self.dir);
+        self.cfg.host_index = own;
+        if (own != 0) self.cfg.cluster.?.peers = &mirror_peers;
+
+        try self.ctrl.init(std.testing.allocator, &self.cfg);
+        try self.ctrl.initRing(1, 1);
+        self.logger = try self.ctrl.getLogger(1);
+
+        for (&self.sets, 0..) |*st, idx| {
+            try self.ctrl.initIndexState(st);
+            self.pointers[idx] = st;
+        }
+        self.consensus = try self.ctrl.initConsensus(self.cfg.wal.hosts(), self.cfg.ring_ops_exponent);
+        self.logic = consensus_driver.IndexLogic.init(&self.ctrl, &self.consensus, &self.pointers, 0);
+
+        self.frame = testFrame(&self.ctrl, 1, self.logger, &self.sets);
+        self.frame.logs = self.consensus.logs;
+        self.frame.logic = &self.logic;
+        try self.ctrl.initClientPool(self.frame.index_idx);
+        self.frame.pool = self.ctrl.clientPool(self.frame.index_idx);
+        self.ctrl.setAccepting(self.frame.index_idx, true);
+    }
+
+    fn deinit(self: *ReplicaFixture) void {
+        self.ctrl.deinitConsensus(&self.consensus);
+        for (&self.sets) |*st| self.ctrl.deinitIndexState(st);
+        dropTestLogger(&self.ctrl, self.logger);
+        self.ctrl.rings[1].deinit();
+        self.ctrl.deinit();
+        std.testing.allocator.free(self.dir);
+        self.tmp.cleanup();
+    }
+
+    /// Installs a link to `peer` over `fds[0]`. The test reads the frames from
+    /// `fds[1]`, which is exactly what a socket peer would do.
+    fn attach(self: *ReplicaFixture, peer: u8, fds: [2]posix.fd_t) !*cluster_transport.LinkEntry {
+        const entry = try self.ctrl.link_tables[0].acquire(peer, self.frame.index_idx);
+        entry.fd = res_handle.adopt(fds[0]);
+        entry.state = .up;
+        return entry;
+    }
+};
+
+const mirror_peers = [_][]const u8{ "127.0.0.1", "" };
+
+/// Spins until every send buffer of `entry` is free: the frames a publish
+/// submitted have left the process, so the peer end can be read.
+fn pumpSends(frame: *Frame, entry: *cluster_transport.LinkEntry, deadline_ns: u64) bool {
+    while (zigring.monotonicNs() < deadline_ns) {
+        var busy = false;
+        var seq: u16 = 0;
+        while (seq < entry.inflight) : (seq += 1) busy = busy or entry.sendBusy(seq);
+        if (!busy) return true;
+        if (frame.ring.ring.popCQE()) |cqe| {
+            stepCQE(frame, cqe);
+            continue;
+        }
+        std.atomic.spinLoopHint();
+    }
+    return false;
+}
+
+/// Reads one whole frame the fixture's link put on its socket peer.
+fn readFrame(fd: posix.fd_t, dst: []u8) !usize {
+    var got: usize = 0;
+    while (got < 4) {
+        const n = try posix.read(fd, dst[got..4]);
+        if (n == 0) return error.EndOfStream;
+        got += n;
+    }
+    const len: usize = std.mem.readInt(u16, dst[2..4], .little);
+    while (got < len) {
+        const n = try posix.read(fd, dst[got..len]);
+        if (n == 0) return error.EndOfStream;
+        got += n;
+    }
+    return len;
+}
+
+test "a client create is recorded through the driver and applied on every replica" {
+    const testing = std.testing;
+
+    var author: ReplicaFixture = undefined;
+    try author.init(0);
+    defer author.deinit();
+    var replica: ReplicaFixture = undefined;
+    try replica.init(1);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const to_replica = try author.attach(1, outward);
+
+    const inward = try socketPair();
+    defer _ = std.os.linux.close(inward[1]);
+    const to_author = try replica.attach(0, inward);
+
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    // The client's create enters the recording path: the author admits it,
+    // plans the record, commits it and hands it to the link. Nothing is applied
+    // yet, because the mirror has not voted.
+    recordClientOp(&author.frame, author.frame.pool.?, 0, .{
+        .op = .create,
+        .args = .{ .create = .{ .correlation_id = 11, .compensator = "marker", .payload = "hello" } },
+    });
+    try testing.expectEqual(@as(u64, 3), author.logic.logs[0].status.tail);
+    try testing.expectEqual(state.OpStatus.none, author.logic.logs[0].statusAt(1).status);
+    try testing.expectEqual(@as(u16, 1), author.logic.logs[0].statusAt(1).hopes);
+    try testing.expectEqual(state.OpStatus.committed, author.logic.logs[0].statusAt(2).status);
+    try testing.expectEqual(@as(usize, 0), author.frame.data_sets[0].sessions.count());
+
+    // The record and the `Nop` successor the depth-one queue needs.
+    var record: [cluster_transport.FRAME_CAP]u8 = undefined;
+    var successor: [cluster_transport.FRAME_CAP]u8 = undefined;
+    try testing.expect(pumpSends(&author.frame, to_replica, deadline));
+    const record_len = try readFrame(outward[1], &record);
+    const successor_len = try readFrame(outward[1], &successor);
+    try testing.expectEqual(cluster_transport.OP_CREATE, record[21]);
+    try testing.expectEqual(cluster_transport.OP_NOP, successor[21]);
+    try testing.expectEqual(@backingInt(state.LogOpTag.create), record[22]);
+
+    // The replica places both on its copy of the author's log: the record waits
+    // for the author's envelope, the successor is decided by its type.
+    try to_author.reorder.push(0, record[0..record_len]);
+    drainFrames(&replica.frame, to_author);
+    try testing.expectEqual(@as(u64, 2), replica.logic.logs[0].status.tail);
+    try testing.expectEqual(state.OpStatus.none, replica.logic.logs[0].statusAt(1).status);
+
+    try to_author.reorder.push(1, successor[0..successor_len]);
+    drainFrames(&replica.frame, to_author);
+    try testing.expectEqual(@as(u64, 3), replica.logic.logs[0].status.tail);
+    try testing.expectEqual(state.OpStatus.committed, replica.logic.logs[0].statusAt(2).status);
+    // A replica authors nothing on a foreign log.
+    try testing.expectEqual(@as(usize, 0), replica.frame.data_sets[0].sessions.count());
+
+    // The vote reaches the author: the position is at quorum, the record
+    // applies and the carrier that tells the replica is written.
+    var vote: [cluster_transport.FRAME_CAP]u8 = undefined;
+    try testing.expect(pumpSends(&replica.frame, to_author, deadline));
+    const vote_len = try readFrame(inward[1], &vote);
+    try testing.expectEqual(cluster_transport.OP_DECISION, vote[21]);
+
+    try to_replica.reorder.push(0, vote[0..vote_len]);
+    drainFrames(&author.frame, to_replica);
+    try testing.expectEqual(@as(usize, 1), author.frame.data_sets[0].sessions.count());
+    try testing.expectEqual(@as(u128, 1), author.frame.data_sets[0].state);
+
+    // The carrier carries the author's decision bits to the replica, which
+    // applies the very same record.
+    var carrier: [cluster_transport.FRAME_CAP]u8 = undefined;
+    try testing.expect(pumpSends(&author.frame, to_replica, deadline));
+    const carrier_len = try readFrame(outward[1], &carrier);
+    try testing.expectEqual(cluster_transport.OP_NOP, carrier[21]);
+
+    try to_author.reorder.push(2, carrier[0..carrier_len]);
+    drainFrames(&replica.frame, to_author);
+    try testing.expectEqual(@as(usize, 1), replica.frame.data_sets[0].sessions.count());
+    try testing.expectEqual(author.frame.data_sets[0].state, replica.frame.data_sets[0].state);
+}
+
+test "a duplicate consensus record is placed once and voted once" {
+    const testing = std.testing;
+
+    var author: ReplicaFixture = undefined;
+    try author.init(0);
+    defer author.deinit();
+    var replica: ReplicaFixture = undefined;
+    try replica.init(1);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const to_replica = try author.attach(1, outward);
+
+    const inward = try socketPair();
+    defer _ = std.os.linux.close(inward[1]);
+    const to_author = try replica.attach(0, inward);
+
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    recordClientOp(&author.frame, author.frame.pool.?, 0, .{
+        .op = .create,
+        .args = .{ .create = .{ .correlation_id = 3, .compensator = "marker", .payload = "x" } },
+    });
+
+    var record: [cluster_transport.FRAME_CAP]u8 = undefined;
+    var successor: [cluster_transport.FRAME_CAP]u8 = undefined;
+    try testing.expect(pumpSends(&author.frame, to_replica, deadline));
+    const record_len = try readFrame(outward[1], &record);
+    _ = try readFrame(outward[1], &successor);
+
+    try to_author.reorder.push(0, record[0..record_len]);
+    drainFrames(&replica.frame, to_author);
+    try testing.expectEqual(@as(u64, 2), replica.logic.logs[0].status.tail);
+
+    // A resent frame names a position the replica already carries: it is
+    // consumed without a second placement or a second vote.
+    const votes_before = to_author.seq_abs;
+    try to_author.reorder.push(1, record[0..record_len]);
+    drainFrames(&replica.frame, to_author);
+    try testing.expectEqual(@as(u64, 2), replica.logic.logs[0].status.tail);
+    try testing.expectEqual(votes_before, to_author.seq_abs);
+}
+
+/// The parts of one answer frame a session test asserts on, copied out of the
+/// borrowed decode.
+const AnswerView = struct {
+    op: client_protocol.Op,
+    code: ?client_protocol.Code = null,
+    session_id: u128 = 0,
+    correlation_id: u64 = 0,
+};
+
+/// Writes one client frame to the fixture's peer end.
+fn sendOp(fx: *ClientFixture, op: client_protocol.Op, args: client_protocol.Args) !void {
+    try sendOpOn(fx, 0, op, args);
+}
+
+/// Writes one client frame to the peer end of the connection at `peer_idx`: a
+/// test that broke the first connection keeps talking over the one that
+/// replaced it.
+fn sendOpOn(fx: *ClientFixture, peer_idx: usize, op: client_protocol.Op, args: client_protocol.Args) !void {
+    var storage: [client_protocol.FRAME_CAP]u8 = undefined;
+    const len = try client_protocol.encodeFrame(&storage, op, args);
+    try res_handle.writeAll(fx.peer(peer_idx), storage[0..len]);
+}
+
+/// Reads and decodes one answer frame.
+fn readOp(fx: *ClientFixture, deadline_ns: u64) !AnswerView {
+    var body: [client_protocol.FRAME_CAP]u8 = undefined;
+    const len = try readAnswer(fx.peer(0), &body, deadline_ns);
+    const decoded = try client_protocol.decode(body[0..len]);
+
+    var view: AnswerView = .{ .op = decoded.op };
+    switch (decoded.args) {
+        .commit_create => |value| {
+            view.correlation_id = value.correlation_id;
+            view.session_id = value.session_id;
+            if (value.err) |err| view.code = err.known();
+        },
+        .commit_append => |value| {
+            view.session_id = value.session_id;
+            if (value.err) |err| view.code = err.known();
+        },
+        .commit_overwrite => |value| {
+            view.session_id = value.session_id;
+            if (value.err) |err| view.code = err.known();
+        },
+        .commit_close => |value| {
+            view.session_id = value.session_id;
+            if (value.err) |err| view.code = err.known();
+        },
+        .commit_repeat => |value| {
+            view.session_id = value.session_id;
+            if (value.err) |err| view.code = err.known();
+        },
+        .commit_pulse => |value| {
+            view.session_id = value.session_id;
+            if (value.err) |err| view.code = err.known();
+        },
+        else => {},
+    }
+    return view;
+}
+
+/// Creates one session through the wire and returns the id its commit named.
+fn createSession(fx: *ClientFixture, deadline_ns: u64, payload: []const u8) !u128 {
+    return createNamed(fx, "marker", payload, deadline_ns);
+}
+
+/// Creates one session of `name` through the wire and returns the id its commit
+/// named.
+fn createNamed(fx: *ClientFixture, name: []const u8, payload: []const u8, deadline_ns: u64) !u128 {
+    try sendOp(fx, .create, .{ .create = .{
+        .correlation_id = 1,
+        .compensator = name,
+        .payload = payload,
+    } });
+    driveIndex(fx, deadline_ns);
+    const answer = try readOp(fx, deadline_ns);
+    try std.testing.expectEqual(client_protocol.Op.commit_create, answer.op);
+    try std.testing.expectEqual(@as(?client_protocol.Code, null), answer.code);
+    return answer.session_id;
+}
+
+/// Parks the session in the replay queue and then lets the driver compensate it
+/// under `new_id`: exactly the state a delivery attempt starts from.
+fn compensateQueued(fx: *ClientFixture, session_id: u128, new_id: u128) !void {
+    const parked = try fx.logic.onMutation(0, .{ .repeat = .{
+        .session_id = session_id,
+        .retry_time = 1,
+    } });
+    commitPlans(&fx.frame, 0, parked.slice());
+    finishBatch(&fx.frame, 0);
+    try std.testing.expectEqual(@as(usize, 1), fx.set.replay_queue.count());
+
+    const compensated = try fx.logic.onMutation(0, .{ .compensate = .{
+        .new_id = new_id,
+        .original_id = session_id,
+    } });
+    commitPlans(&fx.frame, 0, compensated.slice());
+    finishBatch(&fx.frame, 0);
+    try std.testing.expect(fx.set.sessions.get(new_id) != null);
+}
+
+/// The parts of one delivery frame a test asserts on, copied out of the borrowed
+/// decode.
+const DeliveryView = struct {
+    session_id: u128 = 0,
+    head: ?client_protocol.Head = null,
+    seq_id: u64 = 0,
+    final: bool = false,
+    payload: [client_protocol.FRAME_CAP]u8 = undefined,
+    payload_len: usize = 0,
+
+    fn payloadBytes(self: *const DeliveryView) []const u8 {
+        return self.payload[0..self.payload_len];
+    }
+};
+
+/// Reads and decodes one delivery frame from the fixture's `peer_idx` end.
+fn readDelivery(fx: *ClientFixture, peer_idx: usize, deadline_ns: u64) !DeliveryView {
+    var body: [client_protocol.FRAME_CAP]u8 = undefined;
+    const len = try readAnswer(fx.peer(peer_idx), &body, deadline_ns);
+    const decoded = try client_protocol.decode(body[0..len]);
+    try std.testing.expectEqual(client_protocol.Op.compensation_delivery, decoded.op);
+
+    const value = decoded.args.compensation_delivery;
+    var view = DeliveryView{
+        .session_id = value.session_id,
+        .final = value.final,
+        .payload_len = value.payload.len,
+    };
+    switch (value.meta) {
+        .head => |head| view.head = head,
+        .seq_id => |seq| view.seq_id = seq,
+    }
+    @memcpy(view.payload[0..value.payload.len], value.payload);
+    return view;
+}
+
+test "a create is answered only once its record applied" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    const pool = fx.frame.pool.?;
+
+    try fx.install(1, null);
+    const tail_before = fx.logic.logs[0].status.tail;
+
+    try sendOp(&fx, .create, .{ .create = .{
+        .correlation_id = 9,
+        .compensator = "marker",
+        .payload = "abc",
+    } });
+
+    // Nothing is applied yet, so nothing can be answered: the answer queue is
+    // fed by the apply, not by the receive.
+    answerReady(&fx.frame);
+    try std.testing.expectEqual(@as(usize, 0), pool.answer_len);
+    try std.testing.expectEqual(@as(u64, tail_before), fx.logic.logs[0].status.tail);
+
+    driveIndex(&fx, deadline);
+    const answer = try readOp(&fx, deadline);
+
+    try std.testing.expectEqual(client_protocol.Op.commit_create, answer.op);
+    try std.testing.expectEqual(@as(?client_protocol.Code, null), answer.code);
+    try std.testing.expectEqual(@as(u64, 9), answer.correlation_id);
+    try std.testing.expect(answer.session_id != 0);
+    // The answer carries the id the record minted, and the session exists.
+    try std.testing.expect(fx.set.sessions.get(answer.session_id) != null);
+    try std.testing.expect(fx.logic.logs[0].status.tail > tail_before);
+    // The answer is where the session's liveness clock starts and its flush
+    // window closes.
+    try std.testing.expect(fx.set.sessions.get(answer.session_id).?.wheel_idx != state.Session.no_wheel_handle);
+    try std.testing.expectEqual(state.Session.State.ExpectOp, fx.set.sessions.get(answer.session_id).?.state);
+    try std.testing.expectEqual(@as(usize, 0), pool.pending_ops_len);
+}
+
+test "a zero repeat timeout is a bad argument and writes no record" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    try fx.install(1, null);
+    const session_id = try createSession(&fx, deadline, "");
+    const tail_before = fx.logic.logs[0].status.tail;
+
+    try sendOp(&fx, .repeat, .{ .repeat = .{ .session_id = session_id, .timeout_secs = 0 } });
+    driveIndex(&fx, deadline);
+    const answer = try readOp(&fx, deadline);
+
+    try std.testing.expectEqual(client_protocol.Op.commit_repeat, answer.op);
+    try std.testing.expectEqual(client_protocol.Code.bad_argument, answer.code.?);
+    // Nothing was written and the session stayed active.
+    try std.testing.expectEqual(@as(u64, tail_before), fx.logic.logs[0].status.tail);
+    try std.testing.expect(fx.set.sessions.get(session_id) != null);
+    try std.testing.expectEqual(@as(usize, 0), fx.set.replay_queue.count());
+}
+
+test "an op on a session that is not active is recorded and rejected" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+
+    fx.set.state = 40;
+    const outcome = try fx.ctrl.applyIndexOp(&fx.set, .{
+        .append = .{ .session_id = 40, .payload = "lost" },
+    });
+    try std.testing.expectEqual(client_protocol.Code.unknown_session, outcome.rejected);
+    try std.testing.expectEqual(@as(usize, 0), fx.set.sessions.count());
+
+    // The record path reads the same answer from the same bits: the record is
+    // written and the apply refuses it.
+    const seq = try fx.logic.onMutation(0, .{ .append = .{ .session_id = 40, .payload = "lost" } });
+    fx.logic.commitMutation(seq.slice(), 0);
+    try std.testing.expectEqual(@as(u64, 2), fx.logic.logs[0].status.tail);
+    try std.testing.expectEqual(@as(u128, 41), fx.set.state);
+    try std.testing.expectEqual(@as(usize, 0), fx.set.sessions.count());
+}
+
+test "a create with an unknown name is recorded and refused" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    try fx.install(0, null);
+    try sendOp(&fx, .create, .{ .create = .{
+        .correlation_id = 3,
+        .compensator = "ghost",
+        .payload = "x",
+    } });
+    driveIndex(&fx, deadline);
+    const answer = try readOp(&fx, deadline);
+
+    try std.testing.expectEqual(client_protocol.Op.commit_create, answer.op);
+    try std.testing.expectEqual(client_protocol.Code.unknown_compensator, answer.code.?);
+    try std.testing.expectEqual(@as(u64, 3), answer.correlation_id);
+    try std.testing.expectEqual(@as(u128, 0), answer.session_id);
+    try std.testing.expectEqual(@as(usize, 0), fx.set.sessions.count());
+    // The name was not checked while planning: the record is on the log.
+    try std.testing.expectEqual(@as(u64, 2), fx.logic.logs[0].status.tail);
+}
+
+test "a session id of another index is foreign" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    try fx.install(1, null);
+    const session_id = try createSession(&fx, deadline, "here");
+    const tail_before = fx.logic.logs[0].status.tail;
+
+    // The same slice, stamped with another index's number.
+    const foreign = (@as(u128, 2) << 104) | session_id;
+    try std.testing.expectEqual(@as(u16, 2), state.indexIdOf(foreign));
+
+    // The apply refuses the same id with the same code.
+    const applied = try fx.ctrl.applyIndexOp(&fx.set, .{
+        .append = .{ .session_id = foreign, .payload = "no" },
+    });
+    try std.testing.expectEqual(client_protocol.Code.foreign_index, applied.rejected);
+
+    try sendOp(&fx, .append, .{ .append = .{ .session_id = foreign, .payload = "no" } });
+    driveIndex(&fx, deadline);
+    const answer = try readOp(&fx, deadline);
+
+    try std.testing.expectEqual(client_protocol.Op.commit_append, answer.op);
+    try std.testing.expectEqual(client_protocol.Code.foreign_index, answer.code.?);
+    try std.testing.expectEqual(@as(u64, tail_before), fx.logic.logs[0].status.tail);
+    // The foreign id named no local session and changed nothing.
+    try std.testing.expect(fx.set.sessions.get(session_id) != null);
+    try std.testing.expect(fx.set.sessions.get(foreign) == null);
+}
+
+test "an append past the session limit leaves the session unchanged" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    try fx.install(1, null);
+    fx.cfg.session_max_bytes = config.bytes(8);
+    const session_id = try createSession(&fx, deadline, "abcd");
+    const session = fx.set.sessions.get(session_id).?;
+    const stored = session.data.data.len;
+    const tail_before = fx.logic.logs[0].status.tail;
+
+    try sendOp(&fx, .append, .{ .append = .{ .session_id = session_id, .payload = "0123456789" } });
+    driveIndex(&fx, deadline);
+    const answer = try readOp(&fx, deadline);
+
+    try std.testing.expectEqual(client_protocol.Op.commit_append, answer.op);
+    try std.testing.expectEqual(client_protocol.Code.session_too_large, answer.code.?);
+    try std.testing.expectEqual(@as(u64, tail_before), fx.logic.logs[0].status.tail);
+    try std.testing.expectEqual(stored, session.data.data.len);
+}
+
+test "a second op on the same session is backpressured and writes nothing" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    try fx.install(1, null);
+    const session_id = try createSession(&fx, deadline, "a");
+    const session = fx.set.sessions.get(session_id).?;
+
+    // The first operation is still in flight: the record is not applied yet.
+    session.state = .ExpectConsensus;
+    const tail_before = fx.logic.logs[0].status.tail;
+
+    try sendOp(&fx, .append, .{ .append = .{ .session_id = session_id, .payload = "b" } });
+    driveIndex(&fx, deadline);
+    const answer = try readOp(&fx, deadline);
+
+    try std.testing.expectEqual(client_protocol.Op.commit_append, answer.op);
+    try std.testing.expectEqual(client_protocol.Code.backpressured, answer.code.?);
+    try std.testing.expectEqual(@as(u64, tail_before), fx.logic.logs[0].status.tail);
+    try std.testing.expectEqual(state.Session.State.ExpectConsensus, session.state);
+}
+
+test "a pulse resets the session timer and keeps its state" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    try fx.install(1, null);
+    const session_id = try createSession(&fx, deadline, "a");
+    const session = fx.set.sessions.get(session_id).?;
+
+    session.last_active_ns = 1;
+    session.state = .ExpectConsensus;
+
+    try sendOp(&fx, .pulse, .{ .pulse = .{ .session_id = session_id } });
+    driveIndex(&fx, deadline);
+    const answer = try readOp(&fx, deadline);
+
+    try std.testing.expectEqual(client_protocol.Op.commit_pulse, answer.op);
+    try std.testing.expectEqual(@as(?client_protocol.Code, null), answer.code);
+    try std.testing.expect(session.last_active_ns > 1);
+    try std.testing.expect(session.wheel_idx != state.Session.no_wheel_handle);
+    // Liveness only: the in-flight operation stays in flight.
+    try std.testing.expectEqual(state.Session.State.ExpectConsensus, session.state);
+    try std.testing.expect(fx.set.sessions.get(session_id) != null);
+}
+
+test "a dropped session is parked only by the pulse expiry" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    try fx.install(1, null);
+    const session_id = try createSession(&fx, deadline, "abandoned");
+    const session = fx.set.sessions.get(session_id).?;
+    // The client went away long before this tick.
+    session.last_active_ns = 1;
+
+    // The wheel matures the stripe one full turn after the session joined it.
+    var i: usize = 0;
+    while (i < 8) : (i += 1) tickSessionWheel(&fx.frame, zigring.monotonicNs());
+
+    try std.testing.expectEqual(@as(usize, 0), fx.set.sessions.count());
+    try std.testing.expectEqual(@as(usize, 1), fx.set.replay_queue.count());
+
+    // A second pass finds nothing more to park.
+    i = 0;
+    while (i < 8) : (i += 1) tickSessionWheel(&fx.frame, zigring.monotonicNs());
+    try std.testing.expectEqual(@as(usize, 1), fx.set.replay_queue.count());
+}
+
+test "a closed connection parks nothing and scans nothing" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    try fx.install(1, null);
+    const session_id = try createSession(&fx, deadline, "kept");
+    const session = fx.set.sessions.get(session_id).?;
+    const handle_before = session.wheel_idx;
+    const tail_before = fx.logic.logs[0].status.tail;
+
+    try sendOp(&fx, .close_conn, .close_conn);
+    driveIndex(&fx, deadline);
+
+    // The session survives the connection: it is parked by its pulse, not by
+    // the close, and no scan touched the queue.
+    try std.testing.expect(fx.set.sessions.get(session_id) != null);
+    try std.testing.expectEqual(@as(usize, 0), fx.set.replay_queue.count());
+    try std.testing.expectEqual(handle_before, session.wheel_idx);
+    try std.testing.expectEqual(@as(u64, tail_before), fx.logic.logs[0].status.tail);
+}
+
+test "a repeat parks the session at the deadline its record carries" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    try fx.install(1, null);
+    const session_id = try createSession(&fx, deadline, "repeat me");
+
+    const before = resources.nowRealtimeNs();
+    try sendOp(&fx, .repeat, .{ .repeat = .{ .session_id = session_id, .timeout_secs = 60 } });
+    driveIndex(&fx, deadline);
+    const answer = try readOp(&fx, deadline);
+    const after = resources.nowRealtimeNs();
+
+    try std.testing.expectEqual(client_protocol.Op.commit_repeat, answer.op);
+    try std.testing.expectEqual(@as(?client_protocol.Code, null), answer.code);
+    try std.testing.expectEqual(@as(usize, 0), fx.set.sessions.count());
+    try std.testing.expectEqual(@as(usize, 1), fx.set.replay_queue.count());
+
+    // The due time is the author's now plus the client's interval: it is in
+    // the record, so every replica parks into the same order.
+    const due = (try fx.set.replay_queue.peekRetryTime()).?;
+    try std.testing.expect(due >= before + 60 * std.time.ns_per_s);
+    try std.testing.expect(due <= after + 60 * std.time.ns_per_s);
+}
+
+test "the head frame carries the original id and the repeats" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    try fx.install(1, null);
+    const session_id = try createSession(&fx, deadline, "one");
+    try compensateQueued(&fx, session_id, 1000);
+
+    driveIndex(&fx, deadline);
+    const head = try readDelivery(&fx, 0, deadline);
+
+    // The compensator is told which session it is really compensating and how
+    // many generations it has behind it, not the id the compensation minted.
+    try std.testing.expectEqual(@as(u128, 1000), head.session_id);
+    const meta = head.head orelse return error.ExpectedHead;
+    try std.testing.expectEqual(session_id, meta.original_id);
+    try std.testing.expectEqual(@as(u64, 0), meta.repeats);
+    try std.testing.expect(head.final);
+}
+
+test "the payload is the stored bytes, chunk prefixes included" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    try fx.install(1, null);
+    const session_id = try createSession(&fx, deadline, "ab");
+    try sendOp(&fx, .append, .{ .append = .{ .session_id = session_id, .payload = "cde" } });
+    driveIndex(&fx, deadline);
+    const appended = try readOp(&fx, deadline);
+    try std.testing.expectEqual(client_protocol.Op.commit_append, appended.op);
+
+    try compensateQueued(&fx, session_id, 1000);
+    driveIndex(&fx, deadline);
+    const head = try readDelivery(&fx, 0, deadline);
+
+    // The chunks travel as they are stored: each prefixed by its own length, so
+    // the compensator can check its data.
+    const stored = [_]u8{ 2, 'a', 'b', 3, 'c', 'd', 'e' };
+    try std.testing.expectEqualSlices(u8, &stored, head.payloadBytes());
+}
+
+/// Creates a session of `name` whose stored bytes need more than one delivery
+/// frame: a create and `appends` appends of `chunk` bytes each.
+fn growSession(fx: *ClientFixture, name: []const u8, chunk: []const u8, appends: usize, deadline_ns: u64) !u128 {
+    const session_id = try createNamed(fx, name, chunk, deadline_ns);
+    var i: usize = 0;
+    while (i < appends) : (i += 1) {
+        try sendOp(fx, .append, .{ .append = .{ .session_id = session_id, .payload = chunk } });
+        driveIndex(fx, deadline_ns);
+        const answer = try readOp(fx, deadline_ns);
+        try std.testing.expectEqual(client_protocol.Op.commit_append, answer.op);
+    }
+    return session_id;
+}
+
+/// Drives the index until the delivery attempt of `session_id` leaves the pool,
+/// or the deadline passes. A completion the kernel has not delivered yet is a
+/// reason to keep the loop turning, not a verdict.
+fn driveUntilGone(fx: *ClientFixture, session_id: u128, deadline_ns: u64) !void {
+    while (zigring.monotonicNs() < deadline_ns) {
+        if (fx.frame.pool.?.findDelivery(session_id) == null) return;
+        while (fx.ctrl.rings[1].ring.popCQE()) |cqe| stepCQE(&fx.frame, cqe);
+        drainClientConns(&fx.frame);
+        std.atomic.spinLoopHint();
+    }
+    if (fx.frame.pool.?.findDelivery(session_id) == null) return;
+    return error.DeliveryStillRiding;
+}
+
+/// Drives the index until the session is no longer active, or the deadline
+/// passes: the applied `park` or `close` the caller waits for is what ends it.
+fn driveUntilInactive(fx: *ClientFixture, session_id: u128, deadline_ns: u64) !void {
+    while (zigring.monotonicNs() < deadline_ns) {
+        if (fx.set.sessions.get(session_id) == null) return;
+        while (fx.ctrl.rings[1].ring.popCQE()) |cqe| stepCQE(&fx.frame, cqe);
+        drainClientConns(&fx.frame);
+        std.atomic.spinLoopHint();
+    }
+    if (fx.set.sessions.get(session_id) == null) return;
+    return error.SessionStillActive;
+}
+
+fn sendAck(fx: *ClientFixture, session_id: u128, seq_id: u64) !void {
+    try sendAckOn(fx, 0, session_id, seq_id);
+}
+
+fn sendAckOn(fx: *ClientFixture, peer_idx: usize, session_id: u128, seq_id: u64) !void {
+    try sendOpOn(fx, peer_idx, .commit_compensation_delivery, .{ .commit_compensation_delivery = .{
+        .session_id = session_id,
+        .seq_id = seq_id,
+    } });
+}
+
+/// Ages the queue head: its due time lies in the past, as it does once the
+/// deadline has passed. The blob is moved, not decoded and not re-encoded.
+fn ageQueueHead(queue: *replay_queue.ReplayQueue) !void {
+    const blob = (try queue.pop()) orelse return error.EmptyQueue;
+    defer queue.allocator.free(blob);
+    std.mem.writeInt(u64, blob[replay_queue.RETRY_TIME_OFF..][0..8], 1, .little);
+    try queue.push(blob);
+}
+
+test "an ack of zero confirms the head" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.initWith(testConfigLongAck(dir));
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    const chunk = try std.testing.allocator.alloc(u8, 3000);
+    defer std.testing.allocator.free(chunk);
+    @memset(chunk, 'a');
+
+    try fx.install(1, null);
+    const session_id = try growSession(&fx, "marker", chunk, 1, deadline);
+    try compensateQueued(&fx, session_id, 1000);
+
+    driveIndex(&fx, deadline);
+    const head = try readDelivery(&fx, 0, deadline);
+    try std.testing.expect(head.head != null);
+    try std.testing.expect(!head.final);
+
+    // The head is acknowledged before the first continuation leaves, so the
+    // attempt waits with nothing confirmed.
+    const delivery = fx.frame.pool.?.findDelivery(1000) orelse return error.MissingDelivery;
+    try std.testing.expectEqual(@as(?u64, null), delivery.confirmed);
+    try std.testing.expectEqual(@as(u64, 0), delivery.sent);
+
+    try sendAck(&fx, 1000, 0);
+    driveIndex(&fx, deadline);
+    const next = try readDelivery(&fx, 0, deadline);
+    try std.testing.expectEqual(@as(u64, 1), next.seq_id);
+    try std.testing.expect(next.final);
+}
+
+test "acks are cumulative and a stale ack is ignored" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.initWith(testConfigLongAck(dir));
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    const chunk = try std.testing.allocator.alloc(u8, 3000);
+    defer std.testing.allocator.free(chunk);
+    @memset(chunk, 'a');
+
+    try fx.install(1, null);
+    const session_id = try growSession(&fx, "marker", chunk, 2, deadline);
+    try compensateQueued(&fx, session_id, 1000);
+
+    driveIndex(&fx, deadline);
+    _ = try readDelivery(&fx, 0, deadline);
+
+    // The head's confirmation opens the pipeline: both continuations go out
+    // without waiting for their own acknowledgements.
+    try sendAck(&fx, 1000, 0);
+    driveIndex(&fx, deadline);
+    _ = try readDelivery(&fx, 0, deadline);
+    _ = try readDelivery(&fx, 0, deadline);
+
+    // One ack of the second continuation closes the head and the first too.
+    try sendAck(&fx, 1000, 2);
+    try driveUntilGone(&fx, 1000, deadline);
+    try std.testing.expect(fx.set.sessions.get(1000) != null);
+
+    // A late repetition of an older value changes nothing: the attempt is over
+    // and the session waits for its client.
+    try sendAck(&fx, 1000, 0);
+    driveIndex(&fx, deadline);
+    try std.testing.expect(fx.set.sessions.get(1000) != null);
+}
+
+test "a lost frame is resent from the last confirmed sequence" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.initWith(testConfigLongAck(dir));
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    const chunk = try std.testing.allocator.alloc(u8, 3000);
+    defer std.testing.allocator.free(chunk);
+    @memset(chunk, 'a');
+
+    try fx.install(1, null);
+    const session_id = try growSession(&fx, "marker", chunk, 2, deadline);
+    try compensateQueued(&fx, session_id, 1000);
+
+    driveIndex(&fx, deadline);
+    _ = try readDelivery(&fx, 0, deadline);
+    try sendAck(&fx, 1000, 0);
+    driveIndex(&fx, deadline);
+    _ = try readDelivery(&fx, 0, deadline);
+    _ = try readDelivery(&fx, 0, deadline);
+
+    // The acknowledgement of the first continuation never arrives: the frame is
+    // owed again, and the resend starts at the last confirmed sequence.
+    const delivery = fx.frame.pool.?.findDelivery(1000) orelse return error.MissingDelivery;
+    try std.testing.expectEqual(@as(?u64, 0), delivery.confirmed);
+    delivery.ack_due_ns = 1;
+
+    driveIndex(&fx, deadline);
+    const resent = try readDelivery(&fx, 0, deadline);
+    try std.testing.expectEqual(@as(u64, 1), resent.seq_id);
+    try std.testing.expectEqual(@as(u8, 1), delivery.retransmits);
+}
+
+/// Writes one acknowledgement that carries a refusal.
+fn sendAckError(fx: *ClientFixture, session_id: u128, seq_id: u64, code: client_protocol.Code) !void {
+    try sendOp(fx, .commit_compensation_delivery, .{ .commit_compensation_delivery = .{
+        .session_id = session_id,
+        .seq_id = seq_id,
+        .err = .{ .code = @backingInt(code), .desc = @tagName(code) },
+    } });
+}
+
+test "a commit error parks the session and counts one failed attempt" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    try fx.install(1, null);
+    const session_id = try createSession(&fx, deadline, "failing");
+    try compensateQueued(&fx, session_id, 1000);
+
+    driveIndex(&fx, deadline);
+    _ = try readDelivery(&fx, 0, deadline);
+
+    // A refusal in the acknowledgement is a broken attempt, not a reason to
+    // resend forever: the session parks with one more retry behind it.
+    try sendAckError(&fx, 1000, 0, .internal);
+    try driveUntilInactive(&fx, 1000, deadline);
+
+    try std.testing.expect(fx.frame.pool.?.findDelivery(1000) == null);
+    try std.testing.expectEqual(@as(usize, 0), fx.set.sessions.count());
+    try std.testing.expectEqual(@as(usize, 1), fx.set.replay_queue.count());
+
+    const blob = (try fx.set.replay_queue.peek()).?;
+    try std.testing.expectEqual(@as(u32, 1), try replay_queue.retryCountOf(blob));
+}
+
+test "the attempt limit closes the session terminally" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var cfg = testConfig(dir, 1, 0, .{});
+    cfg.compensation_max_attempts = 1;
+
+    var fx: ClientFixture = undefined;
+    try fx.initWith(cfg);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    try fx.install(1, null);
+    const session_id = try createSession(&fx, deadline, "doomed");
+    try compensateQueued(&fx, session_id, 1000);
+
+    driveIndex(&fx, deadline);
+    _ = try readDelivery(&fx, 0, deadline);
+    try sendAckError(&fx, 1000, 0, .internal);
+    try driveUntilInactive(&fx, 1000, deadline);
+
+    // The budget is one failed delivery: it is spent, so the session leaves with
+    // its chunks instead of going back to the queue.
+    try std.testing.expectEqual(@as(usize, 0), fx.set.sessions.count());
+    try std.testing.expectEqual(@as(usize, 0), fx.set.replay_queue.count());
+}
+
+/// A connection of `compensator_id` that reports itself overloaded.
+fn installRedConn(fx: *ClientFixture, compensator_id: u16) !void {
+    try fx.install(compensator_id, null);
+    const pool = fx.frame.pool.?;
+    for (pool.conns) |*conn| {
+        if (!conn.live or conn.compensator_id != compensator_id) continue;
+        conn.metrics.force = .red;
+        conn.busy_ns = zigring.monotonicNs();
+    }
+}
+
+test "respect_red parks without delivering, ignore_red delivers to a red link" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    const policy = config.Compensators.Policy{
+        .yellow = .{ .cpu = 0.5, .io = 0.5, .mem = 0.5 },
+        .red = .{ .cpu = 0.7, .io = 0.7, .mem = 0.7 },
+    };
+    var cfg = testConfig(dir, 1, 0, .{});
+    cfg.compensators = .{ .entries = &.{
+        .{
+            .name = "loose",
+            .conns = &.{.{ .host = "10.0.0.2", .port = 20302 }},
+            .policy = policy,
+            .backpressure = .ignore_red,
+        },
+        .{
+            .name = "strict",
+            .conns = &.{.{ .host = "10.0.0.1", .port = 20301 }},
+            .policy = policy,
+            .backpressure = .respect_red,
+        },
+    } };
+
+    var fx: ClientFixture = undefined;
+    try fx.initWith(cfg);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    // `loose` is the first name of the alphabet, so its id is one.
+    try installRedConn(&fx, 1);
+    try installRedConn(&fx, 2);
+
+    const loose = try createNamed(&fx, "loose", "ok", deadline);
+    const strict = try createNamed(&fx, "strict", "no", deadline);
+    try compensateQueued(&fx, loose, 1000);
+    try compensateQueued(&fx, strict, 2000);
+
+    try driveUntilInactive(&fx, 2000, deadline);
+
+    // The strict name refuses to deliver to a red connection: the session goes
+    // back to the queue without a bump, because no attempt had begun.
+    try std.testing.expect(fx.frame.pool.?.findDelivery(2000) == null);
+    try std.testing.expect(fx.set.sessions.get(2000) == null);
+    try std.testing.expectEqual(@as(usize, 1), fx.set.replay_queue.count());
+    const parked = (try fx.set.replay_queue.peek()).?;
+    try std.testing.expectEqual(@as(u32, 0), try replay_queue.retryCountOf(parked));
+
+    // The loose name takes the red connection anyway, and its session stays
+    // where it is, so only the strict one is in the queue.
+    const head = try readDelivery(&fx, 0, deadline);
+    try std.testing.expectEqual(@as(u128, 1000), head.session_id);
+    try std.testing.expect(fx.set.sessions.get(1000) != null);
+}
+
+test "two deliveries on one connection interleave and stay separate" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.initWith(testConfigLongAck(dir));
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    const chunk = try std.testing.allocator.alloc(u8, 3000);
+    defer std.testing.allocator.free(chunk);
+    @memset(chunk, 'a');
+
+    try fx.install(1, null);
+    const first = try growSession(&fx, "marker", chunk, 2, deadline);
+    const second = try growSession(&fx, "marker", chunk, 2, deadline);
+    try compensateQueued(&fx, first, 1000);
+    try compensateQueued(&fx, second, 2000);
+
+    // Both heads ride the one connection the name has.
+    driveIndex(&fx, deadline);
+    const head_a = try readDelivery(&fx, 0, deadline);
+    const head_b = try readDelivery(&fx, 0, deadline);
+    try std.testing.expect(head_a.head != null and head_b.head != null);
+    try std.testing.expect(head_a.session_id != head_b.session_id);
+
+    try sendAck(&fx, 1000, 0);
+    try sendAck(&fx, 2000, 0);
+    driveIndex(&fx, deadline);
+
+    // Two continuations per session, interleaved on the wire. Each session keeps
+    // its own sequence, so the order the frames share means nothing.
+    var seq_a: [2]u64 = undefined;
+    var seq_b: [2]u64 = undefined;
+    var seen_a: usize = 0;
+    var seen_b: usize = 0;
+    var frames: usize = 0;
+    while (seen_a < seq_a.len or seen_b < seq_b.len) : (frames += 1) {
+        if (frames == 16) return error.TooManyDeliveryFrames;
+        const frame = try readDelivery(&fx, 0, deadline);
+        if (frame.session_id == 1000) {
+            seq_a[seen_a] = frame.seq_id;
+            seen_a += 1;
+        } else {
+            seq_b[seen_b] = frame.seq_id;
+            seen_b += 1;
+        }
+    }
+    try std.testing.expectEqualSlices(u64, &.{ 1, 2 }, &seq_a);
+    try std.testing.expectEqualSlices(u64, &.{ 1, 2 }, &seq_b);
+
+    // Each acknowledgement settles its own session only.
+    try sendAck(&fx, 1000, 2);
+    try driveUntilGone(&fx, 1000, deadline);
+    try std.testing.expect(fx.frame.pool.?.findDelivery(2000) != null);
+
+    try sendAck(&fx, 2000, 2);
+    try driveUntilGone(&fx, 2000, deadline);
+    try std.testing.expect(fx.set.sessions.get(1000) != null);
+    try std.testing.expect(fx.set.sessions.get(2000) != null);
+}
+
+test "a session that lost its client is delivered after its pulse expires" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    // The client writes one session and then its connection dies. The break
+    // itself parks nothing: the session stays active with its bytes.
+    try fx.install(1, null);
+    const session_id = try createSession(&fx, deadline, "ab");
+    try sendOp(&fx, .append, .{ .append = .{ .session_id = session_id, .payload = "cde" } });
+    driveIndex(&fx, deadline);
+    const appended = try readOp(&fx, deadline);
+    try std.testing.expectEqual(client_protocol.Op.commit_append, appended.op);
+
+    try sendOp(&fx, .close_conn, .close_conn);
+    driveIndex(&fx, deadline);
+    try std.testing.expect(fx.set.sessions.get(session_id) != null);
+    try std.testing.expectEqual(@as(usize, 0), fx.set.replay_queue.count());
+
+    // The pulse runs out one full turn of the wheel later and the session
+    // parks with the author's due time.
+    fx.set.sessions.get(session_id).?.last_active_ns = 1;
+    var i: usize = 0;
+    while (i < 8) : (i += 1) tickSessionWheel(&fx.frame, zigring.monotonicNs());
+    try std.testing.expectEqual(@as(usize, 0), fx.set.sessions.count());
+    try std.testing.expectEqual(@as(usize, 1), fx.set.replay_queue.count());
+
+    // The parked flush waits for its due time; here it has already passed.
+    try ageQueueHead(&fx.set.replay_queue);
+
+    // A replacement connection of the same name is what the ticker finds: the
+    // tick plans one compensation and the machine delivers the stored bytes.
+    try fx.install(1, null);
+    onWheelTick(&fx.frame);
+    driveIndex(&fx, deadline);
+
+    const head = try readDelivery(&fx, 1, deadline);
+    const meta = head.head orelse return error.ExpectedHead;
+    try std.testing.expectEqual(session_id, meta.original_id);
+    try std.testing.expect(head.session_id != session_id);
+    const stored = [_]u8{ 2, 'a', 'b', 3, 'c', 'd', 'e' };
+    try std.testing.expectEqualSlices(u8, &stored, head.payloadBytes());
+
+    // The compensation is a live session of its own until it is confirmed, and
+    // the queue stays empty throughout.
+    try sendAckOn(&fx, 1, head.session_id, 0);
+    try driveUntilGone(&fx, head.session_id, deadline);
+    try std.testing.expect(fx.set.sessions.get(head.session_id) != null);
+    try std.testing.expectEqual(@as(usize, 0), fx.set.replay_queue.count());
+}
+
+test "a parked session is delivered after the index restarts" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    try fx.install(1, null);
+    const session_id = try createSession(&fx, deadline, "persisted");
+    try sendOp(&fx, .repeat, .{ .repeat = .{ .session_id = session_id, .timeout_secs = 60 } });
+    driveIndex(&fx, deadline);
+    const answer = try readOp(&fx, deadline);
+    try std.testing.expectEqual(client_protocol.Op.commit_repeat, answer.op);
+    try std.testing.expectEqual(@as(usize, 1), fx.set.replay_queue.count());
+    const due = (try fx.set.replay_queue.peekRetryTime()).?;
+
+    // The restart: the durable dump keeps the queue and the due time in it, and
+    // a fresh log and driver start from nothing else.
+    var dump: std.ArrayList(u8) = .empty;
+    defer dump.deinit(std.testing.allocator);
+    try fx.ctrl.dumpIndexState(&fx.set, &.{}, &dump);
+
+    var loaded = try fx.ctrl.loadIndexState(dump.items);
+    defer fx.ctrl.deinitLoadedIndex(&loaded);
+    var cold = try fx.ctrl.initConsensus(1, fx.cfg.ring_ops_exponent);
+    defer fx.ctrl.deinitConsensus(&cold);
+    var cold_ptrs = [1]*state.IndexState{&loaded.st};
+    var cold_logic = consensus_driver.IndexLogic.init(&fx.ctrl, &cold, &cold_ptrs, 0);
+
+    const slice = @as([*]state.IndexState, @ptrCast(&loaded.st))[0..1];
+    var frame = testFrame(&fx.ctrl, 1, fx.logger, slice);
+    frame.logic = &cold_logic;
+    frame.pool = fx.frame.pool.?;
+
+    // The restored head still carries its own due time, so it orders the same
+    // way it did before the restart. The restart itself outlasted that time.
+    try std.testing.expectEqual(due, (try loaded.st.replay_queue.peekRetryTime()).?);
+    try ageQueueHead(&loaded.st.replay_queue);
+
+    onWheelTick(&frame);
+    driveFrame(&frame, deadline);
+
+    const head = try readDelivery(&fx, 0, deadline);
+    const meta = head.head orelse return error.ExpectedHead;
+    try std.testing.expectEqual(session_id, meta.original_id);
+    try std.testing.expectEqualSlices(u8, &.{ 9, 'p', 'e', 'r', 's', 'i', 's', 't', 'e', 'd' }, head.payloadBytes());
+    try std.testing.expectEqual(@as(usize, 0), loaded.st.replay_queue.count());
+
+    try sendAck(&fx, head.session_id, 0);
+    driveFrame(&frame, deadline);
+    try std.testing.expect(loaded.st.sessions.get(head.session_id) != null);
 }

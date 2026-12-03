@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const verztable = @import("verztable");
+const binary = @import("binary.zig");
 const replay_queue = @import("replay_queue.zig");
 const order_list = @import("order_list.zig");
 
@@ -21,12 +22,50 @@ pub const OrderList = order_list.OrderList;
 /// loader rejects any other value with `error.UnsupportedVersion`.
 pub const SNAPSHOT_VERSION: u16 = 1;
 
-/// One configured compensator endpoint: the `compensators = fixed {...}` block
-/// of the config, resolved once at startup. Key names are immutable once
-/// created, a hard requirement of the source design.
-pub const CompensatorEndpoint = struct {
-    bind: []const u8,
+/// The largest number of declared compensators.
+pub const MAX_COMPENSATORS: usize = 1024;
+
+/// The largest compensator name, in bytes.
+pub const MAX_COMPENSATOR_NAME: usize = 255;
+
+/// The largest number of `conns` addresses under one name; it bounds
+/// `addr_idx: u8`.
+pub const MAX_COMPENSATOR_ADDRS: usize = 255;
+
+/// One `"host:port"` address of a compensator service, as the config spells
+/// it. `host` is the text `pushConnectIp4` takes.
+pub const NetworkAddr = struct {
+    host: []const u8,
     port: u16,
+};
+
+/// The `Busy` levels at which a name is considered yellow or red.
+pub const Thresholds = struct {
+    cpu: f32,
+    io: f32,
+    mem: f32,
+};
+
+/// What a red name does to new sessions: refuse them or take them anyway.
+pub const Backpressure = enum {
+    respect_red,
+    ignore_red,
+};
+
+/// One configured compensator: the `compensators = fixed {...}` block of the
+/// config, resolved once at startup. Key names are immutable once created, a
+/// hard requirement of the source design.
+///
+/// `id` is the name's position in alphabetical order, `1..N`; `0` means "no
+/// name". The config does not carry it, and every host derives the same value
+/// from the same document.
+pub const CompensatorEndpoint = struct {
+    name: []const u8,
+    id: u16,
+    addrs: []const NetworkAddr,
+    yellow: Thresholds,
+    red: Thresholds,
+    backpressure: Backpressure,
 };
 
 /// The compensator registry's shape; the instance lives on the
@@ -38,6 +77,36 @@ pub const CompensatorMap = verztable.HashMapWithFns(
     eqlCompensatorName,
 );
 
+/// The registry digest: SHA-256 over the canonical dense form of the
+/// topology. `endpoints` must be in ascending name order (that is, in `id`
+/// order).
+///
+/// For every name: `uvarint(len(name)) || name || uvarint(len(addrs))`, then
+/// for every address in the declared order `uvarint(len(host)) || host ||
+/// u16(port)` little-endian. The address order is the `addr_idx`, so it takes
+/// part; `policy` and `backpressure` do not.
+pub fn digestCompensators(endpoints: []const CompensatorEndpoint) [32]u8 {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var scratch: [10]u8 = undefined;
+
+    for (endpoints) |endpoint| {
+        hasher.update(scratch[0 .. binary.putUvarint(&scratch, endpoint.name.len) catch unreachable]);
+        hasher.update(endpoint.name);
+        hasher.update(scratch[0 .. binary.putUvarint(&scratch, endpoint.addrs.len) catch unreachable]);
+        for (endpoint.addrs) |addr| {
+            hasher.update(scratch[0 .. binary.putUvarint(&scratch, addr.host.len) catch unreachable]);
+            hasher.update(addr.host);
+            var port: [2]u8 = undefined;
+            std.mem.writeInt(u16, &port, addr.port, .little);
+            hasher.update(&port);
+        }
+    }
+
+    var out: [32]u8 = undefined;
+    hasher.final(&out);
+    return out;
+}
+
 /// The operations that reach the state. `docs/consensus.md` is outdated and
 /// not consulted; this is the state between two consensus ops, and the op
 /// stream of the future consensus driver dispatches into these tags.
@@ -46,7 +115,14 @@ pub const Op = union(enum) {
     append: struct { session_id: u128, payload: []const u8 },
     overwrite: struct { session_id: u128, payload: []const u8 },
     close: struct { session_id: u128 },
-    restart_in: struct { session_id: u128, seconds: u32 },
+    /// The due time is absolute, in `CLOCK_REALTIME` nanoseconds, and comes
+    /// from the record's author. Applying it never reads the clock, so two
+    /// replicas keep the same queue order.
+    restart_at: struct { session_id: u128, retry_time: u64 },
+    /// A pulse expiry or a failed delivery. `bump` says whether the delivery
+    /// attempt had started, which only the author knows; it raises
+    /// `retry_count` by one.
+    park: struct { session_id: u128, retry_time: u64, bump: bool },
 };
 
 /// The capacity holder for a session's payload. Content is
@@ -78,15 +154,18 @@ pub const SessionData = struct {
     /// change:
     ///
     ///     compensators = fixed {
-    ///         marker = bind { bind = "10.0.0.1", port = 20301 }
-    ///         viper  = bind { bind = "10.0.0.2", port = 20301 }
-    ///         hermes = bind { bind = "10.0.0.10", port = 20301 }
+    ///         marker = {
+    ///             conns = fixed { "10.0.0.1:20301" }
+    ///             policy = {
+    ///                 yellow = { cpu = 0.5 mem = 0.5 io = 0.5 }
+    ///                 red = { cpu = 0.7 mem = 0.7 io = 0.7 }
+    ///             }
+    ///         }
     ///     }
     ///
-    /// Mind the cloud-native extensions: besides `bind` there will be `dns`,
-    /// `grpc` (xDS, etcd), and eventually the compensators block becomes a
-    /// runtime resolver of compensator endpoints. The session owns its copy of
-    /// the name; the codec makes the session self-contained.
+    /// The table is static; a runtime resolver of compensator endpoints would
+    /// be a later extension. The session owns its copy of the name; the codec
+    /// makes the session self-contained.
     compensator: []const u8,
 
     /// Count of compensation attempts. 0 for new sessions. A failed
@@ -108,6 +187,11 @@ pub const SessionData = struct {
 pub const Session = struct {
     const Self = @This();
 
+    /// The `wheel_idx` of a session the pulse wheel does not hold. A real
+    /// handle may legitimately encode to zero, so the resting value is a
+    /// sentinel instead of zero.
+    pub const no_wheel_handle: u64 = std.math.maxInt(u64);
+
     pub const State = enum(u32) {
         ExpectOp,
         ExpectConsensus,
@@ -122,10 +206,18 @@ pub const Session = struct {
     upgrade_idx: u128,
     /// Current identifier in the timing wheel. Must be changed after a
     /// successful mutation or pulse.
-    wheel_idx: u64,
+    wheel_idx: u64 = no_wheel_handle,
     state: State,
     /// Slot in the data set's order list; 0 is "not in the list".
     order_idx: u32 = 0,
+    /// The monotonic moment of the last frame that named this session. The
+    /// pulse wheel compares it when the session's stripe matures.
+    last_active_ns: u64 = 0,
+    /// Whether a compensation delivery of this session ever put its head frame
+    /// on the wire. Only the author knows it, so it cannot be derived from the
+    /// replicated state: an abandoned session bumps its retry count only when
+    /// the delivery had started (§6.4).
+    delivery_started: bool = false,
 
     /// The persisted part, exactly the four source fields. The payload lives
     /// at `data.data` (a `Buffer`); the rest of this struct never serializes.
@@ -153,6 +245,12 @@ pub inline fn epochOf(state_id: u128) u32 {
 /// within the current epoch.
 pub inline fn sliceOf(state_id: u128) u64 {
     return @truncate(state_id);
+}
+
+/// The `index_id: u16` field of a full state id: the index the id was minted
+/// on, and therefore the one whose log carries the session's records.
+pub inline fn indexIdOf(state_id: u128) u16 {
+    return @truncate((state_id >> 104) & 0xFFFF);
 }
 
 /// The same state id at index zero of `epoch`: the first slice of a new epoch
@@ -327,6 +425,10 @@ pub const LogOpTag = enum(u8) {
     capture_finish,
     nop,
     base,
+    /// Moves the archived head's due time; carries no session id.
+    delay = 13,
+    /// Parks an active session with the author's due time.
+    park = 14,
 
     pub fn mutatesState(self: LogOpTag) bool {
         return self != .nop and self != .base;
@@ -697,13 +799,62 @@ test "compensator registry hashes by name bytes" {
     var registry = CompensatorMap.init(std.testing.allocator);
     defer registry.deinit();
 
-    try registry.put("marker", .{ .bind = "10.0.0.1", .port = 20301 });
-    try registry.put("viper", .{ .bind = "10.0.0.2", .port = 20302 });
+    try registry.put("marker", .{
+        .name = "marker",
+        .id = 1,
+        .addrs = &.{.{ .host = "10.0.0.1", .port = 20301 }},
+        .yellow = .{ .cpu = 0.5, .io = 0.5, .mem = 0.5 },
+        .red = .{ .cpu = 0.7, .io = 0.7, .mem = 0.7 },
+        .backpressure = .respect_red,
+    });
+    try registry.put("viper", .{
+        .name = "viper",
+        .id = 2,
+        .addrs = &.{.{ .host = "10.0.0.2", .port = 20302 }},
+        .yellow = .{ .cpu = 0.5, .io = 0.5, .mem = 0.5 },
+        .red = .{ .cpu = 0.7, .io = 0.7, .mem = 0.7 },
+        .backpressure = .ignore_red,
+    });
 
     try std.testing.expect(registry.contains("marker"));
     try std.testing.expect(registry.contains("viper"));
     try std.testing.expect(!registry.contains("hermes"));
     try std.testing.expect(!registry.contains("Mark"));
+}
+
+test "the digest covers the topology and nothing else" {
+    const first = CompensatorEndpoint{
+        .name = "alpha",
+        .id = 1,
+        .addrs = &.{
+            .{ .host = "10.0.0.1", .port = 20301 },
+            .{ .host = "10.0.0.2", .port = 20301 },
+        },
+        .yellow = .{ .cpu = 0.5, .io = 0.5, .mem = 0.5 },
+        .red = .{ .cpu = 0.7, .io = 0.7, .mem = 0.7 },
+        .backpressure = .respect_red,
+    };
+    const base = digestCompensators(&.{first});
+
+    // Policy and backpressure shape no slot and no number.
+    var tuned = first;
+    tuned.yellow = .{ .cpu = 0.1, .io = 0.2, .mem = 0.3 };
+    tuned.backpressure = .ignore_red;
+    try std.testing.expectEqualSlices(u8, &base, &digestCompensators(&.{tuned}));
+
+    // The declared address order is the `addr_idx`, so it is part of the
+    // registry.
+    var reordered = first;
+    reordered.addrs = &.{
+        first.addrs[1],
+        first.addrs[0],
+    };
+    try std.testing.expect(!std.mem.eql(u8, &base, &digestCompensators(&.{reordered})));
+
+    // A different name is a different registry.
+    var renamed = first;
+    renamed.name = "beta";
+    try std.testing.expect(!std.mem.eql(u8, &base, &digestCompensators(&.{renamed})));
 }
 
 const ConsensusFixture = struct {
@@ -1009,6 +1160,7 @@ test "state ids split into host, index, epoch and slice fields" {
 
     try std.testing.expectEqual(@as(u32, 3), epochOf(id));
     try std.testing.expectEqual(@as(u64, 5), sliceOf(id));
+    try std.testing.expectEqual(@as(u16, 2), indexIdOf(id));
 
     const next = atEpochStart(id, 4);
     try std.testing.expectEqual(@as(u32, 4), epochOf(next));

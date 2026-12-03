@@ -10,23 +10,40 @@
 const std = @import("std");
 const binary = @import("binary.zig");
 const cluster_transport = @import("cluster_transport.zig");
+const replay_queue = @import("replay_queue.zig");
 const resources = @import("resources.zig");
 const state = @import("state.zig");
 
 pub const Envelope = cluster_transport.CommitEnvelope;
 
 /// One log record's operation. The tag lives in `state.LogOpTag`; this union
-/// gives each tag its fields.
+/// gives each tag its fields. Due times are absolute `CLOCK_REALTIME`
+/// nanoseconds: the author of the record computes them, so applying a record
+/// never reads the clock.
 pub const Create = struct { compensator: []const u8, payload: []const u8 };
 pub const Append = struct { session_id: u128, payload: []const u8 };
 pub const Overwrite = struct { session_id: u128, payload: []const u8 };
 pub const Close = struct { session_id: u128 };
-pub const Repeat = struct { session_id: u128, timeout_seconds: u32 };
+/// The client's `Repeat` carries relative `timeout_seconds`; the record the
+/// author writes carries the absolute due time it computed from them.
+pub const Repeat = struct { session_id: u128, retry_time: u64 };
 pub const Compensate = struct { new_id: u128, original_id: u128 };
 pub const Isolate = struct { host_id: u8, lost_host_state_id: u128 };
-pub const Capture = struct { lost_host_id: u8, host_id: u8, host_state_id: u128, n: u32 };
+pub const Capture = struct {
+    lost_host_id: u8,
+    host_id: u8,
+    host_state_id: u128,
+    n: u32,
+    retry_time: u64,
+};
 pub const CaptureCompensate = struct { lost_host_id: u8, host_id: u8, host_state_id: u128, n: u32 };
 pub const CaptureFinish = struct { lost_host_id: u8, host_id: u8, host_state_id: u128 };
+/// Moves the archived head's due time. No session id: the addressee is
+/// whatever sits at the queue's head when the record applies.
+pub const Delay = struct { retry_time: u64 };
+/// Parks one active session with the author's due time. `bump` raises
+/// `retry_count`: only a delivery attempt that had started says so.
+pub const Park = struct { session_id: u128, retry_time: u64, bump: bool };
 pub const Base = struct { frontier: []const u128 };
 
 pub const LogOp = union(enum) {
@@ -40,6 +57,8 @@ pub const LogOp = union(enum) {
     capture: Capture,
     capture_compensate: CaptureCompensate,
     capture_finish: CaptureFinish,
+    delay: Delay,
+    park: Park,
     nop: void,
     base: Base,
 };
@@ -56,14 +75,13 @@ pub fn tagOf(op: LogOp) state.LogOpTag {
         .capture => .capture,
         .capture_compensate => .capture_compensate,
         .capture_finish => .capture_finish,
+        .delay => .delay,
+        .park => .park,
         .nop => .nop,
         .base => .base,
     };
 }
 
-/// The two classes of a terminal slice's sessions: a live one may still take
-/// an operation, everything else is compensated. The class types the next
-/// chain command and nothing else.
 /// One WAL record a cold start replays: the full state index and the body
 /// exactly as `encodeLogBody` wrote it.
 pub const RecoveryRecord = struct {
@@ -109,27 +127,24 @@ fn tagOfRecord(body: []const u8) binary.Error!state.LogOpTag {
     return std.enums.fromInt(state.LogOpTag, body[0]) orelse error.CorruptInput;
 }
 
-pub const CaptureClass = enum { live, compensate };
-
-/// One chain command in the form the vote and apply paths consume.
+/// One chain command in the form the vote and apply paths consume. The
+/// command's source is where the sessions are stored, not their runtime
+/// state: `capture` takes the order list, `capture_compensate` takes the
+/// replay queue. `retry_time` is meaningful for `capture` only.
 pub const ChainCommand = struct {
-    kind: enum { capture, capture_compensate, capture_finish },
+    pub const Kind = enum { capture, capture_compensate, capture_finish };
+
+    kind: Kind,
     lost_host: u8,
     host_id: u8,
     host_state_id: u128,
     n: u32,
+    retry_time: u64 = 0,
 };
 
-/// The class of `session` in the terminal slice `terminal`. `null` means the
-/// session is not part of that slice.
-pub fn classify(session: *const state.Session, terminal: u128) ?CaptureClass {
-    if (terminal == 0) return null;
-    if (state.epochOf(session.id) != state.epochOf(terminal)) return null;
-    if (session.id > terminal) return null;
-    return if (session.state == .ExpectOp) .live else .compensate;
-}
-
-fn chainCommandOf(op: LogOp) ?ChainCommand {
+/// The chain-command form of a decoded record, or null for every other kind.
+/// The index's vote path uses the same mapping as the driver's apply path.
+pub fn chainCommandOf(op: LogOp) ?ChainCommand {
     return switch (op) {
         .capture => |v| .{
             .kind = .capture,
@@ -137,6 +152,7 @@ fn chainCommandOf(op: LogOp) ?ChainCommand {
             .host_id = v.host_id,
             .host_state_id = v.host_state_id,
             .n = v.n,
+            .retry_time = v.retry_time,
         },
         .capture_compensate => |v| .{
             .kind = .capture_compensate,
@@ -189,6 +205,8 @@ pub fn encodeLogBody(w: *binary.Writer, op: LogOp, envelope: ?Envelope) LogBodyE
         .capture => |v| try putLogCapture(&payload, v),
         .capture_compensate => |v| try putLogCaptureCompensate(&payload, v),
         .capture_finish => |v| try putLogCaptureFinish(&payload, v),
+        .delay => |v| try putLogDelay(&payload, v),
+        .park => |v| try putLogPark(&payload, v),
         .nop => {},
         .base => |v| try putLogBase(&payload, v),
     }
@@ -244,6 +262,8 @@ pub fn decodeLogBody(r: *binary.Reader, frontier_scratch: []u128) LogBodyError!D
         .capture => .{ .capture = try getLogCapture(&pr) },
         .capture_compensate => .{ .capture_compensate = try getLogCaptureCompensate(&pr) },
         .capture_finish => .{ .capture_finish = try getLogCaptureFinish(&pr) },
+        .delay => .{ .delay = try getLogDelay(&pr) },
+        .park => .{ .park = try getLogPark(&pr) },
         .nop => .nop,
         .base => .{ .base = try getLogBase(&pr, frontier_scratch) },
     };
@@ -289,7 +309,7 @@ fn putLogClose(w: *binary.Writer, v: anytype) binary.Error!void {
 
 fn putLogRepeat(w: *binary.Writer, v: anytype) binary.Error!void {
     try w.putU128(v.session_id);
-    try w.putScalar(v.timeout_seconds);
+    try w.putScalar(v.retry_time);
 }
 
 fn putLogCompensate(w: *binary.Writer, v: anytype) binary.Error!void {
@@ -308,6 +328,7 @@ fn putLogCapture(w: *binary.Writer, v: anytype) LogBodyError!void {
     try w.putScalar(v.host_id);
     try w.putU128(v.host_state_id);
     try w.putScalar(v.n);
+    try w.putScalar(v.retry_time);
 }
 
 fn putLogCaptureCompensate(w: *binary.Writer, v: anytype) LogBodyError!void {
@@ -316,6 +337,16 @@ fn putLogCaptureCompensate(w: *binary.Writer, v: anytype) LogBodyError!void {
     try w.putScalar(v.host_id);
     try w.putU128(v.host_state_id);
     try w.putScalar(v.n);
+}
+
+fn putLogDelay(w: *binary.Writer, v: anytype) binary.Error!void {
+    try w.putScalar(v.retry_time);
+}
+
+fn putLogPark(w: *binary.Writer, v: anytype) binary.Error!void {
+    try w.putU128(v.session_id);
+    try w.putScalar(v.retry_time);
+    try w.putScalar(@as(u8, @intFromBool(v.bump)));
 }
 
 fn putLogCaptureFinish(w: *binary.Writer, v: anytype) binary.Error!void {
@@ -356,7 +387,7 @@ fn getLogClose(r: *binary.Reader) binary.Error!Close {
 fn getLogRepeat(r: *binary.Reader) binary.Error!Repeat {
     return .{
         .session_id = try r.getU128(),
-        .timeout_seconds = try r.getScalar(u32),
+        .retry_time = try r.getScalar(u64),
     };
 }
 
@@ -385,6 +416,7 @@ fn getLogCapture(r: *binary.Reader) LogBodyError!Capture {
         .host_id = host_id,
         .host_state_id = host_state_id,
         .n = n,
+        .retry_time = try r.getScalar(u64),
     };
 }
 
@@ -408,6 +440,18 @@ fn getLogCaptureFinish(r: *binary.Reader) binary.Error!CaptureFinish {
         .host_id = try r.getScalar(u8),
         .host_state_id = try r.getU128(),
     };
+}
+
+fn getLogDelay(r: *binary.Reader) binary.Error!Delay {
+    return .{ .retry_time = try r.getScalar(u64) };
+}
+
+fn getLogPark(r: *binary.Reader) binary.Error!Park {
+    const session_id = try r.getU128();
+    const retry_time = try r.getScalar(u64);
+    const bump = try r.getScalar(u8);
+    if (bump > 1) return error.CorruptInput;
+    return .{ .session_id = session_id, .retry_time = retry_time, .bump = bump == 1 };
 }
 
 fn getLogBase(r: *binary.Reader, frontier_scratch: []u128) LogBodyError!Base {
@@ -447,7 +491,6 @@ pub const PlanSeq = struct {
 
 pub const PlanError = error{
     Backpressured,
-    UnknownCompensator,
     Overflow,
 } || LogBodyError || std.mem.Allocator.Error;
 
@@ -462,6 +505,30 @@ pub const Admission = union(enum) {
 };
 
 pub const AdmissionError = error{Backpressured};
+
+/// The connection pool as the wheel ticker sees it. The pool lives with the
+/// client connections on the index thread, which the driver does not touch, so
+/// the ticker receives three narrow answers instead of a pointer to it.
+pub const TickerView = struct {
+    ctx: *anyopaque,
+    /// Whether `compensator_id` has a live connection the policy allows: a
+    /// green one, a yellow one, or a red one under `ignore_red`.
+    has_suitable: *const fn (*anyopaque, compensator_id: u16) bool,
+    /// The first address of `compensator_id` with no live connection, in the
+    /// config's order; null when every address is claimed.
+    free_addr: *const fn (*anyopaque, compensator_id: u16) ?u8,
+    /// Asks the front for a dial at `addr_idx` of `compensator_id`. Sent only
+    /// after the head's delay record was planned.
+    request_addr: *const fn (*anyopaque, compensator_id: u16, addr_idx: u8) void,
+};
+
+/// Adds one config interval to an absolute due time. Non-positive intervals
+/// are config errors caught at load; reaching one here is an overflow of the
+/// schedule, not a valid plan.
+fn plusDelay(now: u64, delay_ns: i64) PlanError!u64 {
+    if (delay_ns <= 0) return error.Overflow;
+    return std.math.add(u64, now, @as(u64, @intCast(delay_ns)));
+}
 
 /// The host restart of 6.4: self-isolation, waiting for its own
 /// `CaptureFinish`, and finalization before user operations resume.
@@ -492,10 +559,28 @@ pub const IndexLogic = struct {
     /// and the number of verdicts its envelope covers. `commitMutation`
     /// covers them once the record is on the log.
     carrier: Carrier = .{},
+    /// §7.4: the last record this ticker planned. While that session is still
+    /// the queue head and the record's verdict is undecided, no second plan is
+    /// made for it.
+    ticker_last: ?TickerLast = null,
+    /// The sessions whose `compensate` record applied on this thread's own log
+    /// and which the index has not picked up yet. The driver owns no delivery
+    /// state; it only reports which sessions became live compensations.
+    compensated: [max_compensated]u128 = undefined,
+    compensated_len: usize = 0,
+
+    /// One apply cannot free more sessions than a record carries, and a batch
+    /// applies at most the log window, so this bound is a guard against a leak.
+    pub const max_compensated: usize = 16;
 
     const Carrier = struct {
         position: u64 = 0,
         count: u16 = 0,
+    };
+
+    const TickerLast = struct {
+        position: u64,
+        session_id: u128,
     };
 
     pub fn init(
@@ -561,15 +646,6 @@ pub const IndexLogic = struct {
         const log = &self.logs[host];
 
         if (!log.canAccept()) return error.Backpressured;
-
-        switch (op) {
-            .create => |create| {
-                if (!self.ctrl.validateCompensator(create.compensator)) {
-                    return error.UnknownCompensator;
-                }
-            },
-            else => {},
-        }
 
         const position = log.status.tail;
         const floor = self.previousSlice(host);
@@ -700,7 +776,15 @@ pub const IndexLogic = struct {
         const decoded = try decodeLogBody(&r, &.{});
         switch (decoded.op) {
             .compensate => |record| try self.applyCompensate(plan.host, plan.slice, record),
-            else => try applyDecoded(self.ctrl, self.states[plan.host], plan.slice, decoded.op),
+            .delay => |record| try self.applyDelay(plan.host, plan.slice, record),
+            .park => |record| try self.applyPark(plan.host, plan.slice, record),
+            else => {
+                const outcome = applyDecoded(self.ctrl, self.states[plan.host], plan.slice, decoded.op) catch |err| {
+                    self.ctrl.noteOutcome(self.index_idx, plan.host, plan.position, .{ .rejected = .internal });
+                    return err;
+                };
+                if (outcome) |value| self.ctrl.noteOutcome(self.index_idx, plan.host, plan.position, value);
+            },
         }
     }
 
@@ -829,24 +913,20 @@ pub const IndexLogic = struct {
         return false;
     }
 
-    /// How many sessions from the order list's head belong to `want`. The
-    /// command may take at most this many.
-    fn segmentLength(self: *const IndexLogic, lost_host: u8, want: CaptureClass) u32 {
-        const st = self.states[lost_host];
-        var count: u32 = 0;
-        var it = st.order.iterator();
-        while (it.next()) |id| {
-            const session = st.sessions.get(id) orelse break;
-            const class = classify(session, st.terminal) orelse break;
-            if (class != want) break;
-            count += 1;
-        }
-        return count;
+    /// How many sessions one command of `kind` can take from the isolated
+    /// data set. The source is the storage, not the runtime state: `capture`
+    /// walks the order list, `capture_compensate` walks the replay queue.
+    fn sourceLength(st: *const state.IndexState, kind: ChainCommand.Kind) usize {
+        return switch (kind) {
+            .capture => st.order.len(),
+            .capture_compensate => st.replay_queue.count(),
+            .capture_finish => 0,
+        };
     }
 
     /// A mirror's vote on one chain command. Confirmation follows the
     /// uniqueness rule of 7.3: the point is at the current position, the
-    /// command's type matches the class of the session there, and no other
+    /// command asks for no more sessions than its source holds, and no other
     /// applied or pending command of the same chain shares that position.
     pub fn voteCapture(
         self: *IndexLogic,
@@ -869,16 +949,13 @@ pub const IndexLogic = struct {
         }
 
         if (cmd.kind == .capture_finish) {
-            if (st.order.len() != 0) return .rejected_you_are_late;
+            if (st.order.len() != 0 or st.replay_queue.count() != 0) {
+                return .rejected_you_are_late;
+            }
             return .confirmed;
         }
 
-        const want: CaptureClass = if (cmd.kind == .capture) .live else .compensate;
-        const head_id = st.order.front() orelse return .rejected_you_are_late;
-        const head = st.sessions.get(head_id) orelse return .rejected_you_are_late;
-        const class = classify(head, st.terminal) orelse return .rejected_you_are_late;
-        if (class != want) return .rejected_you_are_late;
-        if (cmd.n > self.segmentLength(cmd.lost_host, want)) return .rejected_you_are_late;
+        if (cmd.n > sourceLength(st, cmd.kind)) return .rejected_you_are_late;
 
         if (self.competingChainCommand(author, position, cmd, chain)) {
             return .rejected_you_are_late;
@@ -918,21 +995,93 @@ pub const IndexLogic = struct {
     }
 
     /// The wheel ticker's compensation step: when the replay queue's head is
-    /// due, plan one `Compensate` whose `new_id` is this log's next slice and
-    /// whose `original_id` is the head blob's session. The blob is not taken
-    /// here: the session is minted only when the record applies.
-    pub fn onWheelTicker(self: *IndexLogic, host: u8) PlanError!?PlanSeq {
-        const queue = &self.states[host].replay_queue;
+    /// due, plan one record that moves it. `view` is the connection pool the
+    /// driver cannot reach: whether the head's name has a live connection,
+    /// which address of the name is still unclaimed, and how to ask the front
+    /// for one.
+    ///
+    /// Branch order is significant (§7.5): a suitable connection compensates,
+    /// a free address is dialled after the head is delayed, and otherwise the
+    /// head is parked without delivery. A name that left the registry since the
+    /// session was created closes it terminally.
+    pub fn onWheelTicker(
+        self: *IndexLogic,
+        host: u8,
+        view: TickerView,
+    ) PlanError!?PlanSeq {
+        const st = self.states[host];
+        const queue = &st.replay_queue;
+        const now = resources.nowRealtimeNs();
         const retry_time = (try queue.peekRetryTime()) orelse return null;
-        if (retry_time > resources.nowRealtimeNs()) return null;
+        if (retry_time > now) return null;
 
         const original_id = (try queue.peekSessionId()) orelse return null;
-        const next = try std.math.add(u128, self.previousSlice(host), 1);
-        const extra: u128 = if (self.baseDue(host, next)) 1 else 0;
-        const new_id = try std.math.add(u128, next, extra);
-        return try self.onMutation(host, .{
-            .compensate = .{ .new_id = new_id, .original_id = original_id },
+
+        if (self.tickerGuarded(host, original_id)) return null;
+
+        const head = (try queue.peek()) orelse return null;
+        const name = try replay_queue.compensatorOf(head);
+        const cid = self.ctrl.compensatorIdOf(name);
+
+        if (cid == 0) {
+            return try self.planWheel(host, original_id, .{
+                .close = .{ .session_id = original_id },
+            });
+        }
+
+        if (view.has_suitable(view.ctx, cid)) {
+            const next = try std.math.add(u128, self.previousSlice(host), 1);
+            const extra: u128 = if (self.baseDue(host, next)) 1 else 0;
+            const new_id = try std.math.add(u128, next, extra);
+            return try self.planWheel(host, original_id, .{
+                .compensate = .{ .new_id = new_id, .original_id = original_id },
+            });
+        }
+
+        if (view.free_addr(view.ctx, cid)) |addr_idx| {
+            const seq = try self.planWheel(host, original_id, .{
+                .delay = .{ .retry_time = try plusDelay(now, self.ctrl.cfg.compensator_delay.value()) },
+            });
+            // The request follows the record: a refused plan throws above and
+            // asks for nothing.
+            view.request_addr(view.ctx, cid, addr_idx);
+            return seq;
+        }
+
+        return try self.planWheel(host, original_id, .{
+            .delay = .{ .retry_time = try plusDelay(now, self.ctrl.cfg.compensation_delay.value()) },
         });
+    }
+
+    /// Plans one ticker record and remembers it for the §7.4 guard, so a pass
+    /// that runs before the record applies plans nothing new.
+    fn planWheel(
+        self: *IndexLogic,
+        host: u8,
+        head_id: u128,
+        op: LogOp,
+    ) PlanError!?PlanSeq {
+        const seq = try self.onMutation(host, op);
+        self.ticker_last = .{
+            .position = seq.items[seq.len - 1].position,
+            .session_id = head_id,
+        };
+        return seq;
+    }
+
+    /// §7.4: whether the last record this ticker planned still keeps a second
+    /// plan pointless. It does while its verdict is undecided and its session
+    /// is still the queue head; a decided record, an applied or a rejected one,
+    /// resumes planning.
+    fn tickerGuarded(self: *const IndexLogic, host: u8, head_id: u128) bool {
+        const last = self.ticker_last orelse return false;
+        if (last.session_id != head_id) return false;
+
+        const log = &self.logs[host];
+        // `statusAt` asserts the range; the guard must answer `false`, not
+        // panic, once the position has left the ring.
+        if (last.position < log.status.head or last.position >= log.status.tail) return false;
+        return log.statusAt(last.position).status == .none;
     }
 
     /// One mirror's vote on a single position. Votes are idempotent through
@@ -1025,6 +1174,14 @@ pub const IndexLogic = struct {
         try self.advanceApply(host);
         if (self.isDev()) return null;
         return try self.buildCarrier(host);
+    }
+
+    /// The applying half of `onBatchEnd` alone. A replica of a foreign log
+    /// applies the records its author decided but writes no carrier: the
+    /// carrier of a log belongs to its author, and a second author on the same
+    /// log would fork it.
+    pub fn applyBatch(self: *IndexLogic, host: u8) ApplyError!void {
+        try self.advanceApply(host);
     }
 
     pub fn counters(self: *const IndexLogic, host: u8) state.Counters {
@@ -1168,12 +1325,45 @@ pub const IndexLogic = struct {
                 };
                 try self.applyCompensate(host, slice, record);
             },
-            else => {
+            .delay => {
                 if (status != .committed) return;
                 if (!self.mayApply(host, slice)) return;
                 var r = binary.Reader.init(body);
                 const decoded = try decodeLogBody(&r, &.{});
-                try applyDecoded(self.ctrl, self.states[host], slice, decoded.op);
+                const record = switch (decoded.op) {
+                    .delay => |v| v,
+                    else => return error.CorruptInput,
+                };
+                try self.applyDelay(host, slice, record);
+            },
+            .park => {
+                if (status != .committed) return;
+                if (!self.mayApply(host, slice)) return;
+                var r = binary.Reader.init(body);
+                const decoded = try decodeLogBody(&r, &.{});
+                const record = switch (decoded.op) {
+                    .park => |v| v,
+                    else => return error.CorruptInput,
+                };
+                try self.applyPark(host, slice, record);
+            },
+            else => {
+                // A record the consensus refused, or one fenced out by the
+                // epoch, is still an answer: the client hears the verdict and
+                // the session is free for its next operation.
+                if (status != .committed or !self.mayApply(host, slice)) {
+                    self.ctrl.noteOutcome(self.index_idx, host, pos, .{ .rejected = .consensus_refused });
+                    return;
+                }
+                var r = binary.Reader.init(body);
+                const decoded = try decodeLogBody(&r, &.{});
+                const outcome = applyDecoded(self.ctrl, self.states[host], slice, decoded.op) catch |err| {
+                    // The record is on the log but the apply failed: the client
+                    // hears an internal refusal instead of waiting forever.
+                    self.ctrl.noteOutcome(self.index_idx, host, pos, .{ .rejected = .internal });
+                    return err;
+                };
+                if (outcome) |value| self.ctrl.noteOutcome(self.index_idx, host, pos, value);
             },
         }
     }
@@ -1254,14 +1444,17 @@ pub const IndexLogic = struct {
         const chain = self.chainOf(cmd.lost_host, state.epochOf(st.terminal)) orelse return false;
         if (!committed) return true;
         if (!currentPoint(chain, cmd.host_id, cmd.host_state_id)) return false;
-        if (cmd.kind == .capture_finish and st.order.len() != 0) return false;
+        if (cmd.kind == .capture_finish and
+            (st.order.len() != 0 or st.replay_queue.count() != 0)) return false;
         return true;
     }
 
-    /// One applied chain command. A committed record parks its segment in the
+    /// One applied chain command. A committed record moves its source into the
     /// capturing set's replay queue and advances the position by `n`; a
     /// rejected record moves nothing and only becomes an admissible point for
-    /// the next command while its position is still current.
+    /// the next command while its position is still current. The source is
+    /// where the sessions live: `capture` takes the order list (every state),
+    /// `capture_compensate` takes the replay queue byte for byte.
     fn applyChainCommand(
         self: *IndexLogic,
         author: u8,
@@ -1291,7 +1484,11 @@ pub const IndexLogic = struct {
         if (!is_current) return error.CorruptInput;
 
         if (cmd.kind == .capture_finish) {
-            if (!chain.finished and st.order.len() != 0) return error.CorruptInput;
+            if (!chain.finished and
+                (st.order.len() != 0 or st.replay_queue.count() != 0))
+            {
+                return error.CorruptInput;
+            }
             try chain.members.append(self.ctrl.allocator, slice);
             chain.finished = true;
             chain.last_host = author;
@@ -1302,22 +1499,25 @@ pub const IndexLogic = struct {
             return;
         }
 
-        const want: CaptureClass = if (cmd.kind == .capture) .live else .compensate;
-        if (cmd.n == 0 or cmd.n > self.segmentLength(lost_host, want)) {
+        if (cmd.n == 0 or cmd.n > sourceLength(st, cmd.kind)) {
             return error.CorruptInput;
         }
 
-        var it = st.order.iterator();
-        var i: u32 = 0;
-        while (i < cmd.n) : (i += 1) {
-            const id = it.next() orelse return error.CorruptInput;
-            const session = st.sessions.get(id) orelse return error.CorruptInput;
-            const class = classify(session, st.terminal) orelse return error.CorruptInput;
-            if (class != want) return error.CorruptInput;
-        }
-
         try chain.members.append(self.ctrl.allocator, slice);
-        try self.ctrl.parkSessions(st, self.states[author], cmd.n);
+        switch (cmd.kind) {
+            .capture => try self.ctrl.parkSessions(
+                st,
+                self.states[author],
+                cmd.n,
+                cmd.retry_time,
+            ),
+            .capture_compensate => try self.ctrl.moveQueue(
+                st,
+                self.states[author],
+                cmd.n,
+            ),
+            .capture_finish => unreachable,
+        }
 
         chain.position = try std.math.add(u32, chain.position, cmd.n);
         chain.last_host = author;
@@ -1326,7 +1526,9 @@ pub const IndexLogic = struct {
     }
 
     /// Applying a `Compensate`: the parked session leaves the queue and comes
-    /// back under `new_id`, which the plan minted as this record's slice.
+    /// back under `new_id`, which the plan minted as this record's slice. On
+    /// this thread's own log the session becomes a live compensation, which the
+    /// index turns into a delivery attempt.
     fn applyCompensate(
         self: *IndexLogic,
         host: u8,
@@ -1337,6 +1539,57 @@ pub const IndexLogic = struct {
         if (slice > st.state) st.state = slice;
         _ = (try self.ctrl.compensateSession(st, record.new_id, record.original_id)) orelse
             return error.UnknownSession;
+        if (host == self.ownHost()) self.noteCompensated(record.new_id);
+    }
+
+    /// This thread's own host slot: the log whose queue this index compensates
+    /// and whose sessions therefore become deliveries here.
+    fn ownHost(self: *const IndexLogic) u8 {
+        return @intCast(self.ctrl.cfg.host_index);
+    }
+
+    /// Remembers one session that became a live compensation. A full list drops
+    /// the mention: the session stays active, and the pulse wheel parks it if no
+    /// delivery ever reaches it.
+    fn noteCompensated(self: *IndexLogic, session_id: u128) void {
+        if (self.compensated_len == self.compensated.len) return;
+        self.compensated[self.compensated_len] = session_id;
+        self.compensated_len += 1;
+    }
+
+    /// Hands the sessions compensated since the last call to the index and
+    /// resets the list. The returned slice is valid until the next apply.
+    pub fn takeCompensated(self: *IndexLogic) []const u128 {
+        const out = self.compensated[0..self.compensated_len];
+        self.compensated_len = 0;
+        return out;
+    }
+
+    /// Applying a `Delay`: the archived head takes the record's due time and
+    /// the rest of its blob is untouched. An empty queue is a no-op: the plan
+    /// is only made with a head in place, so a replica without one has nothing
+    /// to apply. A due time at or below the head's is corruption.
+    fn applyDelay(
+        self: *IndexLogic,
+        host: u8,
+        slice: u128,
+        record: Delay,
+    ) ApplyError!void {
+        const st = self.states[host];
+        if (slice > st.state) st.state = slice;
+        _ = try st.replay_queue.delayHead(record.retry_time);
+    }
+
+    /// Applying a `Park`: an active session moves into its own data set's
+    /// replay queue with the author's due time and, when the record says the
+    /// delivery attempt had started, one more retry.
+    fn applyPark(
+        self: *IndexLogic,
+        host: u8,
+        slice: u128,
+        record: Park,
+    ) ApplyError!void {
+        _ = try applyDecoded(self.ctrl, self.states[host], slice, .{ .park = record });
     }
 
     fn buildCarrier(self: *IndexLogic, host: u8) ApplyError!?Plan {
@@ -1688,7 +1941,7 @@ pub fn applyDecoded(
     st: *state.IndexState,
     slice: u128,
     op: LogOp,
-) ApplyError!void {
+) ApplyError!?resources.Controller.Outcome {
     if (slice > st.state) st.state = slice;
 
     const state_op: state.Op = switch (op) {
@@ -1696,11 +1949,20 @@ pub fn applyDecoded(
         .append => |v| .{ .append = .{ .session_id = v.session_id, .payload = v.payload } },
         .overwrite => |v| .{ .overwrite = .{ .session_id = v.session_id, .payload = v.payload } },
         .close => |v| .{ .close = .{ .session_id = v.session_id } },
-        .repeat => |v| .{ .restart_in = .{ .session_id = v.session_id, .seconds = v.timeout_seconds } },
-        .compensate, .isolate, .capture, .capture_compensate, .capture_finish, .nop, .base => return,
+        .repeat => |v| .{ .restart_at = .{ .session_id = v.session_id, .retry_time = v.retry_time } },
+        .park => |v| .{ .park = .{ .session_id = v.session_id, .retry_time = v.retry_time, .bump = v.bump } },
+        .compensate,
+        .isolate,
+        .capture,
+        .capture_compensate,
+        .capture_finish,
+        .delay,
+        .nop,
+        .base,
+        => return null,
     };
 
-    try ctrl.applyIndexOp(st, state_op);
+    return try ctrl.applyIndexOp(st, state_op);
 }
 
 const testing = std.testing;
@@ -1726,7 +1988,7 @@ fn expectOpEqual(expected: LogOp, actual: LogOp) !void {
         .repeat => |e| {
             const a = actual.repeat;
             try testing.expectEqual(e.session_id, a.session_id);
-            try testing.expectEqual(e.timeout_seconds, a.timeout_seconds);
+            try testing.expectEqual(e.retry_time, a.retry_time);
         },
         .compensate => |e| {
             const a = actual.compensate;
@@ -1744,6 +2006,7 @@ fn expectOpEqual(expected: LogOp, actual: LogOp) !void {
             try testing.expectEqual(e.host_id, a.host_id);
             try testing.expectEqual(e.host_state_id, a.host_state_id);
             try testing.expectEqual(e.n, a.n);
+            try testing.expectEqual(e.retry_time, a.retry_time);
         },
         .capture_compensate => |e| {
             const a = actual.capture_compensate;
@@ -1757,6 +2020,13 @@ fn expectOpEqual(expected: LogOp, actual: LogOp) !void {
             try testing.expectEqual(e.lost_host_id, a.lost_host_id);
             try testing.expectEqual(e.host_id, a.host_id);
             try testing.expectEqual(e.host_state_id, a.host_state_id);
+        },
+        .delay => |e| try testing.expectEqual(e.retry_time, actual.delay.retry_time),
+        .park => |e| {
+            const a = actual.park;
+            try testing.expectEqual(e.session_id, a.session_id);
+            try testing.expectEqual(e.retry_time, a.retry_time);
+            try testing.expectEqual(e.bump, a.bump);
         },
         .nop => {},
         .base => |e| {
@@ -1773,12 +2043,15 @@ test "log body roundtrips every op kind" {
         .{ .append = .{ .session_id = 7, .payload = "more" } },
         .{ .overwrite = .{ .session_id = 8, .payload = "whole" } },
         .{ .close = .{ .session_id = 9 } },
-        .{ .repeat = .{ .session_id = 10, .timeout_seconds = 42 } },
+        .{ .repeat = .{ .session_id = 10, .retry_time = 42 } },
         .{ .compensate = .{ .new_id = 11, .original_id = 12 } },
         .{ .isolate = .{ .host_id = 1, .lost_host_state_id = 13 } },
-        .{ .capture = .{ .lost_host_id = 1, .host_id = 2, .host_state_id = 14, .n = 3 } },
+        .{ .capture = .{ .lost_host_id = 1, .host_id = 2, .host_state_id = 14, .n = 3, .retry_time = 0x1122 } },
         .{ .capture_compensate = .{ .lost_host_id = 1, .host_id = 2, .host_state_id = 15, .n = 4 } },
         .{ .capture_finish = .{ .lost_host_id = 1, .host_id = 2, .host_state_id = 16 } },
+        .{ .delay = .{ .retry_time = 0x0102_0304_0506_0708 } },
+        .{ .park = .{ .session_id = 17, .retry_time = 0x0A0B_0C0D_0E0F_1011, .bump = true } },
+        .{ .park = .{ .session_id = 18, .retry_time = 1, .bump = false } },
         .nop,
         .{ .base = .{ .frontier = &frontier } },
     };
@@ -1795,12 +2068,13 @@ test "log body roundtrips every op kind" {
     }
 }
 
-test "the log body rejects an unknown tag" {
+test "an unknown tag is fifteen" {
     var zero = [_]u8{0};
     var zero_reader = binary.Reader.init(&zero);
     try testing.expectError(error.CorruptInput, decodeLogBody(&zero_reader, &.{}));
 
-    var unknown = [_]u8{13};
+    // `delay` is 13 and `park` 14; the next free value is still corruption.
+    var unknown = [_]u8{15};
     var unknown_reader = binary.Reader.init(&unknown);
     try testing.expectError(error.CorruptInput, decodeLogBody(&unknown_reader, &.{}));
 }
@@ -1851,7 +2125,6 @@ test "the envelope bitmap occupies its declared width" {
 }
 
 const config = @import("config.zig");
-const replay_queue = @import("replay_queue.zig");
 const wal = @import("wal.zig");
 
 const Fixture = struct {
@@ -1890,9 +2163,9 @@ const Fixture = struct {
                 .pool_capacity = 64,
                 .pool_frame_size = config.bytes(1024),
             },
+            .compensators = config.Compensators.marker,
         };
         try self.ctrl.init(testing.allocator, &self.cfg);
-        try self.ctrl.compensators.put("marker", .{ .bind = "10.0.0.1", .port = 20301 });
         self.consensus = try self.ctrl.initConsensus(1, self.cfg.ring_ops_exponent);
         try self.ctrl.initIndexState(&self.set);
         self.set_ptrs[0] = &self.set;
@@ -1907,6 +2180,62 @@ const Fixture = struct {
         self.tmp.cleanup();
     }
 };
+
+/// A pool view for the wheel ticker tests: which names have a suitable
+/// connection, which address the ticker may claim, and every dial request it
+/// makes.
+const PoolView = struct {
+    suitable: bool = true,
+    free: ?u8 = null,
+    requests: [4]u8 = .{ 0, 0, 0, 0 },
+    request_count: usize = 0,
+    requested_id: u16 = 0,
+
+    fn view(self: *PoolView) TickerView {
+        return .{
+            .ctx = self,
+            .has_suitable = hasSuitable,
+            .free_addr = freeAddr,
+            .request_addr = requestAddr,
+        };
+    }
+
+    fn hasSuitable(ctx: *anyopaque, compensator_id: u16) bool {
+        _ = compensator_id;
+        const self: *PoolView = @ptrCast(@alignCast(ctx));
+        return self.suitable;
+    }
+
+    fn freeAddr(ctx: *anyopaque, compensator_id: u16) ?u8 {
+        _ = compensator_id;
+        const self: *PoolView = @ptrCast(@alignCast(ctx));
+        return self.free;
+    }
+
+    fn requestAddr(ctx: *anyopaque, compensator_id: u16, addr_idx: u8) void {
+        const self: *PoolView = @ptrCast(@alignCast(ctx));
+        self.requested_id = compensator_id;
+        if (self.request_count < self.requests.len) {
+            self.requests[self.request_count] = addr_idx;
+        }
+        self.request_count += 1;
+    }
+};
+
+/// Creates one session through the dev apply path and returns its minted id.
+fn devCreate(fixture: *Fixture, payload: []const u8) !u128 {
+    const seq = try fixture.logic.onMutation(0, .{
+        .create = .{ .compensator = "marker", .payload = payload },
+    });
+    fixture.logic.commitMutation(seq.slice(), 0);
+    return fixture.set.state;
+}
+
+/// Plans and commits one record through the dev apply path.
+fn devApply(fixture: *Fixture, op: LogOp) !void {
+    const seq = try fixture.logic.onMutation(0, op);
+    fixture.logic.commitMutation(seq.slice(), 0);
+}
 
 fn createWalFile(ctrl: *resources.Controller, host: u8, index: u16, tag: u128) !void {
     try ctrl.ensureIndexDir(index);
@@ -1938,7 +2267,13 @@ const ReplaySink = struct {
         const self: *ReplaySink = @ptrCast(@alignCast(ctx.?));
         var r = binary.Reader.init(body);
         const decoded = try decodeLogBody(&r, &.{});
-        try applyDecoded(self.ctrl, self.st, state_idx, decoded.op);
+        switch (decoded.op) {
+            .delay => |record| {
+                if (state_idx > self.st.state) self.st.state = state_idx;
+                _ = try self.st.replay_queue.delayHead(record.retry_time);
+            },
+            else => _ = try applyDecoded(self.ctrl, self.st, state_idx, decoded.op),
+        }
         self.applied += 1;
     }
 };
@@ -2002,23 +2337,22 @@ fn expectSameState(
     );
 }
 
-test "an unknown compensator is refused before the plan" {
+test "an unknown compensator is recorded and rejected on every replica" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
 
     const log = &fixture.logic.logs[0];
-    const free_before = fixture.consensus.free_len;
 
-    try testing.expectError(
-        error.UnknownCompensator,
-        fixture.logic.onMutation(0, .{ .create = .{ .compensator = "ghost", .payload = "x" } }),
-    );
+    // The name is no longer checked while planning: the record is written and
+    // every replica rejects it with the same code, so the reply is an answer
+    // from the apply, not a local guess.
+    const seq = try fixture.logic.onMutation(0, .{ .create = .{ .compensator = "ghost", .payload = "x" } });
+    fixture.logic.commitMutation(seq.slice(), 0);
 
-    try testing.expectEqual(@as(u64, 1), log.status.head);
-    try testing.expectEqual(@as(u64, 1), log.status.tail);
-    try testing.expectEqual(free_before, fixture.consensus.free_len);
+    try testing.expectEqual(@as(u64, 2), log.status.tail);
     try testing.expectEqual(@as(usize, 0), fixture.set.sessions.count());
+    try testing.expectEqual(@as(u128, 1), fixture.set.state);
 }
 
 test "the ring boundary refuses with Backpressured and writes nothing" {
@@ -2110,7 +2444,7 @@ test "dev create append overwrite close repeat matches a WAL replay" {
         .{ .overwrite = .{ .session_id = 1, .payload = "bye" } },
         .{ .close = .{ .session_id = 1 } },
         .{ .create = .{ .compensator = "marker", .payload = "queued" } },
-        .{ .repeat = .{ .session_id = 5, .timeout_seconds = 7 } },
+        .{ .repeat = .{ .session_id = 5, .retry_time = 7 } },
     };
 
     var stream_len: usize = 0;
@@ -2222,9 +2556,9 @@ const ClusterFixture = struct {
                 .peer_port = 0,
                 .peers = &.{ "127.0.0.1", "127.0.0.1", "127.0.0.1" },
             },
+            .compensators = config.Compensators.marker,
         };
         try self.ctrl.init(testing.allocator, &self.cfg);
-        try self.ctrl.compensators.put("marker", .{ .bind = "10.0.0.1", .port = 20301 });
         self.consensus = try self.ctrl.initConsensus(CLUSTER_HOSTS, self.cfg.ring_ops_exponent);
         for (&self.sets, 0..) |*st, i| {
             try self.ctrl.initIndexState(st);
@@ -2473,9 +2807,6 @@ test "each session is captured exactly once in order" {
     try seedSessions(&fixture, 1, 4);
     try testing.expectEqual(@as(u32, 4), fixture.sets[1].order.len());
 
-    fixture.sets[1].sessions.get(2).?.state = .ExpectConsensus;
-    fixture.sets[1].sessions.get(4).?.state = .ExpectAcceptedFlush;
-
     try isolate(&fixture, 0, 1, 4);
     try testing.expect(fixture.logic.chainOf(1, 0) != null);
 
@@ -2483,31 +2814,14 @@ test "each session is captured exactly once in order" {
         .lost_host_id = 1,
         .host_id = 0,
         .host_state_id = 1,
-        .n = 1,
+        .n = 4,
+        .retry_time = 0x1111,
     } }, 3);
-    try fixture.apply(0, .{ .capture_compensate = .{
-        .lost_host_id = 1,
-        .host_id = 0,
-        .host_state_id = 3,
-        .n = 1,
-    } }, 5);
-    try fixture.apply(0, .{ .capture = .{
-        .lost_host_id = 1,
-        .host_id = 0,
-        .host_state_id = 5,
-        .n = 1,
-    } }, 7);
-    try fixture.apply(0, .{ .capture_compensate = .{
-        .lost_host_id = 1,
-        .host_id = 0,
-        .host_state_id = 7,
-        .n = 1,
-    } }, 9);
     try fixture.apply(0, .{ .capture_finish = .{
         .lost_host_id = 1,
         .host_id = 0,
-        .host_state_id = 9,
-    } }, 11);
+        .host_state_id = 3,
+    } }, 5);
 
     try testing.expectEqual(@as(usize, 0), fixture.sets[1].sessions.count());
     try testing.expectEqual(@as(u32, 0), fixture.sets[1].order.len());
@@ -2515,19 +2829,19 @@ test "each session is captured exactly once in order" {
     const chain = fixture.logic.chainOf(1, 0).?;
     try testing.expectEqual(@as(u32, 4), chain.position);
     try testing.expect(chain.finished);
-    try testing.expectEqual(@as(u128, 11), chain.last_state);
+    try testing.expectEqual(@as(u128, 5), chain.last_state);
 
     // The queue drains in the order list's order: the session ids were minted
-    // in that order and the blobs of one command share its due time.
+    // in that order, and one command gives every blob the same due time.
     try testing.expectEqual(@as(usize, 4), fixture.sets[0].replay_queue.count());
-    var last_time: u64 = 0;
     var want: u128 = 1;
     while (want <= 4) : (want += 1) {
         const blob = (try fixture.sets[0].replay_queue.pop()).?;
         defer testing.allocator.free(blob);
-        const time = std.mem.readInt(u64, blob[replay_queue.RETRY_TIME_OFF..][0..8], .little);
-        try testing.expect(time >= last_time);
-        last_time = time;
+        try testing.expectEqual(
+            @as(u64, 0x1111),
+            std.mem.readInt(u64, blob[replay_queue.RETRY_TIME_OFF..][0..8], .little),
+        );
 
         const sd = try blobSession(&fixture.ctrl, blob);
         defer freeSessionData(sd);
@@ -2535,7 +2849,146 @@ test "each session is captured exactly once in order" {
     }
 }
 
-test "a captured session lands in the replay queue with the configured delay" {
+test "capture of a mixed order list takes every session" {
+    var fixture: ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try seedSessions(&fixture, 1, 3);
+    fixture.sets[1].sessions.get(1).?.state = .ExpectOp;
+    fixture.sets[1].sessions.get(2).?.state = .ExpectConsensus;
+    fixture.sets[1].sessions.get(3).?.state = .ExpectAcceptedFlush;
+
+    try isolate(&fixture, 0, 1, 3);
+    try fixture.apply(0, .{ .capture = .{
+        .lost_host_id = 1,
+        .host_id = 0,
+        .host_state_id = 1,
+        .n = 3,
+        .retry_time = 0x30,
+    } }, 3);
+
+    // The runtime state no longer decides the source: everything in the order
+    // list is captured.
+    try testing.expectEqual(@as(usize, 0), fixture.sets[1].sessions.count());
+    try testing.expectEqual(@as(u32, 0), fixture.sets[1].order.len());
+    try testing.expectEqual(@as(usize, 3), fixture.sets[0].replay_queue.count());
+}
+
+test "a live capture lands in the capturer's queue with the record's due time" {
+    var fixture: ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try seedSessions(&fixture, 1, 2);
+    try isolate(&fixture, 0, 1, 2);
+
+    const due: u64 = 0x0000_00A1_0000_0002;
+    try fixture.apply(0, .{ .capture = .{
+        .lost_host_id = 1,
+        .host_id = 0,
+        .host_state_id = 1,
+        .n = 2,
+        .retry_time = due,
+    } }, 3);
+
+    try testing.expectEqual(@as(usize, 2), fixture.sets[0].replay_queue.count());
+    try testing.expectEqual(@as(usize, 0), fixture.sets[1].replay_queue.count());
+
+    var want: u128 = 1;
+    while (want <= 2) : (want += 1) {
+        const blob = (try fixture.sets[0].replay_queue.pop()).?;
+        defer testing.allocator.free(blob);
+        try testing.expectEqual(
+            due,
+            std.mem.readInt(u64, blob[replay_queue.RETRY_TIME_OFF..][0..8], .little),
+        );
+        const sd = try blobSession(&fixture.ctrl, blob);
+        defer freeSessionData(sd);
+        try testing.expectEqual(want, sd.original_id);
+    }
+}
+
+test "an isolated host hands both halves of its slice to the capturer" {
+    var fixture: ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    // Three live sessions, one of them parked before the isolation: the slice
+    // the capturer has to take is split between the order list and the queue.
+    try seedSessions(&fixture, 1, 3);
+    const parked = try parkBeforeIsolation(&fixture, 3, 0x33);
+    try testing.expectEqual(@as(u32, 2), fixture.sets[1].order.len());
+    try testing.expectEqual(@as(usize, 1), fixture.sets[1].replay_queue.count());
+
+    try isolate(&fixture, 0, 1, parked);
+
+    // Half one: the live sessions leave the isolated host for the capturer's
+    // queue, all at the record's due time.
+    try fixture.apply(0, .{ .capture = .{
+        .lost_host_id = 1,
+        .host_id = 0,
+        .host_state_id = 1,
+        .n = 2,
+        .retry_time = 0x44,
+    } }, 3);
+    try testing.expectEqual(@as(usize, 0), fixture.sets[1].sessions.count());
+    try testing.expectEqual(@as(u32, 0), fixture.sets[1].order.len());
+    try testing.expectEqual(@as(usize, 2), fixture.sets[0].replay_queue.count());
+
+    // Half two: the parked blob moves byte for byte and keeps its own due time,
+    // because a transfer is a move, not a re-encoding.
+    const borrowed = (try fixture.sets[1].replay_queue.peek()).?;
+    const before = try testing.allocator.dupe(u8, borrowed);
+    defer testing.allocator.free(before);
+
+    try fixture.apply(0, .{ .capture_compensate = .{
+        .lost_host_id = 1,
+        .host_id = 0,
+        .host_state_id = 3,
+        .n = 1,
+    } }, 5);
+    try testing.expectEqual(@as(usize, 0), fixture.sets[1].replay_queue.count());
+    try testing.expectEqual(@as(usize, 3), fixture.sets[0].replay_queue.count());
+
+    // Only now may the chain finish, and it does so with both halves accounted
+    // for at the capturer.
+    try fixture.apply(0, .{ .capture_finish = .{
+        .lost_host_id = 1,
+        .host_id = 0,
+        .host_state_id = 5,
+    } }, 7);
+    const chain = fixture.logic.chainOf(1, 0).?;
+    try testing.expect(chain.finished);
+    try testing.expectEqual(@as(u32, 3), chain.position);
+    try testing.expectEqual(@as(usize, 0), fixture.sets[1].replay_queue.count());
+
+    // The parked half is due first, so it drains first and still carries the
+    // bytes it had before the isolation.
+    const first = (try fixture.sets[0].replay_queue.pop()).?;
+    defer testing.allocator.free(first);
+    try testing.expectEqualSlices(u8, before, first);
+    try testing.expectEqual(
+        @as(u64, 0x33),
+        std.mem.readInt(u64, first[replay_queue.RETRY_TIME_OFF..][0..8], .little),
+    );
+
+    var want: u128 = 1;
+    while (want <= 2) : (want += 1) {
+        const blob = (try fixture.sets[0].replay_queue.pop()).?;
+        defer testing.allocator.free(blob);
+        try testing.expectEqual(
+            @as(u64, 0x44),
+            std.mem.readInt(u64, blob[replay_queue.RETRY_TIME_OFF..][0..8], .little),
+        );
+        const sd = try blobSession(&fixture.ctrl, blob);
+        defer freeSessionData(sd);
+        try testing.expectEqual(want, sd.original_id);
+    }
+    try testing.expectEqual(@as(usize, 0), fixture.sets[0].replay_queue.count());
+}
+
+test "a capture parks the head with the record's due time, not with now" {
     var fixture: ClusterFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -2543,21 +2996,20 @@ test "a captured session lands in the replay queue with the configured delay" {
     try seedSessions(&fixture, 1, 1);
     try isolate(&fixture, 0, 1, 1);
 
+    // Far below any real clock reading: a clock read would push it forward.
+    const due: u64 = 1234;
     const before = resources.nowRealtimeNs();
     try fixture.apply(0, .{ .capture = .{
         .lost_host_id = 1,
         .host_id = 0,
         .host_state_id = 1,
         .n = 1,
+        .retry_time = due,
     } }, 3);
     const after = resources.nowRealtimeNs();
 
-    const delay: u64 = @intCast(fixture.cfg.compensation_delay.value());
-    try testing.expectEqual(@as(usize, 1), fixture.sets[0].replay_queue.count());
-    const blob = (try fixture.sets[0].replay_queue.peek()).?;
-    const retry_time = std.mem.readInt(u64, blob[replay_queue.RETRY_TIME_OFF..][0..8], .little);
-    try testing.expect(retry_time >= before + delay);
-    try testing.expect(retry_time <= after + delay);
+    try testing.expectEqual(@as(?u64, due), try fixture.sets[0].replay_queue.peekRetryTime());
+    try testing.expect(before > due and after > due);
 }
 
 test "a captured session is gone from the sessions map and the order list" {
@@ -2573,6 +3025,7 @@ test "a captured session is gone from the sessions map and the order list" {
         .host_id = 0,
         .host_state_id = 1,
         .n = 2,
+        .retry_time = 0x10,
     } }, 3);
 
     try testing.expectEqual(@as(usize, 1), fixture.sets[1].sessions.count());
@@ -2598,6 +3051,7 @@ test "capture never grows the order list" {
         .host_id = 0,
         .host_state_id = 1,
         .n = 2,
+        .retry_time = 0x10,
     } }, 3);
 
     try testing.expectEqual(before - 2, fixture.sets[1].order.len());
@@ -2612,33 +3066,201 @@ test "a capture batch drains in chronological order" {
     try seedSessions(&fixture, 1, 3);
     try isolate(&fixture, 0, 1, 3);
 
+    const due: u64 = 0x7777;
     try fixture.apply(0, .{ .capture = .{
         .lost_host_id = 1,
         .host_id = 0,
         .host_state_id = 1,
         .n = 3,
+        .retry_time = due,
     } }, 3);
     try testing.expectEqual(@as(usize, 3), fixture.sets[0].replay_queue.count());
 
     // One command gives every session the same due time; the queue breaks the
     // tie by session id, so the batch drains in the order list's order.
-    var due: ?u64 = null;
     var want: u128 = 1;
     while (want <= 3) : (want += 1) {
         const blob = (try fixture.sets[0].replay_queue.pop()).?;
         defer testing.allocator.free(blob);
 
-        const retry_time = std.mem.readInt(
-            u64,
-            blob[replay_queue.RETRY_TIME_OFF..][0..8],
-            .little,
+        try testing.expectEqual(
+            due,
+            std.mem.readInt(u64, blob[replay_queue.RETRY_TIME_OFF..][0..8], .little),
         );
-        if (due) |first| try testing.expectEqual(first, retry_time) else due = retry_time;
 
         const sd = try blobSession(&fixture.ctrl, blob);
         defer freeSessionData(sd);
         try testing.expectEqual(want, sd.original_id);
     }
+}
+
+/// Parks session `id` of host 1 with a record carrying an absolute due time.
+fn parkBeforeIsolation(fixture: *ClusterFixture, id: u128, due: u64) !u128 {
+    const slice = fixture.sets[1].state + 1;
+    try fixture.apply(1, .{ .park = .{
+        .session_id = id,
+        .retry_time = due,
+        .bump = false,
+    } }, slice);
+    return slice;
+}
+
+test "a capture does not skip a session that was parked before the isolation" {
+    var fixture: ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try seedSessions(&fixture, 1, 2);
+    const parked = try parkBeforeIsolation(&fixture, 2, 0x33);
+    try testing.expectEqual(@as(usize, 1), fixture.sets[1].replay_queue.count());
+
+    try isolate(&fixture, 0, 1, parked);
+    try fixture.apply(0, .{ .capture = .{
+        .lost_host_id = 1,
+        .host_id = 0,
+        .host_state_id = 1,
+        .n = 1,
+        .retry_time = 0x44,
+    } }, 3);
+    // The order list held only the live session; the parked one stays queued.
+    try testing.expectEqual(@as(usize, 1), fixture.sets[1].replay_queue.count());
+
+    try fixture.apply(0, .{ .capture_compensate = .{
+        .lost_host_id = 1,
+        .host_id = 0,
+        .host_state_id = 3,
+        .n = 1,
+    } }, 5);
+
+    try testing.expectEqual(@as(usize, 0), fixture.sets[1].replay_queue.count());
+    try testing.expectEqual(@as(usize, 2), fixture.sets[0].replay_queue.count());
+
+    // The parked session is due first, so it drains first.
+    const first = (try fixture.sets[0].replay_queue.pop()).?;
+    defer testing.allocator.free(first);
+    const second = (try fixture.sets[0].replay_queue.pop()).?;
+    defer testing.allocator.free(second);
+
+    const first_sd = try blobSession(&fixture.ctrl, first);
+    defer freeSessionData(first_sd);
+    const second_sd = try blobSession(&fixture.ctrl, second);
+    defer freeSessionData(second_sd);
+    try testing.expectEqual(@as(u128, 2), first_sd.original_id);
+    try testing.expectEqual(@as(u128, 1), second_sd.original_id);
+}
+
+test "a compensated capture moves blobs without decoding them" {
+    var fixture: ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try seedSessions(&fixture, 1, 2);
+    const parked = try parkBeforeIsolation(&fixture, 2, 0x33);
+    try isolate(&fixture, 0, 1, parked);
+
+    try fixture.apply(0, .{ .capture = .{
+        .lost_host_id = 1,
+        .host_id = 0,
+        .host_state_id = 1,
+        .n = 1,
+        .retry_time = 0x44,
+    } }, 3);
+
+    const borrowed = (try fixture.sets[1].replay_queue.peek()).?;
+    const before = try testing.allocator.dupe(u8, borrowed);
+    defer testing.allocator.free(before);
+
+    try fixture.apply(0, .{ .capture_compensate = .{
+        .lost_host_id = 1,
+        .host_id = 0,
+        .host_state_id = 3,
+        .n = 1,
+    } }, 5);
+
+    const moved = (try fixture.sets[0].replay_queue.pop()).?;
+    defer testing.allocator.free(moved);
+    try testing.expectEqualSlices(u8, before, moved);
+    try testing.expectEqual(@as(u32, 0), try replay_queue.retryCountOf(moved));
+    try testing.expectEqualStrings("marker", try replay_queue.compensatorOf(moved));
+}
+
+test "a capture finish requires the isolated queue to be empty" {
+    var fixture: ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try seedSessions(&fixture, 1, 2);
+    const parked = try parkBeforeIsolation(&fixture, 2, 0x33);
+    try isolate(&fixture, 0, 1, parked);
+
+    try fixture.apply(0, .{ .capture = .{
+        .lost_host_id = 1,
+        .host_id = 0,
+        .host_state_id = 1,
+        .n = 1,
+        .retry_time = 0x44,
+    } }, 3);
+
+    const finish = ChainCommand{
+        .kind = .capture_finish,
+        .lost_host = 1,
+        .host_id = 0,
+        .host_state_id = 3,
+        .n = 0,
+    };
+    try testing.expectEqual(@as(usize, 1), fixture.sets[1].replay_queue.count());
+    try expectVerdict(.rejected_you_are_late, fixture.logic.voteCapture(2, 1, finish));
+    try testing.expectError(error.CorruptInput, fixture.logic.applyChainCommand(0, 5, finish, true));
+
+    try fixture.apply(0, .{ .capture_compensate = .{
+        .lost_host_id = 1,
+        .host_id = 0,
+        .host_state_id = 3,
+        .n = 1,
+    } }, 5);
+    try expectVerdict(.confirmed, fixture.logic.voteCapture(2, 1, .{
+        .kind = .capture_finish,
+        .lost_host = 1,
+        .host_id = 0,
+        .host_state_id = 5,
+        .n = 0,
+    }));
+}
+
+test "two replicas capture one terminal slice into byte-equal queues" {
+    var first: ClusterFixture = undefined;
+    try first.init();
+    defer first.deinit();
+
+    var second: ClusterFixture = undefined;
+    try second.init();
+    defer second.deinit();
+
+    try seedSessions(&first, 1, 2);
+    try seedSessions(&second, 1, 2);
+    try isolate(&first, 0, 1, 2);
+    try isolate(&second, 0, 1, 2);
+
+    const record = LogOp{ .capture = .{
+        .lost_host_id = 1,
+        .host_id = 0,
+        .host_state_id = 1,
+        .n = 2,
+        .retry_time = 0x5151,
+    } };
+    try first.apply(0, record, 3);
+    try second.apply(0, record, 3);
+
+    try testing.expectEqual(@as(usize, 2), first.sets[0].replay_queue.count());
+    try testing.expectEqual(@as(usize, 2), second.sets[0].replay_queue.count());
+
+    while (try first.sets[0].replay_queue.pop()) |a| {
+        defer testing.allocator.free(a);
+        const b = (try second.sets[0].replay_queue.pop()).?;
+        defer testing.allocator.free(b);
+        try testing.expectEqualSlices(u8, a, b);
+    }
+    try testing.expectEqual(@as(usize, 0), second.sets[0].replay_queue.count());
 }
 
 test "competing capture commands do not make two quorums" {
@@ -2665,6 +3287,7 @@ test "competing capture commands do not make two quorums" {
         .host_id = 0,
         .host_state_id = 1,
         .n = 1,
+        .retry_time = 0x11,
     } }, 3, .none);
     try expectVerdict(.rejected_you_are_late, fixture.logic.voteCapture(2, 1, second));
     try expectVerdict(.confirmed, fixture.logic.voteCapture(0, 3, first));
@@ -2687,6 +3310,7 @@ test "a rejected command does not move the position" {
         .host_id = 0,
         .host_state_id = 1,
         .n = 1,
+        .retry_time = 0x11,
     } }, 3, .rejected);
     try fixture.place(0, .nop, 4, .committed);
     _ = try fixture.logic.onBatchEnd(0);
@@ -2711,6 +3335,7 @@ test "a rejected command does not move the position" {
         .host_id = 0,
         .host_state_id = 3,
         .n = 2,
+        .retry_time = 0x22,
     } }, 1);
 
     try testing.expectEqual(@as(u32, 2), fixture.logic.chainOf(1, 0).?.position);
@@ -2731,6 +3356,7 @@ test "a rejected capture leaves the queue untouched" {
         .host_id = 0,
         .host_state_id = 1,
         .n = 1,
+        .retry_time = 0x11,
     } }, 3);
     try testing.expectEqual(@as(usize, 1), fixture.sets[0].replay_queue.count());
 
@@ -2739,6 +3365,7 @@ test "a rejected capture leaves the queue untouched" {
         .host_id = 0,
         .host_state_id = 3,
         .n = 1,
+        .retry_time = 0x22,
     } }, 5, .rejected);
     try fixture.place(0, .nop, 6, .committed);
     _ = try fixture.logic.onBatchEnd(0);
@@ -2770,6 +3397,7 @@ test "a rejected capture applied after the chain moved does not stall its log" {
         .host_id = 0,
         .host_state_id = 1,
         .n = 1,
+        .retry_time = 0x11,
     } }, 5);
     try testing.expectEqual(@as(u32, 1), fixture.logic.chainOf(1, 0).?.position);
 
@@ -2778,6 +3406,7 @@ test "a rejected capture applied after the chain moved does not stall its log" {
         .host_id = 0,
         .host_state_id = 1,
         .n = 1,
+        .retry_time = 0x11,
     } }, 3, .rejected);
     try fixture.place(0, .nop, 4, .committed);
     _ = try fixture.logic.onBatchEnd(0);
@@ -2814,6 +3443,7 @@ test "capture finish is idempotent" {
         .host_id = 0,
         .host_state_id = 1,
         .n = 1,
+        .retry_time = 0x11,
     } }, 3);
 
     try fixture.apply(0, .{ .capture_finish = .{
@@ -2851,14 +3481,15 @@ test "compensation mints the new id at apply, not at proposal" {
 
     const original_id = fixture.set.state;
     const queued = try fixture.logic.onMutation(0, .{
-        .repeat = .{ .session_id = original_id, .timeout_seconds = 0 },
+        .repeat = .{ .session_id = original_id, .retry_time = 0 },
     });
     fixture.logic.commitMutation(queued.slice(), 0);
 
     try testing.expectEqual(@as(usize, 0), fixture.set.sessions.count());
     try testing.expectEqual(@as(usize, 1), fixture.set.replay_queue.count());
 
-    const seq = (try fixture.logic.onWheelTicker(0)).?;
+    var pool = PoolView{ .suitable = true };
+    const seq = (try fixture.logic.onWheelTicker(0, pool.view())).?;
     const plan = seq.items[seq.len - 1];
     try testing.expectEqual(state.LogOpTag.compensate, plan.kind);
     try testing.expectEqual(@as(usize, 1), fixture.set.replay_queue.count());
@@ -2881,14 +3512,15 @@ test "compensation resumes on the wheel ticker" {
     });
     fixture.logic.commitMutation(created.slice(), 0);
     const queued = try fixture.logic.onMutation(0, .{
-        .repeat = .{ .session_id = fixture.set.state, .timeout_seconds = 0 },
+        .repeat = .{ .session_id = fixture.set.state, .retry_time = 0 },
     });
     fixture.logic.commitMutation(queued.slice(), 0);
 
     // A full ring defers the proposal; the queue keeps the blob.
     const log = &fixture.logic.logs[0];
+    var pool = PoolView{ .suitable = true };
     while (log.canAccept()) _ = log.pushSlot();
-    try testing.expectError(error.Backpressured, fixture.logic.onWheelTicker(0));
+    try testing.expectError(error.Backpressured, fixture.logic.onWheelTicker(0, pool.view()));
     try testing.expectEqual(@as(usize, 1), fixture.set.replay_queue.count());
 
     while (log.status.len() > 0) {
@@ -2897,17 +3529,345 @@ test "compensation resumes on the wheel ticker" {
     }
     try testing.expect(log.canAccept());
 
-    const seq = (try fixture.logic.onWheelTicker(0)).?;
+    const seq = (try fixture.logic.onWheelTicker(0, pool.view())).?;
     const plan = seq.items[seq.len - 1];
     try testing.expectEqual(state.LogOpTag.compensate, plan.kind);
     try testing.expectEqual(@as(usize, 1), fixture.set.replay_queue.count());
+}
+
+test "the ticker asks for an address before it compensates" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const id = try devCreate(&fixture, "x");
+    try devApply(&fixture, .{ .park = .{ .session_id = id, .retry_time = 1, .bump = false } });
+
+    var pool = PoolView{ .suitable = false, .free = 2 };
+    const before = resources.nowRealtimeNs();
+    const seq = (try fixture.logic.onWheelTicker(0, pool.view())).?;
+    const after = resources.nowRealtimeNs();
+
+    // No connection yet: the head is delayed and the front is asked for the
+    // one free address of the name.
+    try testing.expectEqual(@as(u8, 1), seq.len);
+    try testing.expectEqual(state.LogOpTag.delay, seq.items[0].kind);
+    try testing.expectEqual(@as(usize, 1), pool.request_count);
+    try testing.expectEqual(@as(u16, 1), pool.requested_id);
+    try testing.expectEqual(@as(u8, 2), pool.requests[0]);
+
+    fixture.logic.commitMutation(seq.slice(), 0);
+
+    const due = (try fixture.set.replay_queue.peekRetryTime()).?;
+    const delay: u64 = @intCast(fixture.ctrl.cfg.compensator_delay.value());
+    try testing.expect(due >= before + delay);
+    try testing.expect(due <= after + delay);
+}
+
+test "the ticker parks the head when the name has no free address" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const id = try devCreate(&fixture, "x");
+    try devApply(&fixture, .{ .park = .{ .session_id = id, .retry_time = 1, .bump = false } });
+
+    var pool = PoolView{ .suitable = false, .free = null };
+    const before = resources.nowRealtimeNs();
+    const seq = (try fixture.logic.onWheelTicker(0, pool.view())).?;
+    const after = resources.nowRealtimeNs();
+
+    try testing.expectEqual(@as(u8, 1), seq.len);
+    try testing.expectEqual(state.LogOpTag.delay, seq.items[0].kind);
+    try testing.expectEqual(@as(usize, 0), pool.request_count);
+
+    fixture.logic.commitMutation(seq.slice(), 0);
+
+    const due = (try fixture.set.replay_queue.peekRetryTime()).?;
+    const delay: u64 = @intCast(fixture.ctrl.cfg.compensation_delay.value());
+    try testing.expect(due >= before + delay);
+    try testing.expect(due <= after + delay);
+}
+
+test "backpressure leaves the queue and the head untouched and asks for nothing" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const id = try devCreate(&fixture, "x");
+    try devApply(&fixture, .{ .park = .{ .session_id = id, .retry_time = 1, .bump = false } });
+    const before = try testing.allocator.dupe(u8, (try fixture.set.replay_queue.peek()).?);
+    defer testing.allocator.free(before);
+
+    const log = &fixture.logic.logs[0];
+    while (log.canAccept()) _ = log.pushSlot();
+
+    var pool = PoolView{ .suitable = false, .free = 0 };
+    try testing.expectError(error.Backpressured, fixture.logic.onWheelTicker(0, pool.view()));
+
+    try testing.expectEqual(@as(usize, 1), fixture.set.replay_queue.count());
+    try testing.expectEqual(@as(?u64, 1), try fixture.set.replay_queue.peekRetryTime());
+    try testing.expectEqualSlices(u8, before, (try fixture.set.replay_queue.peek()).?);
+    // A dial request without a delayed head would only multiply duplicates.
+    try testing.expectEqual(@as(usize, 0), pool.request_count);
+}
+
+test "the ticker plans at most one record per pass" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const first = try devCreate(&fixture, "a");
+    const second = try devCreate(&fixture, "b");
+    try devApply(&fixture, .{ .park = .{ .session_id = first, .retry_time = 1, .bump = false } });
+    try devApply(&fixture, .{ .park = .{ .session_id = second, .retry_time = 1, .bump = false } });
+    try testing.expectEqual(@as(usize, 2), fixture.set.replay_queue.count());
+
+    var pool = PoolView{ .suitable = true };
+    const seq = (try fixture.logic.onWheelTicker(0, pool.view())).?;
+    try testing.expectEqual(@as(u8, 1), seq.len);
+    try testing.expectEqual(state.LogOpTag.compensate, seq.items[0].kind);
+}
+
+test "a second pass before the record applies plans nothing" {
+    var fixture: ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try seedSessions(&fixture, 0, 1);
+    try fixture.apply(0, .{ .park = .{ .session_id = 1, .retry_time = 1, .bump = false } }, 3);
+    try testing.expectEqual(@as(usize, 1), fixture.sets[0].replay_queue.count());
+
+    var pool = PoolView{ .suitable = true };
+    const seq = (try fixture.logic.onWheelTicker(0, pool.view())).?;
+    try testing.expectEqual(state.LogOpTag.compensate, seq.items[0].kind);
+
+    // One link took the delivery task, so the record is on the log and its
+    // verdict is still open: the next pass must not plan another one.
+    fixture.logic.commitMutation(seq.slice(), 1);
+    try testing.expect((try fixture.logic.onWheelTicker(0, pool.view())) == null);
+    try testing.expectEqual(@as(usize, 1), fixture.sets[0].replay_queue.count());
+}
+
+test "a decided record lets the ticker plan again" {
+    var fixture: ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try seedSessions(&fixture, 0, 1);
+    try fixture.apply(0, .{ .park = .{ .session_id = 1, .retry_time = 1, .bump = false } }, 3);
+
+    var pool = PoolView{ .suitable = true };
+    const seq = (try fixture.logic.onWheelTicker(0, pool.view())).?;
+    const position = seq.items[0].position;
+    fixture.logic.commitMutation(seq.slice(), 1);
+
+    // The verdict arrives and the record applies as a rejected no-op, so the
+    // head did not move and the ticker may consider it again.
+    const log = &fixture.logic.logs[0];
+    log.statusAt(position).decide(.rejected);
+    log.noteDecided(position);
+    try fixture.place(0, .nop, seq.items[0].slice + 1, .committed);
+    _ = try fixture.logic.onBatchEnd(0);
+
+    try testing.expect(!fixture.logic.tickerGuarded(0, 1));
+    try testing.expectEqual(@as(usize, 1), fixture.sets[0].replay_queue.count());
+    const again = (try fixture.logic.onWheelTicker(0, pool.view())).?;
+    try testing.expectEqual(state.LogOpTag.compensate, again.items[again.len - 1].kind);
+}
+
+test "an applied delay wakes the ticker without waiting for the tick" {
+    var fixture: ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try seedSessions(&fixture, 0, 1);
+    try fixture.apply(0, .{ .park = .{ .session_id = 1, .retry_time = 1, .bump = false } }, 3);
+
+    var pool = PoolView{ .suitable = false, .free = null };
+    const seq = (try fixture.logic.onWheelTicker(0, pool.view())).?;
+    const position = seq.items[0].position;
+    try testing.expectEqual(state.LogOpTag.delay, seq.items[0].kind);
+    fixture.logic.commitMutation(seq.slice(), 1);
+
+    const log = &fixture.logic.logs[0];
+    log.statusAt(position).decide(.committed);
+    log.noteDecided(position);
+    try fixture.place(0, .nop, seq.items[0].slice + 1, .committed);
+    _ = try fixture.logic.onBatchEnd(0);
+
+    // The applied record released the guard and moved the head's due time, so
+    // the very next pass sees the new time instead of the old one.
+    try testing.expect(!fixture.logic.tickerGuarded(0, 1));
+    try testing.expect((try fixture.sets[0].replay_queue.peekRetryTime()).? > resources.nowRealtimeNs());
+    try testing.expect((try fixture.logic.onWheelTicker(0, pool.view())) == null);
+}
+
+test "a head without a known compensator is closed" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    var payload = [_]u8{ 1, 'x' };
+    const sd = state.SessionData{
+        .original_id = 77,
+        .compensator = "ghost",
+        .retry_count = 0,
+        .data = .{ .backing = &payload, .len = payload.len },
+    };
+    const bytes = try fixture.ctrl.encodeSessionData(&sd);
+    defer testing.allocator.free(bytes);
+    const blob = try fixture.ctrl.makeReplayBlob(1, 77, bytes);
+    defer testing.allocator.free(blob);
+    try fixture.set.replay_queue.push(blob);
+
+    var pool = PoolView{ .suitable = true };
+    const seq = (try fixture.logic.onWheelTicker(0, pool.view())).?;
+    const plan = seq.items[seq.len - 1];
+    try testing.expectEqual(state.LogOpTag.close, plan.kind);
+
+    var r = binary.Reader.init(plan.body);
+    const decoded = try decodeLogBody(&r, &.{});
+    switch (decoded.op) {
+        .close => |record| try testing.expectEqual(@as(u128, 77), record.session_id),
+        else => return error.CorruptInput,
+    }
+
+    fixture.logic.commitMutation(seq.slice(), 0);
+    try testing.expectEqual(@as(usize, 0), fixture.set.replay_queue.count());
+}
+
+test "repeat parks with the record's due time, not with now" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const id = try devCreate(&fixture, "x");
+    const due: u64 = 987_654;
+    try devApply(&fixture, .{ .repeat = .{ .session_id = id, .retry_time = due } });
+
+    try testing.expectEqual(@as(usize, 0), fixture.set.sessions.count());
+    try testing.expectEqual(@as(?u64, due), try fixture.set.replay_queue.peekRetryTime());
+    try testing.expectEqual(@as(?u128, id), try fixture.set.replay_queue.peekSessionId());
+}
+
+test "park bumps retry_count only when the record says so" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const quiet = try devCreate(&fixture, "a");
+    const loud = try devCreate(&fixture, "b");
+    fixture.set.sessions.get(quiet).?.data.retry_count = 4;
+    fixture.set.sessions.get(loud).?.data.retry_count = 4;
+
+    try devApply(&fixture, .{ .park = .{ .session_id = quiet, .retry_time = 10, .bump = false } });
+    try devApply(&fixture, .{ .park = .{ .session_id = loud, .retry_time = 20, .bump = true } });
+
+    try testing.expectEqual(@as(usize, 2), fixture.set.replay_queue.count());
+
+    const first = (try fixture.set.replay_queue.pop()).?;
+    defer testing.allocator.free(first);
+    try testing.expectEqual(@as(u128, quiet), std.mem.readInt(u128, first[8..][0..16], .little));
+    try testing.expectEqual(@as(u32, 4), try replay_queue.retryCountOf(first));
+
+    const second = (try fixture.set.replay_queue.pop()).?;
+    defer testing.allocator.free(second);
+    try testing.expectEqual(@as(u128, loud), std.mem.readInt(u128, second[8..][0..16], .little));
+    try testing.expectEqual(@as(u32, 5), try replay_queue.retryCountOf(second));
+}
+
+test "delay moves the head without touching the session data" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const id = try devCreate(&fixture, "keep");
+    fixture.set.sessions.get(id).?.data.retry_count = 3;
+    try devApply(&fixture, .{ .park = .{ .session_id = id, .retry_time = 10, .bump = false } });
+
+    const before = try testing.allocator.dupe(u8, (try fixture.set.replay_queue.peek()).?);
+    defer testing.allocator.free(before);
+
+    try devApply(&fixture, .{ .delay = .{ .retry_time = 50 } });
+
+    const after = (try fixture.set.replay_queue.peek()).?;
+    try testing.expectEqual(@as(?u64, 50), try fixture.set.replay_queue.peekRetryTime());
+    try testing.expectEqualSlices(u8, before[8..], after[8..]);
+    // `retry_count` survives: a delay is not an attempt.
+    try testing.expectEqual(@as(u32, 3), try replay_queue.retryCountOf(after));
+    try testing.expectEqualStrings("marker", try replay_queue.compensatorOf(after));
+}
+
+test "retry_count survives delay" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const id = try devCreate(&fixture, "x");
+    fixture.set.sessions.get(id).?.data.retry_count = 6;
+    try devApply(&fixture, .{ .park = .{ .session_id = id, .retry_time = 10, .bump = false } });
+    try devApply(&fixture, .{ .delay = .{ .retry_time = 99 } });
+
+    const head = (try fixture.set.replay_queue.peek()).?;
+    try testing.expectEqual(@as(u32, 6), try replay_queue.retryCountOf(head));
+    const sd = try blobSession(&fixture.ctrl, head);
+    defer freeSessionData(sd);
+    try testing.expectEqual(@as(u32, 6), sd.retry_count);
+}
+
+test "delay on an empty queue is a no-op" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try fixture.logic.applyDelay(0, 1, .{ .retry_time = 5 });
+    try testing.expectEqual(@as(usize, 0), fixture.set.replay_queue.count());
+    try testing.expectEqual(@as(u128, 1), fixture.set.state);
+}
+
+test "two replicas apply one delay and keep the same order" {
+    var first: Fixture = undefined;
+    try first.init();
+    defer first.deinit();
+
+    var second: Fixture = undefined;
+    try second.init();
+    defer second.deinit();
+
+    for ([_]*Fixture{ &first, &second }) |fixture| {
+        const a = try devCreate(fixture, "a");
+        const b = try devCreate(fixture, "b");
+        try devApply(fixture, .{ .park = .{ .session_id = a, .retry_time = 100, .bump = false } });
+        try devApply(fixture, .{ .park = .{ .session_id = b, .retry_time = 200, .bump = false } });
+        // The earlier blob moves behind the later one on both replicas.
+        try devApply(fixture, .{ .delay = .{ .retry_time = 300 } });
+    }
+
+    // `b` (due 200) now precedes the delayed `a` (due 300), identically on
+    // both replicas, byte for byte.
+    const expected = [_]struct { id: u128, due: u64 }{
+        .{ .id = 2, .due = 200 },
+        .{ .id = 1, .due = 300 },
+    };
+    for (expected) |want| {
+        const a = (try first.set.replay_queue.pop()).?;
+        defer testing.allocator.free(a);
+        const b = (try second.set.replay_queue.pop()).?;
+        defer testing.allocator.free(b);
+        try testing.expectEqualSlices(u8, a, b);
+        try testing.expectEqual(want.id, std.mem.readInt(u128, a[8..][0..16], .little));
+        try testing.expectEqual(want.due, std.mem.readInt(u64, a[0..8], .little));
+    }
+    try testing.expectEqual(@as(usize, 0), first.set.replay_queue.count());
+    try testing.expectEqual(@as(usize, 0), second.set.replay_queue.count());
 }
 
 test "the log body rejects a zero capture count" {
     var encode_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
     var w = binary.Writer.init(&encode_buf);
     try testing.expectError(error.ZeroCount, encodeLogBody(&w, .{
-        .capture = .{ .lost_host_id = 0, .host_id = 1, .host_state_id = 2, .n = 0 },
+        .capture = .{ .lost_host_id = 0, .host_id = 1, .host_state_id = 2, .n = 0, .retry_time = 0 },
     }, null));
     try testing.expectError(error.ZeroCount, encodeLogBody(&w, .{
         .capture_compensate = .{ .lost_host_id = 0, .host_id = 1, .host_state_id = 2, .n = 0 },
@@ -2943,7 +3903,7 @@ test "a cold start equals continuous operation" {
         .{ .append = .{ .session_id = 1, .payload = "!" } },
         .{ .create = .{ .compensator = "marker", .payload = "beta" } },
         .{ .overwrite = .{ .session_id = 1, .payload = "gamma" } },
-        .{ .repeat = .{ .session_id = 3, .timeout_seconds = 5 } },
+        .{ .repeat = .{ .session_id = 3, .retry_time = 5 } },
     };
 
     // The continuous path applies every op directly.
@@ -3027,7 +3987,7 @@ test "truncation never cuts an undecided isolation" {
     for (fixture.logic.logs) |*log| try fixture.ctrl.installBase(log, 200, &frontier);
 
     fixture.sets[2].state = 10;
-    try fixture.ctrl.applyIndexOp(&fixture.sets[2], .{ .create = .{ .compensator = "marker", .payload = "kept" } });
+    _ = try fixture.ctrl.applyIndexOp(&fixture.sets[2], .{ .create = .{ .compensator = "marker", .payload = "kept" } });
 
     var bodies: [16][cluster_transport.FRAME_CAP]u8 = undefined;
     var records: [16]RecoveryRecord = undefined;

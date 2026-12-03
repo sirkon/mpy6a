@@ -27,6 +27,7 @@
 const std = @import("std");
 const siggy = @import("siggy");
 const zunit = @import("zunit");
+const state = @import("state.zig");
 
 /// A byte count written with an optional binary suffix, e.g. `4096` or `4KiB`.
 pub const Bytes = zunit.Volume(.b).Siggy;
@@ -68,6 +69,426 @@ pub inline fn seconds(n: i64) Seconds {
 pub inline fn milliseconds(n: i64) Milliseconds {
     return Milliseconds.fromBase(n) catch unreachable;
 }
+
+/// The `compensators` block: one entry per compensator name, sorted by name.
+///
+/// ```text
+/// compensators = fixed {
+///   name1 = {
+///     conns = fixed { "10.0.0.2:60009" "10.0.0.3:60009" }
+///     policy = {
+///       yellow = { cpu = 0.5 mem = 0.5 io = 0.5 }
+///       red    = { cpu = 0.7 mem = 0.7 io = 0.7 }
+///     }
+///     backpressure = respect_red
+///   }
+/// }
+/// ```
+///
+/// The block is a flat list rather than a dictionary so the canonical order is
+/// explicit: names sort by bytes and every host derives the same
+/// `compensator_id` from the same document. `conns` keeps its declared order,
+/// which is the `addr_idx` of a delivery slot.
+pub const Compensators = struct {
+    entries: []const Entry = &.{},
+
+    pub const Entry = struct {
+        name: []const u8,
+        conns: []const state.NetworkAddr,
+        policy: Policy,
+        backpressure: state.Backpressure = .respect_red,
+    };
+
+    pub const Policy = struct {
+        yellow: state.Thresholds,
+        red: state.Thresholds,
+    };
+
+    /// The one-name registry the fixtures use: `marker` at `10.0.0.1:20301`.
+    pub const marker: Compensators = .{ .entries = &.{.{
+        .name = "marker",
+        .conns = &.{.{ .host = "10.0.0.1", .port = 20301 }},
+        .policy = .{
+            .yellow = .{ .cpu = 0.5, .io = 0.5, .mem = 0.5 },
+            .red = .{ .cpu = 0.7, .io = 0.7, .mem = 0.7 },
+        },
+    }} };
+
+    /// Decodes the `fixed { name = { ... } }` block. Names, addresses and the
+    /// entry list are copied into the value arena; malformed entries are
+    /// document errors, while the semantic rules (counts, ranges, duplicate
+    /// addresses) are `validate`'s.
+    pub fn decode(
+        self: *Compensators,
+        source_arena: std.mem.Allocator,
+        value_arena: std.mem.Allocator,
+        node: siggy.AstNode,
+        diag: *siggy.Diagnostic,
+    ) !void {
+        const tagged = switch (node) {
+            .tagged => |tagged| tagged,
+            else => return fail(
+                diag,
+                source_arena,
+                "compensators expects 'fixed {{ name = {{ conns = fixed {{ \"host:port\" }} policy = {{ ... }} }} }}'",
+                .{},
+            ),
+        };
+        if (!std.mem.eql(u8, tagged.tag, "fixed")) {
+            return fail(
+                diag,
+                source_arena,
+                "'{s}' is not a compensator table, expected 'fixed'",
+                .{tagged.tag},
+            );
+        }
+
+        const assigns = switch (tagged.block.*) {
+            .empty => {
+                self.entries = &.{};
+                return;
+            },
+            .document => |assigns| assigns,
+            else => return fail(
+                diag,
+                source_arena,
+                "compensators expects 'fixed {{ name = {{ ... }} }}'",
+                .{},
+            ),
+        };
+
+        var entries: std.ArrayList(Entry) = .empty;
+        for (assigns) |assign| {
+            try entries.append(value_arena, try decodeEntry(
+                source_arena,
+                value_arena,
+                assign.key,
+                assign.value,
+                diag,
+            ));
+        }
+
+        std.mem.sort(Entry, entries.items, {}, lessThanName);
+        self.entries = entries.items;
+    }
+
+    /// Emits the canonical `fixed { ... }` block. Names are sorted and
+    /// addresses keep their declared order, so the output re-parses into the
+    /// same registry.
+    pub fn encode(self: Compensators, allocator: std.mem.Allocator) ![]const u8 {
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        errdefer out.deinit();
+        const w = &out.writer;
+
+        try w.writeAll("fixed {");
+        for (self.entries) |entry| {
+            try w.print(" {s} = {{ conns = fixed {{", .{entry.name});
+            for (entry.conns) |addr| {
+                try w.print(" \"{s}:{d}\"", .{ addr.host, addr.port });
+            }
+            try w.writeAll(" } policy = {");
+            try w.print(" yellow = {{ cpu = {d} io = {d} mem = {d} }}", .{
+                entry.policy.yellow.cpu,
+                entry.policy.yellow.io,
+                entry.policy.yellow.mem,
+            });
+            try w.print(" red = {{ cpu = {d} io = {d} mem = {d} }} }}", .{
+                entry.policy.red.cpu,
+                entry.policy.red.io,
+                entry.policy.red.mem,
+            });
+            try w.print(" backpressure = {s} }}", .{@tagName(entry.backpressure)});
+        }
+        try w.writeAll(" }");
+
+        return out.toOwnedSlice();
+    }
+
+    fn lessThanName(_: void, a: Entry, b: Entry) bool {
+        return std.mem.order(u8, a.name, b.name) == .lt;
+    }
+
+    fn decodeEntry(
+        source_arena: std.mem.Allocator,
+        value_arena: std.mem.Allocator,
+        name: []const u8,
+        node: siggy.AstNode,
+        diag: *siggy.Diagnostic,
+    ) !Entry {
+        const block = switch (node) {
+            .block => |block| block,
+            else => return fail(
+                diag,
+                source_arena,
+                "compensator '{s}' expects a block",
+                .{name},
+            ),
+        };
+        const fields = switch (block.*) {
+            .document => |fields| fields,
+            else => return fail(
+                diag,
+                source_arena,
+                "compensator '{s}' expects a block",
+                .{name},
+            ),
+        };
+
+        var conns: ?[]const state.NetworkAddr = null;
+        var policy: ?Policy = null;
+        var backpressure: state.Backpressure = .respect_red;
+
+        for (fields) |field| {
+            if (std.mem.eql(u8, field.key, "conns")) {
+                conns = try decodeConns(source_arena, value_arena, name, field.value, diag);
+            } else if (std.mem.eql(u8, field.key, "policy")) {
+                policy = try decodePolicy(source_arena, name, field.value, diag);
+            } else if (std.mem.eql(u8, field.key, "backpressure")) {
+                const text = literalText(field.value) orelse return fail(
+                    diag,
+                    source_arena,
+                    "compensator '{s}' expects 'backpressure' to be 'respect_red' or 'ignore_red'",
+                    .{name},
+                );
+                backpressure = std.meta.stringToEnum(state.Backpressure, text) orelse return fail(
+                    diag,
+                    source_arena,
+                    "compensator '{s}' has unknown backpressure '{s}'",
+                    .{ name, text },
+                );
+            } else {
+                return fail(
+                    diag,
+                    source_arena,
+                    "compensator '{s}' has unknown key '{s}'",
+                    .{ name, field.key },
+                );
+            }
+        }
+
+        return .{
+            .name = try value_arena.dupe(u8, name),
+            .conns = conns orelse return fail(
+                diag,
+                source_arena,
+                "compensator '{s}' requires 'conns'",
+                .{name},
+            ),
+            .policy = policy orelse return fail(
+                diag,
+                source_arena,
+                "compensator '{s}' requires 'policy'",
+                .{name},
+            ),
+            .backpressure = backpressure,
+        };
+    }
+
+    fn decodeConns(
+        source_arena: std.mem.Allocator,
+        value_arena: std.mem.Allocator,
+        name: []const u8,
+        node: siggy.AstNode,
+        diag: *siggy.Diagnostic,
+    ) ![]const state.NetworkAddr {
+        const block = switch (node) {
+            .tagged => |tagged| if (std.mem.eql(u8, tagged.tag, "fixed"))
+                tagged.block
+            else
+                return fail(
+                    diag,
+                    source_arena,
+                    "compensator '{s}' expects 'conns = fixed {{ \"host:port\" ... }}'",
+                    .{name},
+                ),
+            .block => |block| block,
+            else => return fail(
+                diag,
+                source_arena,
+                "compensator '{s}' expects 'conns = fixed {{ \"host:port\" ... }}'",
+                .{name},
+            ),
+        };
+        const items = switch (block.*) {
+            .empty => return value_arena.alloc(state.NetworkAddr, 0),
+            .list => |items| items,
+            else => return fail(
+                diag,
+                source_arena,
+                "compensator '{s}' expects 'conns = fixed {{ \"host:port\" ... }}'",
+                .{name},
+            ),
+        };
+
+        const addrs = try value_arena.alloc(state.NetworkAddr, items.len);
+        for (items, 0..) |item, idx| {
+            const text = literalText(item) orelse return fail(
+                diag,
+                source_arena,
+                "compensator '{s}' conns are quoted \"host:port\" strings",
+                .{name},
+            );
+            const parsed = parseNetworkAddr(text) orelse return fail(
+                diag,
+                source_arena,
+                "compensator '{s}' has an invalid address '{s}', expected an IPv4 \"host:port\"",
+                .{ name, text },
+            );
+            addrs[idx] = .{
+                .host = try value_arena.dupe(u8, parsed.host),
+                .port = parsed.port,
+            };
+        }
+        return addrs;
+    }
+
+    fn decodePolicy(
+        source_arena: std.mem.Allocator,
+        name: []const u8,
+        node: siggy.AstNode,
+        diag: *siggy.Diagnostic,
+    ) !Policy {
+        const fields = switch (node) {
+            .block => |block| switch (block.*) {
+                .document => |fields| fields,
+                else => return fail(
+                    diag,
+                    source_arena,
+                    "compensator '{s}' expects 'policy = {{ yellow = {{ ... }} red = {{ ... }} }}'",
+                    .{name},
+                ),
+            },
+            else => return fail(
+                diag,
+                source_arena,
+                "compensator '{s}' expects 'policy = {{ yellow = {{ ... }} red = {{ ... }} }}'",
+                .{name},
+            ),
+        };
+
+        var yellow: ?state.Thresholds = null;
+        var red: ?state.Thresholds = null;
+        for (fields) |field| {
+            if (std.mem.eql(u8, field.key, "yellow")) {
+                yellow = try decodeThresholds(source_arena, name, field.value, diag);
+            } else if (std.mem.eql(u8, field.key, "red")) {
+                red = try decodeThresholds(source_arena, name, field.value, diag);
+            } else {
+                return fail(
+                    diag,
+                    source_arena,
+                    "compensator '{s}' policy has unknown key '{s}'",
+                    .{ name, field.key },
+                );
+            }
+        }
+
+        return .{
+            .yellow = yellow orelse return fail(
+                diag,
+                source_arena,
+                "compensator '{s}' policy requires 'yellow'",
+                .{name},
+            ),
+            .red = red orelse return fail(
+                diag,
+                source_arena,
+                "compensator '{s}' policy requires 'red'",
+                .{name},
+            ),
+        };
+    }
+
+    fn decodeThresholds(
+        source_arena: std.mem.Allocator,
+        name: []const u8,
+        node: siggy.AstNode,
+        diag: *siggy.Diagnostic,
+    ) !state.Thresholds {
+        const fields = switch (node) {
+            .block => |block| switch (block.*) {
+                .document => |fields| fields,
+                else => return fail(
+                    diag,
+                    source_arena,
+                    "compensator '{s}' expects '{{ cpu = .. io = .. mem = .. }}'",
+                    .{name},
+                ),
+            },
+            else => return fail(
+                diag,
+                source_arena,
+                "compensator '{s}' expects '{{ cpu = .. io = .. mem = .. }}'",
+                .{name},
+            ),
+        };
+
+        var thresholds: state.Thresholds = .{ .cpu = 0, .io = 0, .mem = 0 };
+        var seen: u3 = 0;
+        for (fields) |field| {
+            const slot: u3, const bit: u3 = if (std.mem.eql(u8, field.key, "cpu"))
+                .{ 0, 1 }
+            else if (std.mem.eql(u8, field.key, "io"))
+                .{ 1, 2 }
+            else if (std.mem.eql(u8, field.key, "mem"))
+                .{ 2, 4 }
+            else
+                return fail(
+                    diag,
+                    source_arena,
+                    "compensator '{s}' threshold has unknown key '{s}'",
+                    .{ name, field.key },
+                );
+            seen |= bit;
+
+            const text = literalText(field.value) orelse return fail(
+                diag,
+                source_arena,
+                "compensator '{s}' threshold '{s}' is not a number",
+                .{ name, field.key },
+            );
+            const value = std.fmt.parseFloat(f32, text) catch return fail(
+                diag,
+                source_arena,
+                "compensator '{s}' threshold '{s}' is not a number: '{s}'",
+                .{ name, field.key, text },
+            );
+            switch (slot) {
+                0 => thresholds.cpu = value,
+                1 => thresholds.io = value,
+                2 => thresholds.mem = value,
+                else => unreachable,
+            }
+        }
+        if (seen != 0b111) return fail(
+            diag,
+            source_arena,
+            "compensator '{s}' expects all of cpu, io and mem",
+            .{name},
+        );
+
+        return thresholds;
+    }
+
+    fn literalText(node: siggy.AstNode) ?[]const u8 {
+        return switch (node) {
+            .literal => |text| text,
+            .quoted => |text| text,
+            else => null,
+        };
+    }
+
+    fn fail(
+        diag: *siggy.Diagnostic,
+        allocator: std.mem.Allocator,
+        comptime fmt: []const u8,
+        args: anytype,
+    ) siggy.ParsingError {
+        diag.code = error.Custom;
+        diag.message = std.fmt.allocPrint(allocator, fmt, args) catch "";
+        return error.Custom;
+    }
+};
 
 /// Server config structure.
 ///
@@ -118,6 +539,26 @@ pub const Config = struct {
     base_interval: u32 = 1024,
     isolation_window_ms: Milliseconds = milliseconds(2000),
     compensation_delay: Seconds = seconds(10),
+
+    /// Client protocol parameters. `client_handshake_timeout` bounds the direct
+    /// and the reverse greetings; `shard_ping_timeout` and
+    /// `shard_pulse_timeout` are the shard's own ping and pulse values; the
+    /// remaining keys drive the compensation queue and the delivery machine.
+    client_handshake_timeout: Seconds = seconds(5),
+    shard_ping_timeout: Seconds = seconds(10),
+    shard_pulse_timeout: Milliseconds = milliseconds(4000),
+    session_max_bytes: Bytes = bytes(16 * 1024),
+    compensator_delay: Seconds = seconds(1),
+    compensator_metrics_stale: Seconds = seconds(30),
+    compensation_max_attempts: u32 = 0,
+    compensation_max_retransmits: u8 = 3,
+    compensation_ack_timeout: Milliseconds = milliseconds(1000),
+    max_client_conns: u16 = 1024,
+    compensator_dials: u16 = 64,
+
+    /// The compensator registry: name → addresses and backpressure policy, plus
+    /// the name's alphabetical `compensator_id`.
+    compensators: Compensators = .{},
 
     /// Write-ahead log parameters. Required: no valid document leaves the WAL
     /// module unopened, so there is no default and no `null` to fall back to.
@@ -467,6 +908,22 @@ pub const ParseError = error{
     InvalidInflightFrames,
     InvalidHandshakeSlots,
     InvalidClusterMode,
+    InvalidCompensators,
+    InvalidCompensatorName,
+    InvalidCompensatorConns,
+    InvalidCompensatorPolicy,
+    InvalidCompensatorDuplicateAddress,
+    InvalidClientHandshakeTimeout,
+    InvalidShardPingTimeout,
+    InvalidShardPulseTimeout,
+    InvalidSessionMaxBytes,
+    InvalidCompensatorDelay,
+    InvalidCompensatorMetricsStale,
+    InvalidCompensationMaxAttempts,
+    InvalidCompensationMaxRetransmits,
+    InvalidCompensationAckTimeout,
+    InvalidMaxClientConns,
+    InvalidCompensatorDials,
     OutOfMemory,
     MissingField,
     ParseSiggy,
@@ -517,6 +974,27 @@ pub const test_cpu_count: u16 = check_cpu_cores;
 /// - `base_interval >= 1`
 /// - `isolation_window_ms > 0`
 /// - `compensation_delay > 0`
+/// - `client_handshake_timeout > 0`
+/// - `shard_ping_timeout > 0`
+/// - `shard_pulse_timeout > 0`
+/// - `session_max_bytes > 0`
+/// - `compensator_delay > 0`
+/// - `compensator_metrics_stale > 0`
+/// - `compensation_max_attempts` is `0` (no limit) or any positive budget
+/// - `compensation_max_retransmits >= 1`
+/// - `compensation_ack_timeout > 0`
+/// - `max_client_conns >= 1`
+/// - `compensator_dials >= 1`
+///
+/// Rules for `compensators`:
+///
+/// - at most 1024 names
+/// - every name is 1..=255 bytes and the entries are strictly ascending (the
+///   decoder sorts them, so a duplicate name is a non-ascending pair)
+/// - every name has 1..=255 `conns` addresses
+/// - `0 <= yellow < red <= 1` on `cpu`, `io` and `mem`
+/// - every address parses as `"IPv4:port"` or `"localhost:port"` with a
+///   non-zero port, and no `host:port` appears under two names
 ///
 /// Rules for `wal`:
 ///
@@ -606,6 +1084,7 @@ pub fn Manager() type {
             };
 
             try validate(config, self.cpu_cores);
+            try validateCompensatorAddresses(config.compensators, self.allocator);
             return config;
         }
 
@@ -687,6 +1166,29 @@ fn validate(config: Config, cpu_cores: u16) ParseError!void {
     if (config.isolation_window_ms.value() <= 0) return error.InvalidIsolationWindow;
     if (config.compensation_delay.value() <= 0) return error.InvalidCompensationDelay;
 
+    if (config.client_handshake_timeout.value() <= 0) {
+        return error.InvalidClientHandshakeTimeout;
+    }
+    if (config.shard_ping_timeout.value() <= 0) return error.InvalidShardPingTimeout;
+    if (config.shard_pulse_timeout.value() <= 0) return error.InvalidShardPulseTimeout;
+    if ((config.session_max_bytes.value64() catch 0) == 0) return error.InvalidSessionMaxBytes;
+    if (config.compensator_delay.value() <= 0) return error.InvalidCompensatorDelay;
+    if (config.compensator_metrics_stale.value() <= 0) {
+        return error.InvalidCompensatorMetricsStale;
+    }
+    // `0` attempts means "no limit", and every other `u32` is a valid budget,
+    // so `InvalidCompensationMaxAttempts` has no reachable value here; it stays
+    // in the error set because the rule set is spelled out.
+    if (config.compensation_max_retransmits < 1) {
+        return error.InvalidCompensationMaxRetransmits;
+    }
+    if (config.compensation_ack_timeout.value() <= 0) {
+        return error.InvalidCompensationAckTimeout;
+    }
+    if (config.max_client_conns < 1) return error.InvalidMaxClientConns;
+    if (config.compensator_dials < 1) return error.InvalidCompensatorDials;
+
+    try validateCompensators(config.compensators);
     try validateWal(config.wal, config.host_index);
     try validateSnapshots(config.snapshots);
     try validateCluster(config);
@@ -701,6 +1203,47 @@ fn validate(config: Config, cpu_cores: u16) ParseError!void {
 
 /// The 1 MiB WAL block every `lba` has to divide.
 const wal_block: u32 = 1 << 20;
+
+/// Compensator rules that need no allocation: the table size, the names, the
+/// address count under a name, and the policy ranges. `decode` has already
+/// sorted the entries, so duplicate names show up as a non-ascending pair.
+/// No allocation, so it serves both the comptime check and `fromText`.
+fn validateCompensators(compensators: Compensators) ParseError!void {
+    if (compensators.entries.len > state.MAX_COMPENSATORS) {
+        return error.InvalidCompensators;
+    }
+
+    for (compensators.entries, 0..) |entry, idx| {
+        if (entry.name.len == 0 or entry.name.len > state.MAX_COMPENSATOR_NAME) {
+            return error.InvalidCompensatorName;
+        }
+        if (idx > 0 and
+            std.mem.order(u8, compensators.entries[idx - 1].name, entry.name) != .lt)
+        {
+            return error.InvalidCompensatorName;
+        }
+
+        if (entry.conns.len == 0 or entry.conns.len > state.MAX_COMPENSATOR_ADDRS) {
+            return error.InvalidCompensatorConns;
+        }
+
+        if (!validThresholds(entry.policy.yellow, entry.policy.red)) {
+            return error.InvalidCompensatorPolicy;
+        }
+    }
+}
+
+/// `0 <= yellow < red <= 1` on every parameter, and no NaN.
+fn validThresholds(yellow: state.Thresholds, red: state.Thresholds) bool {
+    return validBand(yellow.cpu, red.cpu) and
+        validBand(yellow.io, red.io) and
+        validBand(yellow.mem, red.mem);
+}
+
+fn validBand(yellow: f32, red: f32) bool {
+    if (std.math.isNan(yellow) or std.math.isNan(red)) return false;
+    return yellow >= 0 and yellow < red and red <= 1;
+}
 
 /// WAL rules: the battery geometry the whole write path is built on, plus the
 /// host slot the index group addresses. No allocation, so it serves both the
@@ -792,6 +1335,47 @@ fn parsePeerAddress(text: []const u8) ?std.Io.net.Ip4Address {
         return std.Io.net.Ip4Address.loopback(0);
     }
     return std.Io.net.Ip4Address.parse(text, 0) catch null;
+}
+
+/// Parses one `"host:port"` compensator address. The host is an IPv4 literal
+/// or `localhost`; the port is non-zero.
+fn parseNetworkAddr(text: []const u8) ?state.NetworkAddr {
+    const colon = std.mem.lastIndexOfScalar(u8, text, ':') orelse return null;
+    const host = text[0..colon];
+    if (parsePeerAddress(host) == null) return null;
+    const port = std.fmt.parseInt(u16, text[colon + 1 ..], 10) catch return null;
+    if (port == 0) return null;
+    return .{ .host = host, .port = port };
+}
+
+/// The registry rules that need allocation: every configured address parses,
+/// and one `host:port` cannot serve two names, or a connection could not be
+/// attributed. The same host under two names on different ports is two
+/// services and stays legal. Called from `fromText`, so the comptime check of
+/// the default document stays allocation-free.
+fn validateCompensatorAddresses(
+    compensators: Compensators,
+    allocator: std.mem.Allocator,
+) ParseError!void {
+    const Key = struct { host: [4]u8, port: u16 };
+
+    var owner: std.AutoHashMapUnmanaged(Key, []const u8) = .empty;
+    defer owner.deinit(allocator);
+
+    for (compensators.entries) |entry| {
+        for (entry.conns) |addr| {
+            const parsed = parsePeerAddress(addr.host) orelse return error.InvalidCompensatorConns;
+            const key: Key = .{ .host = parsed.bytes, .port = addr.port };
+            const slot = try owner.getOrPut(allocator, key);
+            if (slot.found_existing) {
+                if (!std.mem.eql(u8, slot.value_ptr.*, entry.name)) {
+                    return error.InvalidCompensatorDuplicateAddress;
+                }
+                continue;
+            }
+            slot.value_ptr.* = entry.name;
+        }
+    }
 }
 
 /// Checks a single core set: bounds, uniqueness and expanded length.
@@ -1480,6 +2064,310 @@ test "config rejects an isolation window not above the pulse timeout" {
     try testing.expectEqual(1001 * std.time.ns_per_ms, tuned.isolation_window_ms.value());
 }
 
+/// The `compensators` block of the design's §10 example, with the names in the
+/// wrong order on purpose: the decoder canonicalizes by name.
+const compensators_doc =
+    \\compensators = fixed {
+    \\  viper = {
+    \\    conns = fixed { "10.0.0.2:60009" "10.0.0.3:60009" }
+    \\    policy = { yellow = { cpu = 0.5 mem = 0.5 io = 0.5 } red = { cpu = 0.7 mem = 0.7 io = 0.7 } }
+    \\  }
+    \\  marker = {
+    \\    conns = fixed { "10.0.0.1:60009" }
+    \\    policy = { yellow = { cpu = 0.2 mem = 0.2 io = 0.2 } red = { cpu = 0.9 mem = 0.9 io = 0.9 } }
+    \\    backpressure = ignore_red
+    \\  }
+    \\}
+;
+
+/// The digest a controller derives from a parsed block: names number by
+/// alphabetical position from one, exactly as `Controller.init` does.
+fn digestOf(compensators: Compensators) [32]u8 {
+    var endpoints: [state.MAX_COMPENSATORS]state.CompensatorEndpoint = undefined;
+    for (compensators.entries, 0..) |entry, idx| {
+        endpoints[idx] = .{
+            .name = entry.name,
+            .id = @intCast(idx + 1),
+            .addrs = entry.conns,
+            .yellow = entry.policy.yellow,
+            .red = entry.policy.red,
+            .backpressure = entry.backpressure,
+        };
+    }
+    return state.digestCompensators(endpoints[0..compensators.entries.len]);
+}
+
+test "the compensators block parses the documented example" {
+    var manager = testManager();
+    defer manager.deinit();
+
+    const config = try manager.fromText(wal_doc ++ compensators_doc);
+    const entries = config.compensators.entries;
+    try testing.expectEqual(@as(usize, 2), entries.len);
+
+    // Names come back in byte order regardless of the document order.
+    try testing.expectEqualStrings("marker", entries[0].name);
+    try testing.expectEqualStrings("viper", entries[1].name);
+
+    // `conns` keeps its declared order: that is the `addr_idx`.
+    try testing.expectEqual(@as(usize, 2), entries[1].conns.len);
+    try testing.expectEqualStrings("10.0.0.2", entries[1].conns[0].host);
+    try testing.expectEqual(@as(u16, 60009), entries[1].conns[0].port);
+    try testing.expectEqualStrings("10.0.0.3", entries[1].conns[1].host);
+
+    try testing.expectEqual(@as(f32, 0.9), entries[0].policy.red.cpu);
+    try testing.expectEqual(state.Backpressure.ignore_red, entries[0].backpressure);
+    // The omitted key takes the documented default.
+    try testing.expectEqual(state.Backpressure.respect_red, entries[1].backpressure);
+}
+
+test "conns is required and non-empty" {
+    var manager = testManager();
+    defer manager.deinit();
+
+    const empty_conns =
+        wal_doc ++
+        \\compensators = fixed { a = { conns = fixed { } policy = { yellow = { cpu = 0.5 io = 0.5 mem = 0.5 } red = { cpu = 0.7 io = 0.7 mem = 0.7 } } } }
+        ;
+    try testing.expectError(error.InvalidCompensatorConns, manager.fromText(empty_conns));
+
+    const no_conns =
+        wal_doc ++
+        \\compensators = fixed { a = { policy = { yellow = { cpu = 0.5 io = 0.5 mem = 0.5 } red = { cpu = 0.7 io = 0.7 mem = 0.7 } } } }
+        ;
+    try testing.expectError(error.ParseSiggy, manager.fromText(no_conns));
+
+    const no_policy =
+        wal_doc ++
+        \\compensators = fixed { a = { conns = fixed { "10.0.0.1:1" } } }
+        ;
+    try testing.expectError(error.ParseSiggy, manager.fromText(no_policy));
+}
+
+test "a name longer than 255 bytes is refused" {
+    var manager = testManager();
+    defer manager.deinit();
+
+    const long: [256]u8 = @splat('a');
+    var doc: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer doc.deinit();
+    const w = &doc.writer;
+    try w.writeAll(wal_doc);
+    try w.writeAll("compensators = fixed { ");
+    try w.writeAll(long[0..]);
+    try w.writeAll(" = { conns = fixed { \"10.0.0.1:1\" } policy = { yellow = { cpu = 0.5 io = 0.5 mem = 0.5 } red = { cpu = 0.7 io = 0.7 mem = 0.7 } } } }\n");
+
+    try testing.expectError(error.InvalidCompensatorName, manager.fromText(doc.written()));
+}
+
+test "more than 255 addresses is refused" {
+    var manager = testManager();
+    defer manager.deinit();
+
+    var doc: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer doc.deinit();
+    const w = &doc.writer;
+    try w.writeAll(wal_doc);
+    try w.writeAll("compensators = fixed { a = { conns = fixed {");
+    for (0..256) |idx| {
+        try w.print(" \"10.0.0.{d}:1\"", .{idx % 256});
+    }
+    try w.writeAll(" } policy = { yellow = { cpu = 0.5 io = 0.5 mem = 0.5 } red = { cpu = 0.7 io = 0.7 mem = 0.7 } } } }");
+
+    try testing.expectError(error.InvalidCompensatorConns, manager.fromText(doc.written()));
+}
+
+test "one name may list one host on several ports" {
+    var manager = testManager();
+    defer manager.deinit();
+
+    const doc =
+        \\compensators = fixed {
+        \\  a = { conns = fixed { "10.0.0.1:1" "10.0.0.1:2" } policy = { yellow = { cpu = 0.5 io = 0.5 mem = 0.5 } red = { cpu = 0.7 io = 0.7 mem = 0.7 } } }
+        \\}
+    ;
+    const config = try manager.fromText(wal_doc ++ doc);
+    try testing.expectEqual(@as(usize, 2), config.compensators.entries[0].conns.len);
+
+    // The same host is a different service on another port, so two names may
+    // share it as long as no `host:port` repeats.
+    const split =
+        \\compensators = fixed {
+        \\  a = { conns = fixed { "10.0.0.1:1" } policy = { yellow = { cpu = 0.5 io = 0.5 mem = 0.5 } red = { cpu = 0.7 io = 0.7 mem = 0.7 } } }
+        \\  b = { conns = fixed { "10.0.0.1:2" } policy = { yellow = { cpu = 0.5 io = 0.5 mem = 0.5 } red = { cpu = 0.7 io = 0.7 mem = 0.7 } } }
+        \\}
+    ;
+    const both = try manager.fromText(wal_doc ++ split);
+    try testing.expectEqual(@as(usize, 2), both.compensators.entries.len);
+}
+
+test "an address under two names is refused" {
+    var manager = testManager();
+    defer manager.deinit();
+
+    const doc =
+        \\compensators = fixed {
+        \\  a = { conns = fixed { "10.0.0.1:1" } policy = { yellow = { cpu = 0.5 io = 0.5 mem = 0.5 } red = { cpu = 0.7 io = 0.7 mem = 0.7 } } }
+        \\  b = { conns = fixed { "10.0.0.1:1" } policy = { yellow = { cpu = 0.5 io = 0.5 mem = 0.5 } red = { cpu = 0.7 io = 0.7 mem = 0.7 } } }
+        \\}
+    ;
+    try testing.expectError(error.InvalidCompensatorDuplicateAddress, manager.fromText(wal_doc ++ doc));
+
+    // `localhost` and its loopback literal are the same address.
+    const alias =
+        \\compensators = fixed {
+        \\  a = { conns = fixed { "localhost:1" } policy = { yellow = { cpu = 0.5 io = 0.5 mem = 0.5 } red = { cpu = 0.7 io = 0.7 mem = 0.7 } } }
+        \\  b = { conns = fixed { "127.0.0.1:1" } policy = { yellow = { cpu = 0.5 io = 0.5 mem = 0.5 } red = { cpu = 0.7 io = 0.7 mem = 0.7 } } }
+        \\}
+    ;
+    try testing.expectError(error.InvalidCompensatorDuplicateAddress, manager.fromText(wal_doc ++ alias));
+}
+
+test "policy keeps zero at or below yellow and yellow below red" {
+    var manager = testManager();
+    defer manager.deinit();
+
+    const prefix = wal_doc ++ "compensators = fixed { a = { conns = fixed { \"10.0.0.1:1\" } policy = { ";
+    // Yellow above red on one parameter.
+    try testing.expectError(
+        error.InvalidCompensatorPolicy,
+        manager.fromText(prefix ++ "yellow = { cpu = 0.8 io = 0.5 mem = 0.5 } red = { cpu = 0.7 io = 0.7 mem = 0.7 } } } }"),
+    );
+    // Red above one.
+    try testing.expectError(
+        error.InvalidCompensatorPolicy,
+        manager.fromText(prefix ++ "yellow = { cpu = 0.5 io = 0.5 mem = 0.5 } red = { cpu = 1.1 io = 0.7 mem = 0.7 } } } }"),
+    );
+    // Negative yellow.
+    try testing.expectError(
+        error.InvalidCompensatorPolicy,
+        manager.fromText(prefix ++ "yellow = { cpu = -0.1 io = 0.5 mem = 0.5 } red = { cpu = 0.7 io = 0.7 mem = 0.7 } } } }"),
+    );
+    // The full band is legal: zero at yellow and one at red.
+    const edge = try manager.fromText(prefix ++
+        "yellow = { cpu = 0 io = 0 mem = 0 } red = { cpu = 1 io = 1 mem = 1 } } } }");
+    try testing.expectEqual(@as(f32, 0), edge.compensators.entries[0].policy.yellow.cpu);
+    try testing.expectEqual(@as(f32, 1), edge.compensators.entries[0].policy.red.cpu);
+}
+
+test "the digest is independent of the document order of names" {
+    var manager = testManager();
+    defer manager.deinit();
+
+    const reversed =
+        \\compensators = fixed {
+        \\  marker = {
+        \\    conns = fixed { "10.0.0.1:60009" }
+        \\    policy = { yellow = { cpu = 0.2 mem = 0.2 io = 0.2 } red = { cpu = 0.9 mem = 0.9 io = 0.9 } }
+        \\    backpressure = ignore_red
+        \\  }
+        \\  viper = {
+        \\    conns = fixed { "10.0.0.2:60009" "10.0.0.3:60009" }
+        \\    policy = { yellow = { cpu = 0.5 mem = 0.5 io = 0.5 } red = { cpu = 0.7 mem = 0.7 io = 0.7 } }
+        \\  }
+        \\}
+    ;
+
+    const first = try manager.fromText(wal_doc ++ compensators_doc);
+    const second = try manager.fromText(wal_doc ++ reversed);
+    try testing.expectEqualSlices(u8, &digestOf(first.compensators), &digestOf(second.compensators));
+
+    // Two hosts rendering the same document agree too.
+    const rendered = try first.compensators.encode(testing.allocator);
+    defer testing.allocator.free(rendered);
+    const again_doc = try std.fmt.allocPrint(testing.allocator, "{s}compensators = {s}\n", .{ wal_doc, rendered });
+    defer testing.allocator.free(again_doc);
+    const again = try manager.fromText(again_doc);
+    try testing.expectEqualSlices(u8, &digestOf(first.compensators), &digestOf(again.compensators));
+}
+
+test "a reordered conns list under one name changes the digest" {
+    var manager = testManager();
+    defer manager.deinit();
+
+    const reordered =
+        \\compensators = fixed {
+        \\  viper = {
+        \\    conns = fixed { "10.0.0.3:60009" "10.0.0.2:60009" }
+        \\    policy = { yellow = { cpu = 0.5 mem = 0.5 io = 0.5 } red = { cpu = 0.7 mem = 0.7 io = 0.7 } }
+        \\  }
+        \\}
+    ;
+
+    const sorted = try manager.fromText(wal_doc ++ compensators_doc);
+    const shuffled = try manager.fromText(wal_doc ++ reordered);
+    try testing.expect(!std.mem.eql(
+        u8,
+        &digestOf(sorted.compensators),
+        &digestOf(shuffled.compensators),
+    ));
+}
+
+test "the client protocol keys take the documented defaults" {
+    var manager = testManager();
+    defer manager.deinit();
+
+    const config = try manager.fromText(wal_doc);
+    try testing.expectEqual(5 * std.time.ns_per_s, config.client_handshake_timeout.value());
+    try testing.expectEqual(10 * std.time.ns_per_s, config.shard_ping_timeout.value());
+    try testing.expectEqual(4000 * std.time.ns_per_ms, config.shard_pulse_timeout.value());
+    try testing.expectEqual(@as(u128, 16 * 1024), config.session_max_bytes.value64() catch 0);
+    try testing.expectEqual(1 * std.time.ns_per_s, config.compensator_delay.value());
+    try testing.expectEqual(30 * std.time.ns_per_s, config.compensator_metrics_stale.value());
+    try testing.expectEqual(@as(u32, 0), config.compensation_max_attempts);
+    try testing.expectEqual(@as(u8, 3), config.compensation_max_retransmits);
+    try testing.expectEqual(1000 * std.time.ns_per_ms, config.compensation_ack_timeout.value());
+    try testing.expectEqual(@as(u16, 1024), config.max_client_conns);
+    try testing.expectEqual(@as(u16, 64), config.compensator_dials);
+    try testing.expectEqual(@as(usize, 0), config.compensators.entries.len);
+}
+
+test "zero timeouts and sizes are refused" {
+    var manager = testManager();
+    defer manager.deinit();
+
+    try testing.expectError(
+        error.InvalidClientHandshakeTimeout,
+        manager.fromText(wal_doc ++ "client_handshake_timeout = 0s"),
+    );
+    try testing.expectError(
+        error.InvalidShardPingTimeout,
+        manager.fromText(wal_doc ++ "shard_ping_timeout = 0s"),
+    );
+    try testing.expectError(
+        error.InvalidShardPulseTimeout,
+        manager.fromText(wal_doc ++ "shard_pulse_timeout = 0ms"),
+    );
+    try testing.expectError(
+        error.InvalidSessionMaxBytes,
+        manager.fromText(wal_doc ++ "session_max_bytes = 0"),
+    );
+    try testing.expectError(
+        error.InvalidCompensatorDelay,
+        manager.fromText(wal_doc ++ "compensator_delay = 0s"),
+    );
+    try testing.expectError(
+        error.InvalidCompensatorMetricsStale,
+        manager.fromText(wal_doc ++ "compensator_metrics_stale = 0s"),
+    );
+    try testing.expectError(
+        error.InvalidCompensationMaxRetransmits,
+        manager.fromText(wal_doc ++ "compensation_max_retransmits = 0"),
+    );
+    try testing.expectError(
+        error.InvalidCompensationAckTimeout,
+        manager.fromText(wal_doc ++ "compensation_ack_timeout = 0ms"),
+    );
+    try testing.expectError(
+        error.InvalidMaxClientConns,
+        manager.fromText(wal_doc ++ "max_client_conns = 0"),
+    );
+    try testing.expectError(
+        error.InvalidCompensatorDials,
+        manager.fromText(wal_doc ++ "compensator_dials = 0"),
+    );
+}
+
 test "the rendered default document re-parses" {
     var manager = testManager();
     defer manager.deinit();
@@ -1496,6 +2384,13 @@ test "the rendered default document re-parses" {
     // default, while the removed keys are gone.
     try testing.expect(std.mem.indexOf(u8, text, "index_cores = { 4..7 }") != null);
     try testing.expect(std.mem.indexOf(u8, text, "pending_handoffs = 0") != null);
+    // The client protocol keys and the empty registry block are part of the
+    // default document, and each re-parses into its documented default.
+    try testing.expect(std.mem.indexOf(u8, text, "client_handshake_timeout = 5s") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "shard_ping_timeout = 10s") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "shard_pulse_timeout = 4000ms") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "session_max_bytes = 16384") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "compensators = fixed { }") != null);
     try testing.expect(std.mem.indexOf(u8, text, "fronts") == null);
     try testing.expect(std.mem.indexOf(u8, text, "front_cores") == null);
     try testing.expect(std.mem.indexOf(u8, text, "index_inbox_capacity") == null);
@@ -1515,4 +2410,22 @@ test "the rendered default document re-parses" {
     try testing.expectEqual(@as(u32, 8), config.snapshots.slots);
     try testing.expectEqual(@as(u32, 8), config.snapshots.registry_keep);
     try testing.expectEqual(@as(u16, 60006), config.port);
+    try testing.expectEqual(@as(usize, 0), config.compensators.entries.len);
+}
+
+test "the repository config document parses" {
+    var manager = testManager();
+    defer manager.deinit();
+
+    // `mpy6a.cfg` is the document the daemon starts from by default, so it must
+    // stay a valid document: the registry block and every client key included.
+    const config = try manager.fromFile("mpy6a.cfg");
+
+    try testing.expectEqual(@as(usize, 1), config.compensators.entries.len);
+    try testing.expectEqualStrings("name1", config.compensators.entries[0].name);
+    try testing.expectEqual(@as(usize, 2), config.compensators.entries[0].conns.len);
+    try testing.expectEqual(state.Backpressure.respect_red, config.compensators.entries[0].backpressure);
+    try testing.expectEqual(5 * std.time.ns_per_s, config.client_handshake_timeout.value());
+    try testing.expectEqual(@as(u16, 1024), config.max_client_conns);
+    try testing.expectEqual(@as(u16, 64), config.compensator_dials);
 }

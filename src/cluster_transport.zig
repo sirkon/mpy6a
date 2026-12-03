@@ -14,14 +14,18 @@ const reorder_buffer = @import("reorder_buffer.zig");
 const res_handle = @import("resources_handle.zig");
 
 /// Bumped on any incompatible change of the greet or the frame layout.
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
+
+/// The compensator registry digest both handshake sides exchange, in bytes.
+pub const DIGEST_LEN = 32;
 
 /// The dialer's fixed greeting: `version: u16, host_idx: u8, index_idx: u16,
-/// ring_ops_exponent: u8`.
-pub const GREET_LEN = 6;
+/// ring_ops_exponent: u8, compensators_digest: [32]u8`.
+pub const GREET_LEN = 6 + DIGEST_LEN;
 
-/// The acceptor's fixed reply: the greet fields plus the two-byte verdict.
-pub const REPLY_LEN = 8;
+/// The acceptor's fixed reply: the greet fields, the two-byte verdict and the
+/// digest.
+pub const REPLY_LEN = 8 + DIGEST_LEN;
 
 /// The smallest legal control or transport frame: prefix, vector clock, op and
 /// the empty payload length.
@@ -81,7 +85,7 @@ pub const OP_DELIVER_SNAPSHOT: u8 = 0x13;
 pub const OP_DELIVER_SNAPSHOT_RESPONSE: u8 = 0x14;
 pub const OP_DELIVER_SNAPSHOT_COMMIT: u8 = 0x15;
 
-/// Consensus-wire ops. `0x2C..0x7F` are reserved.
+/// Consensus-wire ops. `0x2E..0x7F` are reserved.
 pub const OP_CREATE: u8 = 0x20;
 pub const OP_APPEND: u8 = 0x21;
 pub const OP_OVERWRITE: u8 = 0x22;
@@ -94,6 +98,11 @@ pub const OP_CAPTURE_COMPENSATE: u8 = 0x28;
 pub const OP_NOP: u8 = 0x29;
 pub const OP_CAPTURE_FINISH: u8 = 0x2A;
 pub const OP_BASE: u8 = 0x2B;
+/// The two records the compensation queue authors. They carry no separate
+/// payload codec: a record travels as its own log body, so the frame's op code
+/// only names the kind (`state.LogOpTag.delay`/`.park`).
+pub const OP_DELAY: u8 = 0x2C;
+pub const OP_PARK: u8 = 0x2D;
 
 /// The flat `Decision` kind byte. Tags `5..255` are reserved and malformed at
 /// decode.
@@ -143,6 +152,7 @@ pub const Verdict = enum(u8) {
     peer_address_mismatch = 6,
     invalid_host = 7,
     ring_ops_mismatch = 8,
+    compensators_mismatch = 9,
 };
 
 /// The per-link lifecycle. A candidate is `parked` while the switch predicate
@@ -410,6 +420,9 @@ pub const Greet = struct {
     host_idx: u8,
     index_idx: u16,
     ring_ops_exponent: u8,
+    /// The dialer's compensator registry digest; the acceptor refuses a link
+    /// when it differs from its own.
+    compensators_digest: [DIGEST_LEN]u8,
 };
 
 /// The acceptor's answer. A front-side reject carries `0xFFFF` in `index_idx`,
@@ -420,11 +433,13 @@ pub const Reply = struct {
     index_idx: u16,
     ring_ops_exponent: u8,
     verdict: Verdict,
+    /// The acceptor's compensator registry digest, checked by the dialer.
+    compensators_digest: [DIGEST_LEN]u8,
 };
 
 pub const DecodeError = error{UnknownVerdict};
 
-/// Writes the six greet bytes, little endian and packed.
+/// Writes the greet bytes, little endian and packed.
 pub fn encodeGreet(greet: Greet, dst: *[GREET_LEN]u8) void {
     var pos: usize = 0;
 
@@ -432,6 +447,8 @@ pub fn encodeGreet(greet: Greet, dst: *[GREET_LEN]u8) void {
     pos += appendScalar(dst.ptr + pos, greet.host_idx);
     pos += appendScalar(dst.ptr + pos, greet.index_idx);
     pos += appendScalar(dst.ptr + pos, greet.ring_ops_exponent);
+    @memcpy(dst[pos..][0..DIGEST_LEN], &greet.compensators_digest);
+    pos += DIGEST_LEN;
 
     std.debug.assert(pos == GREET_LEN);
 }
@@ -443,6 +460,8 @@ pub fn decodeGreet(src: *const [GREET_LEN]u8) Greet {
     const host_idx = r.getScalar(u8) catch unreachable;
     const index_idx = r.getScalar(u16) catch unreachable;
     const ring_ops_exponent = r.getScalar(u8) catch unreachable;
+    const compensators_digest: [DIGEST_LEN]u8 = src[r.pos..][0..DIGEST_LEN].*;
+    r.pos += DIGEST_LEN;
 
     std.debug.assert(r.pos == GREET_LEN);
 
@@ -451,10 +470,11 @@ pub fn decodeGreet(src: *const [GREET_LEN]u8) Greet {
         .host_idx = host_idx,
         .index_idx = index_idx,
         .ring_ops_exponent = ring_ops_exponent,
+        .compensators_digest = compensators_digest,
     };
 }
 
-/// Writes the eight reply bytes. The verdict is a two-byte code on the wire.
+/// Writes the reply bytes. The verdict is a two-byte code on the wire.
 pub fn encodeReply(reply: Reply, dst: *[REPLY_LEN]u8) void {
     var pos: usize = 0;
 
@@ -463,6 +483,8 @@ pub fn encodeReply(reply: Reply, dst: *[REPLY_LEN]u8) void {
     pos += appendScalar(dst.ptr + pos, reply.index_idx);
     pos += appendScalar(dst.ptr + pos, reply.ring_ops_exponent);
     pos += appendScalar(dst.ptr + pos, @as(u16, @backingInt(reply.verdict)));
+    @memcpy(dst[pos..][0..DIGEST_LEN], &reply.compensators_digest);
+    pos += DIGEST_LEN;
 
     std.debug.assert(pos == REPLY_LEN);
 }
@@ -475,10 +497,12 @@ pub fn decodeReply(src: *const [REPLY_LEN]u8) DecodeError!Reply {
     const index_idx = r.getScalar(u16) catch unreachable;
     const ring_ops_exponent = r.getScalar(u8) catch unreachable;
     const verdict_code = r.getScalar(u16) catch unreachable;
+    const compensators_digest: [DIGEST_LEN]u8 = src[r.pos..][0..DIGEST_LEN].*;
+    r.pos += DIGEST_LEN;
 
     std.debug.assert(r.pos == REPLY_LEN);
 
-    if (verdict_code > @backingInt(Verdict.ring_ops_mismatch)) {
+    if (verdict_code > @backingInt(Verdict.compensators_mismatch)) {
         return error.UnknownVerdict;
     }
 
@@ -488,6 +512,7 @@ pub fn decodeReply(src: *const [REPLY_LEN]u8) DecodeError!Reply {
         .index_idx = index_idx,
         .ring_ops_exponent = ring_ops_exponent,
         .verdict = @fromBackingInt(@as(u8, @intCast(verdict_code))),
+        .compensators_digest = compensators_digest,
     };
 }
 
@@ -1584,6 +1609,8 @@ test "the verdict, op and link state numbers are the pinned ones" {
     try expectEqual(@as(u8, 0x29), OP_NOP);
     try expectEqual(@as(u8, 0x2A), OP_CAPTURE_FINISH);
     try expectEqual(@as(u8, 0x2B), OP_BASE);
+    try expectEqual(@as(u8, 0x2C), OP_DELAY);
+    try expectEqual(@as(u8, 0x2D), OP_PARK);
 
     try expectEqual(@as(u8, 0), @backingInt(DecisionKind.confirmed));
     try expectEqual(@as(u8, 1), @backingInt(DecisionKind.rejected_update_yourself));
@@ -1626,13 +1653,15 @@ test "every op code maps to its wire class" {
     try expectEqual(@as(?FrameClass, .consensus), frameClass(OP_NOP));
     try expectEqual(@as(?FrameClass, .consensus), frameClass(OP_CAPTURE_FINISH));
     try expectEqual(@as(?FrameClass, .consensus), frameClass(OP_BASE));
+    try expectEqual(@as(?FrameClass, .consensus), frameClass(OP_DELAY));
+    try expectEqual(@as(?FrameClass, .consensus), frameClass(OP_PARK));
 
     // Reserved values inside a valid range still belong to that class.
     try expectEqual(@as(?FrameClass, .control), frameClass(0x04));
     try expectEqual(@as(?FrameClass, .control), frameClass(0x0F));
     try expectEqual(@as(?FrameClass, .transport), frameClass(0x16));
     try expectEqual(@as(?FrameClass, .transport), frameClass(0x1F));
-    try expectEqual(@as(?FrameClass, .consensus), frameClass(0x2C));
+    try expectEqual(@as(?FrameClass, .consensus), frameClass(0x2E));
     try expectEqual(@as(?FrameClass, .consensus), frameClass(0x7F));
 
     // `0x80..0xFF` has no class.
@@ -1641,21 +1670,26 @@ test "every op code maps to its wire class" {
 }
 
 test "greet and reply round-trip" {
+    var digest: [DIGEST_LEN]u8 = undefined;
+    for (&digest, 0..) |*byte, idx| byte.* = @truncate(idx);
+
     var greet_bytes: [GREET_LEN]u8 = undefined;
     const greet = Greet{
         .version = VERSION,
         .host_idx = 3,
         .index_idx = 0x1234,
         .ring_ops_exponent = 12,
+        .compensators_digest = digest,
     };
     encodeGreet(greet, &greet_bytes);
 
-    try expectEqual(@as(u8, 0x01), greet_bytes[0]);
+    try expectEqual(@as(u8, 0x02), greet_bytes[0]);
     try expectEqual(@as(u8, 0x00), greet_bytes[1]);
     try expectEqual(@as(u8, 3), greet_bytes[2]);
     try expectEqual(@as(u8, 0x34), greet_bytes[3]);
     try expectEqual(@as(u8, 0x12), greet_bytes[4]);
     try expectEqual(@as(u8, 12), greet_bytes[5]);
+    try expectEqualSlices(u8, &digest, greet_bytes[6..][0..DIGEST_LEN]);
     try expectEqual(greet, decodeGreet(&greet_bytes));
 
     var reply_bytes: [REPLY_LEN]u8 = undefined;
@@ -1665,13 +1699,36 @@ test "greet and reply round-trip" {
         .index_idx = 2,
         .ring_ops_exponent = 12,
         .verdict = .peer_address_mismatch,
+        .compensators_digest = digest,
     };
     encodeReply(reply, &reply_bytes);
 
     try expectEqual(@as(u8, 12), reply_bytes[5]);
     try expectEqual(@as(u8, 6), reply_bytes[6]);
     try expectEqual(@as(u8, 0), reply_bytes[7]);
+    try expectEqualSlices(u8, &digest, reply_bytes[8..][0..DIGEST_LEN]);
     try expectEqual(reply, try decodeReply(&reply_bytes));
+}
+
+test "the handshake carries the registry digest at its documented width" {
+    try expectEqual(@as(usize, 38), GREET_LEN);
+    try expectEqual(@as(usize, 40), REPLY_LEN);
+    try expectEqual(@as(u16, 2), VERSION);
+}
+
+test "a compensators_mismatch verdict survives the wire" {
+    var reply_bytes: [REPLY_LEN]u8 = undefined;
+    encodeReply(.{
+        .version = VERSION,
+        .host_idx = 1,
+        .index_idx = 0,
+        .ring_ops_exponent = 12,
+        .verdict = .compensators_mismatch,
+        .compensators_digest = @splat(0),
+    }, &reply_bytes);
+
+    const reply = try decodeReply(&reply_bytes);
+    try expectEqual(Verdict.compensators_mismatch, reply.verdict);
 }
 
 test "greet roundtrips the ring exponent" {
@@ -1683,9 +1740,10 @@ test "greet roundtrips the ring exponent" {
             .host_idx = 1,
             .index_idx = 0,
             .ring_ops_exponent = exponent,
+            .compensators_digest = @splat(0),
         };
         encodeGreet(greet, &bytes);
-        try expectEqual(exponent, bytes[GREET_LEN - 1]);
+        try expectEqual(exponent, bytes[5]);
         try expectEqual(exponent, decodeGreet(&bytes).ring_ops_exponent);
     }
 }
@@ -1698,6 +1756,7 @@ test "a front-side reject carries the 0xFFFF index sentinel" {
         .index_idx = 0xFFFF,
         .ring_ops_exponent = 12,
         .verdict = .version_mismatch,
+        .compensators_digest = @splat(0),
     }, &reply_bytes);
 
     const reply = try decodeReply(&reply_bytes);
@@ -1709,7 +1768,7 @@ test "a front-side reject carries the 0xFFFF index sentinel" {
 test "an unknown verdict code is a decode error" {
     var reply_bytes: [REPLY_LEN]u8 = undefined;
     @memset(&reply_bytes, 0);
-    reply_bytes[6] = 9;
+    reply_bytes[6] = 10;
     reply_bytes[7] = 0;
 
     try std.testing.expectError(error.UnknownVerdict, decodeReply(&reply_bytes));
@@ -2920,4 +2979,9 @@ test "a diag over the cap is malformed" {
     const len = try encodeLogDelivery(&buf, .{ .delivery_failure = .{ .diag = &at_cap } });
     const got = try decodeLogDelivery(buf[0..len]);
     try expectEqual(DIAG_CAP, got.delivery_failure.diag.len);
+}
+
+test "the client and peer codecs agree on the frame cap" {
+    const client_protocol = @import("client_protocol.zig");
+    try std.testing.expectEqual(FRAME_CAP, client_protocol.FRAME_CAP);
 }
