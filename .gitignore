@@ -17,6 +17,9 @@
 zig-pkg/
 zig-out/
 
+mpy6a.wal
+mpy6a.cfg
+
 # Dependency directories (remove the comment below to include it)
 # vendor/
 
