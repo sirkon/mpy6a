@@ -2148,6 +2148,7 @@ const Fixture = struct {
             ".zig-cache/tmp/{s}",
             .{self.tmp.sub_path[0..]},
         );
+        const shm = resources.testShmFor(self.dir) orelse return error.SkipZigTest;
         self.cfg = .{
             .indexes = 1,
             .elephants = 1,
@@ -2157,7 +2158,7 @@ const Fixture = struct {
             .ring_slots_capacity = 4096,
             .ring_ops_exponent = 4,
             .base_interval = base_interval,
-            .wal = .{ .plain = .{ .dir = self.dir, .buffers = 32, .lba = config.kib(1) } },
+            .wal = .{ .shmem = .{ .shm = shm, .dir = self.dir, .buffers = 32, .lba = config.kib(1) } },
             .logging = .{
                 .method = .{ .json = {} },
                 .pool_capacity = 64,
@@ -2245,7 +2246,7 @@ fn createWalFile(ctrl: *resources.Controller, host: u8, index: u16, tag: u128) !
     const path = try wal.walPath(testing.allocator, dir, host, index, tag);
     defer testing.allocator.free(path);
 
-    const fd_raw = std.os.linux.open(path, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, 0o644);
+    const fd_raw = std.os.linux.open(path, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .DIRECT = true }, 0o644);
     const errno = std.os.linux.errno(fd_raw);
     if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
     _ = std.os.linux.close(@intCast(fd_raw));
@@ -2532,6 +2533,7 @@ const ClusterFixture = struct {
             ".zig-cache/tmp/{s}",
             .{self.tmp.sub_path[0..]},
         );
+        const shm = resources.testShmFor(self.dir) orelse return error.SkipZigTest;
         self.cfg = .{
             .indexes = 1,
             .elephants = 1,
@@ -2541,7 +2543,8 @@ const ClusterFixture = struct {
             .ring_slots_capacity = 4096,
             .ring_ops_exponent = 4,
             .base_interval = base_interval,
-            .wal = .{ .plain = .{
+            .wal = .{ .shmem = .{
+                .shm = shm,
                 .dir = self.dir,
                 .buffers = 32,
                 .hosts = CLUSTER_HOSTS,

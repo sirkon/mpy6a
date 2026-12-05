@@ -640,6 +640,49 @@ pub const ClientPool = struct {
     }
 };
 
+/// The filesystem type of a tmpfs, from `statfs`'s `f_type`.
+const tmpfs_magic: i64 = 0x01021994;
+
+/// Whether an errno is a filesystem refusing direct I/O. Both answers are the
+/// WAL's `WalDirectUnsupported`; everything else keeps its ordinary mapping, so
+/// this never hides a missing file behind a direct-I/O story.
+fn directFailure(errno: std.os.linux.E) bool {
+    return switch (errno) {
+        .INVAL, .OPNOTSUPP => true,
+        else => false,
+    };
+}
+
+/// The name prefix fixtures mint their batteries under. A battery named this
+/// way belongs to the test that made it, so releasing it removes the file too;
+/// a configured battery never carries the prefix and is never unlinked (U7).
+const fixture_battery_prefix = "/dev/shm/mpy6a-fixture-";
+
+/// `<shm>.meta`: what the battery beside it was minted for. A field that does
+/// not match what the config asks means the pair belongs to another deployment,
+/// and guessing which side to trust is worse than refusing: the remedy is to
+/// remove the battery and the sidecar together.
+const BatteryMeta = extern struct {
+    magic: [8]u8,
+    version: u32,
+    reserved: u32,
+    battery_size: u64,
+    buffers: u32,
+    lba: u32,
+    hosts: u32,
+    reserved2: u32,
+    areas: u64,
+    /// `sha256` of the WAL directory's real path, so `wal` and `/abs/wal` name
+    /// the same battery while a moved tree breaks the tie.
+    dir_digest: [32]u8,
+    _pad: [4096 - 80]u8,
+};
+
+/// The sidecar's magic, version and whole size: one page, so a torn write is
+/// the only thing to worry about and the atomic rename covers it.
+const battery_meta_magic = [8]u8{ 'M', 'P', 'Y', '6', 'B', 'A', 'T', 0 };
+const battery_meta_version: u32 = 1;
+
 /// The controller that owns all shared process resources.
 pub const Controller = struct {
     const Self = @This();
@@ -714,14 +757,22 @@ pub const Controller = struct {
     /// One live writer per pair area, `null` while the pair has none. This is
     /// what makes a second open of one triple `error.WalOpen`.
     wal_writers: []?*wal.WalWriteFile,
-    /// Every pair's area in one aligned slab. Acquired at the first index
-    /// thread start (plain) or by mapping the device (PMEM) and released in
+    /// Every pair's area in one mapping: the tmpfs battery file or the PMEM
+    /// device. Acquired at the first index thread start and released in
     /// `deinit`; it outlives every WAL file, since files rotate over the same
     /// area epoch after epoch.
     wal_battery: ?[]u8,
+    /// The descriptor the battery is held through. It carries the `flock` that
+    /// keeps a second process out of the same battery, so it lives exactly as
+    /// long as the mapping. Null while nothing is acquired.
+    wal_battery_fd: ?res_handle.FileHandle,
     /// Guards the one-time battery acquisition: only the first index thread to
     /// start allocates, the rest wait for it.
     wal_battery_lock: std.atomic.Mutex,
+    /// The direct-I/O granularity `wal.dir` declares, probed once and reused by
+    /// every leaf. Null until the first leaf open: the directory may not exist
+    /// before the elephants create their index directories.
+    wal_dio_align: ?res_handle.DioAlign,
 
     /// The replication group's peer addresses, one four-byte IPv4 address per
     /// host indexed by `host_idx`; the own slot is all zeroes. Empty when the
@@ -749,6 +800,11 @@ pub const Controller = struct {
     /// committed" crash shape (designs/SNAPSHOTS-steps.md §J2). Production
     /// never sets it.
     test_fail_registry_rename: bool = false,
+
+    /// Test seam: a WAL leaf's direct open reports the filesystem's refusal, so
+    /// `WalDirectUnsupported` is drivable on a filesystem that accepts
+    /// `O_DIRECT`. Production never sets it.
+    test_fail_direct_io: bool = false,
 
     /// Allocates the shared arrays. Rings stay `undefined` here: each thread
     /// publishes its own ring during its initialization.
@@ -823,7 +879,9 @@ pub const Controller = struct {
             .wal_area_stride = wal.areaStride(cfg.wal.buffers(), cfg.wal.lba(), std.heap.pageSize()),
             .wal_writers = wal_writers,
             .wal_battery = null,
+            .wal_battery_fd = null,
             .wal_battery_lock = .unlocked,
+            .wal_dio_align = null,
             .peer_addrs = peer_addrs,
             .link_tables = link_tables,
             .client_pools = client_pools,
@@ -1047,17 +1105,24 @@ pub const Controller = struct {
     ///
     /// The truncate is load-bearing: a same-tag retry would otherwise reopen a
     /// file holding the failed attempt's flushed prefix, and that stale prefix
-    /// would survive the plain-mode walk as if it were content. One
-    /// `fdatasync` before the caller's reply makes the empty length durable.
+    /// would survive the walk as if it were content. One `fdatasync` before the
+    /// caller's reply makes the empty length durable. The file is created
+    /// direct, because the writer adopted over it flushes and reads direct.
     pub fn openSnapshotWal(self: *Self, path: [:0]const u8) !res_handle.FileHandle {
-        _ = self;
+        try self.walDirectCheck();
+        if (self.test_fail_direct_io) return error.WalDirectUnsupported;
+
         const fd_raw = std.os.linux.open(path, .{
             .ACCMODE = .RDWR,
             .CREAT = true,
             .TRUNC = true,
+            .DIRECT = true,
         }, 0o644);
         const errno = std.os.linux.errno(fd_raw);
-        if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
+        if (errno != .SUCCESS) {
+            if (directFailure(errno)) return error.WalDirectUnsupported;
+            return std.posix.unexpectedErrno(errno);
+        }
         const fd: posix.fd_t = @intCast(fd_raw);
         var held = res_handle.adopt(fd);
 
@@ -1136,11 +1201,17 @@ pub const Controller = struct {
         return self.wal_battery.?[pair * stride ..][0..stride];
     }
 
-    /// Acquires the battery once: plain mode allocates zeroed ordinary memory,
-    /// PMEM mode maps the configured device as found. The areas outlive every
-    /// WAL file, since files rotate over the same area epoch after epoch. The
-    /// mapping carries the pair areas plus the temp section of snapshot rings,
-    /// one ring per `snapshots.slots` (designs/SNAPSHOTS.md §2.2).
+    /// Acquires the battery once: `shmem` opens the battery file on tmpfs and
+    /// maps it, `pmem` maps the configured device as found. The areas outlive
+    /// every WAL file, since files rotate over the same area epoch after epoch.
+    /// The mapping carries the pair areas plus the temp section of snapshot
+    /// rings, one ring per `snapshots.slots` (designs/SNAPSHOTS.md §2.2).
+    ///
+    /// The tmpfs battery is what makes the un-flushed tail survive the process:
+    /// its bytes are the storage, not a cache in front of it. Everything that
+    /// can refuse it happens here, before the first byte: another process's
+    /// `flock`, a filesystem that is not tmpfs, a size that disagrees with the
+    /// sidecar, a battery the tmpfs cannot hold.
     pub fn acquireWalBattery(self: *Self) !void {
         while (!self.wal_battery_lock.tryLock()) std.Thread.yield() catch {};
         defer self.wal_battery_lock.unlock();
@@ -1149,15 +1220,85 @@ pub const Controller = struct {
         const areas = self.wal_pairs + self.cfg.snapshots.slots;
         const stride = self.wal_area_stride;
         const total = wal.batterySize(areas, stride);
-        const alignment: std.mem.Alignment =
-            .fromByteUnits(wal.areaGranule(self.cfg.wal.lba(), std.heap.pageSize()));
 
         self.wal_battery = switch (self.cfg.wal) {
-            .plain => blk: {
-                const raw = self.allocator.rawAlloc(total, alignment, @returnAddress()) orelse
-                    return error.OutOfMemory;
-                const bytes = raw[0..total];
-                @memset(bytes, 0);
+            .shmem => |shmem| blk: {
+                const path = try self.allocator.dupeSentinel(u8, shmem.shm, 0);
+                defer self.allocator.free(path);
+
+                const fd_raw = std.os.linux.open(path, .{ .ACCMODE = .RDWR, .CREAT = true }, 0o644);
+                const open_errno = std.os.linux.errno(fd_raw);
+                if (open_errno != .SUCCESS) return std.posix.unexpectedErrno(open_errno);
+                const fd: posix.fd_t = @intCast(fd_raw);
+
+                const locked = res_handle.tryLockExclusive(fd) catch |err| {
+                    _ = std.os.linux.close(fd);
+                    return err;
+                };
+                if (!locked) {
+                    _ = std.os.linux.close(fd);
+                    return error.WalBatteryLocked;
+                }
+
+                const fstype = res_handle.fileSystemType(fd) catch |err| {
+                    _ = std.os.linux.close(fd);
+                    return err;
+                };
+                if (fstype != tmpfs_magic) {
+                    _ = std.os.linux.close(fd);
+                    return error.WalShmemNotTmpfs;
+                }
+
+                const size = res_handle.fileSize(fd) catch |err| {
+                    _ = std.os.linux.close(fd);
+                    return err;
+                };
+                if (size == 0) {
+                    // The sidecar lands first: a crash between the two leaves
+                    // an empty file, which is the fresh case again, never a
+                    // battery nobody can attribute.
+                    var meta = self.batteryMeta(total, areas) catch |err| {
+                        _ = std.os.linux.close(fd);
+                        return err;
+                    };
+                    self.writeBatteryMeta(path, &meta) catch |err| {
+                        _ = std.os.linux.close(fd);
+                        return err;
+                    };
+                    res_handle.truncateFile(fd, total) catch |err| {
+                        _ = std.os.linux.close(fd);
+                        return err;
+                    };
+                    res_handle.allocateFile(fd, total) catch |err| {
+                        _ = std.os.linux.close(fd);
+                        return switch (err) {
+                            error.NoSpaceLeft => error.WalBatteryNoSpace,
+                            else => err,
+                        };
+                    };
+                } else {
+                    if (size != total) {
+                        _ = std.os.linux.close(fd);
+                        return error.WalBatterySizeMismatch;
+                    }
+                    self.checkBatteryMeta(path, total, areas) catch |err| {
+                        _ = std.os.linux.close(fd);
+                        return err;
+                    };
+                }
+
+                const bytes = posix.mmap(
+                    null,
+                    total,
+                    .{ .READ = true, .WRITE = true },
+                    .{ .TYPE = .SHARED },
+                    fd,
+                    0,
+                ) catch |err| {
+                    _ = std.os.linux.close(fd);
+                    return err;
+                };
+                self.wal_battery_fd = res_handle.adopt(fd);
                 break :blk bytes;
             },
             .pmem => |pmem| blk: {
@@ -1185,20 +1326,132 @@ pub const Controller = struct {
         };
     }
 
-    /// Releases the battery the controller holds and forgets it. The mode the
-    /// bytes were acquired in decides the release: ordinary memory goes back to
-    /// the allocator, a PMEM mapping is unmapped.
+    /// The sidecar's path: `<shm>.meta`, beside the battery whatever the
+    /// process's working directory is.
+    fn batteryMetaPath(self: *Self, shm: []const u8) ![:0]u8 {
+        return std.fmt.allocPrintSentinel(self.allocator, "{s}.meta", .{shm}, 0);
+    }
+
+    /// The digest the sidecar stores: `sha256` of the WAL directory's real path,
+    /// so `wal` and `/abs/wal` name one battery while a moved tree breaks the
+    /// tie. The directory is created best-effort first: the sidecar is minted
+    /// before the elephants make their index directories, and a fresh
+    /// deployment must not need them.
+    fn batteryDirDigest(self: *Self) ![32]u8 {
+        const dir = try self.allocator.dupeSentinel(u8, self.cfg.wal.dir(), 0);
+        defer self.allocator.free(dir);
+        _ = std.os.linux.mkdir(dir, 0o755);
+
+        var buf: [4096]u8 = undefined;
+        const resolved = std.c.realpath(dir, &buf) orelse return error.WalBatteryDirUnresolved;
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(std.mem.span(resolved), &digest, .{});
+        return digest;
+    }
+
+    /// The sidecar this controller's geometry and directory demand.
+    fn batteryMeta(self: *Self, total: usize, areas: usize) !BatteryMeta {
+        return .{
+            .magic = battery_meta_magic,
+            .version = battery_meta_version,
+            .reserved = 0,
+            .battery_size = total,
+            .buffers = self.cfg.wal.buffers(),
+            .lba = self.cfg.wal.lba(),
+            .hosts = self.cfg.wal.hosts(),
+            .reserved2 = 0,
+            .areas = areas,
+            .dir_digest = try self.batteryDirDigest(),
+            ._pad = @splat(0),
+        };
+    }
+
+    /// Writes the sidecar atomically: a `<shm>.meta.tmp` renamed over the final
+    /// name, so a crash leaves either the previous sidecar or the new one whole
+    /// and never a half-written page.
+    fn writeBatteryMeta(self: *Self, shm: [:0]const u8, meta: *const BatteryMeta) !void {
+        const path = try self.batteryMetaPath(shm);
+        defer self.allocator.free(path);
+        const tmp = try std.fmt.allocPrintSentinel(self.allocator, "{s}.tmp", .{path}, 0);
+        defer self.allocator.free(tmp);
+
+        const fd_raw = std.os.linux.open(tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+        const errno = std.os.linux.errno(fd_raw);
+        if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
+        const fd: posix.fd_t = @intCast(fd_raw);
+        var held = res_handle.adopt(fd);
+        defer _ = res_handle.close(&held);
+
+        try res_handle.writeAll(fd, std.mem.asBytes(meta));
+        try res_handle.syncAll(fd);
+
+        const renamed = std.os.linux.errno(std.os.linux.rename(tmp, path));
+        if (renamed != .SUCCESS) return std.posix.unexpectedErrno(renamed);
+    }
+
+    /// The sidecar the battery beside it demands, refusing a missing or
+    /// malformed one: a battery that exists without its sidecar cannot be
+    /// attributed, and guessing is worse than refusing.
+    fn readBatteryMeta(self: *Self, shm: [:0]const u8) !BatteryMeta {
+        const path = try self.batteryMetaPath(shm);
+        defer self.allocator.free(path);
+
+        const fd_raw = std.os.linux.open(path, .{ .ACCMODE = .RDONLY }, 0);
+        const errno = std.os.linux.errno(fd_raw);
+        if (errno != .SUCCESS) return switch (errno) {
+            .NOENT => error.WalBatteryMismatch,
+            else => std.posix.unexpectedErrno(errno),
+        };
+        const fd: posix.fd_t = @intCast(fd_raw);
+        var held = res_handle.adopt(fd);
+        defer _ = res_handle.close(&held);
+
+        if (try res_handle.fileSize(fd) != @sizeOf(BatteryMeta)) return error.WalBatteryMismatch;
+        var meta: BatteryMeta = undefined;
+        try res_handle.readFully(fd, std.mem.asBytes(&meta), 0);
+        return meta;
+    }
+
+    /// Whether the sidecar and the battery agree with this controller: every
+    /// field is a hard requirement, and a disagreement means another
+    /// deployment's battery. The remedy is to remove both files together.
+    fn checkBatteryMeta(self: *Self, shm: [:0]const u8, total: usize, areas: usize) !void {
+        const on_disk = try self.readBatteryMeta(shm);
+        const wanted = try self.batteryMeta(total, areas);
+        if (!std.mem.eql(u8, &on_disk.magic, &wanted.magic) or
+            on_disk.version != wanted.version or
+            on_disk.battery_size != wanted.battery_size or
+            on_disk.buffers != wanted.buffers or
+            on_disk.lba != wanted.lba or
+            on_disk.hosts != wanted.hosts or
+            on_disk.areas != wanted.areas or
+            !std.mem.eql(u8, &on_disk.dir_digest, &wanted.dir_digest))
+        {
+            return error.WalBatteryMismatch;
+        }
+    }
+
+    /// Releases the battery the controller holds and forgets it. Both modes
+    /// unmap; the `shmem` descriptor is closed too, which is what releases the
+    /// `flock`. A configured battery stays: the next process adopts it (U7). A
+    /// fixture's battery is removed with its sidecar, since nothing else owns
+    /// those files and a tmpfs is RAM.
     fn releaseWalBattery(self: *Self) void {
         const bytes = self.wal_battery orelse return;
-        switch (self.cfg.wal) {
-            .plain => self.allocator.rawFree(
-                bytes,
-                .fromByteUnits(wal.areaGranule(self.cfg.wal.lba(), std.heap.pageSize())),
-                @returnAddress(),
-            ),
-            .pmem => _ = std.os.linux.munmap(bytes.ptr, bytes.len),
-        }
+        _ = std.os.linux.munmap(bytes.ptr, bytes.len);
+        if (self.wal_battery_fd) |*held| _ = self.closeHeld(held);
+        self.wal_battery_fd = null;
         self.wal_battery = null;
+
+        const shm = self.cfg.wal.shm();
+        if (std.mem.startsWith(u8, shm, fixture_battery_prefix)) {
+            const shm_z = self.allocator.dupeSentinel(u8, shm, 0) catch return;
+            defer self.allocator.free(shm_z);
+            _ = std.os.linux.unlink(shm_z);
+            const meta = self.batteryMetaPath(shm) catch return;
+            defer self.allocator.free(meta);
+            _ = std.os.linux.unlink(meta);
+        }
     }
 
     /// The battery area slot of one pair, thread-major.
@@ -1216,31 +1469,78 @@ pub const Controller = struct {
         return self.wal_writers[pair] orelse error.WalOpen;
     }
 
-    /// Opens an existing WAL file. Creation belongs to the elephant threads
-    /// (designs/wal-impl.md §1.1), so a missing file surfaces the raw open
-    /// error: fatal at startup, never repaired here.
-    fn walOpenFile(self: *Self, path: [:0]const u8, write: bool) !posix.fd_t {
-        _ = self;
-        const flags: std.os.linux.O = .{ .ACCMODE = if (write) .RDWR else .RDONLY };
-        const fd_raw = std.os.linux.open(path, flags, 0);
+    /// The direct-I/O granularity `wal.dir` declares, probed once per
+    /// controller. The directory is what `statx` is asked about: a leaf may not
+    /// exist yet, and the granularity belongs to the filesystem either way.
+    /// `FileNotFound` is honest — the first leaf open would report it too.
+    fn walDioAlign(self: *Self) !res_handle.DioAlign {
+        if (self.wal_dio_align) |cached| return cached;
+
+        const dir = try self.allocator.dupeSentinel(u8, self.cfg.wal.dir(), 0);
+        defer self.allocator.free(dir);
+        const fd_raw = std.os.linux.open(dir, .{ .ACCMODE = .RDONLY, .DIRECTORY = true }, 0);
         const errno = std.os.linux.errno(fd_raw);
         if (errno != .SUCCESS) return switch (errno) {
             .NOENT => error.FileNotFound,
-            .ACCES, .PERM => error.AccessDenied,
-            else => |err| std.posix.unexpectedErrno(err),
+            else => std.posix.unexpectedErrno(errno),
         };
+        const fd: posix.fd_t = @intCast(fd_raw);
+        defer _ = std.os.linux.close(fd);
+
+        const probe = try res_handle.dioAlign(fd);
+        self.wal_dio_align = probe;
+        return probe;
+    }
+
+    /// Refuses a leaf geometry the filesystem's direct-I/O alignment cannot
+    /// take. The probe and the verdict run before the file is touched, so a
+    /// misaligned `lba` fails at the first leaf open, not on a write.
+    fn walDirectCheck(self: *Self) !void {
+        const probe = try self.walDioAlign();
+        if (!wal.dioFits(self.cfg.wal.lba(), probe.mem, probe.off)) return error.WalLbaUnaligned;
+    }
+
+    /// Opens one WAL leaf: `O_DIRECT` is the leaf's only shape, since neither
+    /// its flushes nor its reads may pass through the page cache. The registry
+    /// is the one file that goes through `walOpenFile` buffered, because its
+    /// lines land in arbitrary buffers.
+    fn walOpenLeaf(self: *Self, path: [:0]const u8, write: bool) !posix.fd_t {
+        try self.walDirectCheck();
+        if (self.test_fail_direct_io) return error.WalDirectUnsupported;
+        return self.walOpenFile(path, write, true);
+    }
+
+    /// Opens a file by path. `direct` asks for `O_DIRECT`; a filesystem that
+    /// refuses it is reported as `WalDirectUnsupported`, never retried through
+    /// the cache. Creation belongs to the elephant threads
+    /// (designs/wal-impl.md §1.1), so a missing file surfaces the raw open
+    /// error: fatal at startup, never repaired here.
+    fn walOpenFile(self: *Self, path: [:0]const u8, write: bool, direct: bool) !posix.fd_t {
+        _ = self;
+        const flags: std.os.linux.O = .{
+            .ACCMODE = if (write) .RDWR else .RDONLY,
+            .DIRECT = direct,
+        };
+        const fd_raw = std.os.linux.open(path, flags, 0);
+        const errno = std.os.linux.errno(fd_raw);
+        if (errno != .SUCCESS) {
+            if (direct and directFailure(errno)) return error.WalDirectUnsupported;
+            return switch (errno) {
+                .NOENT => error.FileNotFound,
+                .ACCES, .PERM => error.AccessDenied,
+                else => |err| std.posix.unexpectedErrno(err),
+            };
+        }
         return @intCast(fd_raw);
     }
 
     /// Opens the WAL of one data set for writing.
     ///
     /// Recovery and the walk are §C/§E: here the file is opened, the pair's
-    /// battery view is wired into the writer and — PMEM mode — the chain the
-    /// battery survived is walked, so `head`, the write position and the flush
-    /// frontier resume where the crash left them (§3.4). Plain mode has no
-    /// chain to walk: its battery is DRAM and gone, so the file's own parse is
-    /// the only source. A second open of a triple that already has a live
-    /// writer is `WalOpen`.
+    /// battery view is wired into the writer and the chain the battery survived
+    /// is walked, so `head`, the write position and the flush frontier resume
+    /// where the crash left them (§3.4). A second open of a triple that already
+    /// has a live writer is `WalOpen`.
     pub fn walOpenWrite(self: *Self, host_idx: u8, index_idx: u16, tag: u128) !*wal.WalWriteFile {
         const pair = self.walPairOf(host_idx, index_idx);
         if (self.wal_writers[pair] != null) return error.WalOpen;
@@ -1252,9 +1552,17 @@ pub const Controller = struct {
         const path = try wal.walPath(self.allocator, dir, host_idx, index_idx, tag);
         defer self.allocator.free(path);
 
-        const fd = try self.walOpenFile(path, true);
+        const fd = try self.walOpenLeaf(path, true);
         var opened = res_handle.adopt(fd);
         errdefer _ = self.closeHeld(&opened);
+
+        const size = try res_handle.fileSize(fd);
+        // An empty file over another file's ordinal-0 line must not chain onto
+        // a stranger's head. A file with flushed buffers is the chain's own and
+        // the walk below supersedes whatever the line says.
+        if (wal.flushedLen(size, self.cfg.wal.lba()) == 0) {
+            wal.mintIfForeignBase(area, self.cfg.wal.buffers(), self.cfg.wal.lba(), tag, self.wal_mode);
+        }
 
         const writer = try self.allocator.create(wal.WalWriteFile);
         errdefer self.allocator.destroy(writer);
@@ -1270,7 +1578,7 @@ pub const Controller = struct {
         // The writer owns the descriptor from here on.
         self.disownFd(&opened);
         errdefer _ = self.closeHeld(&writer.fd);
-        try writer.walk(try res_handle.fileSize(fd));
+        try writer.walk(size);
         self.wal_writers[pair] = writer;
         return writer;
     }
@@ -1305,7 +1613,7 @@ pub const Controller = struct {
         errdefer _ = self.closeHeld(&opened);
 
         const area = try self.walArea(wal.tempAreaIdx(slot_k, self.wal_pairs));
-        wal.mintArea(area, self.cfg.wal.buffers(), self.cfg.wal.lba(), head_state, self.cfg.wal.isPmem());
+        wal.mintArea(area, self.cfg.wal.buffers(), self.cfg.wal.lba(), head_state, self.wal_mode);
 
         const writer = try self.allocator.create(wal.WalWriteFile);
         errdefer self.allocator.destroy(writer);
@@ -1380,8 +1688,8 @@ pub const Controller = struct {
     ///
     /// The pointers are stored before the flag, so an in-flight mark is never
     /// read without the ring and the tag it names; one `CLWB`+`SFENCE` then
-    /// lands the whole line in PMEM mode, and plain mode needs nothing — its
-    /// battery is DRAM and the mark dies with the process (§3.5).
+    /// lands the whole line in PMEM mode. A tmpfs page is the storage and needs
+    /// nothing, but the mark it holds outlives the process either way (§3.5).
     pub fn publishAdoptionMark(
         self: *Self,
         host_idx: u8,
@@ -1393,7 +1701,7 @@ pub const Controller = struct {
         line.new_wal_buffer_idx = @intCast(k);
         line.target_state = target_state;
         line.snapshot_in_progress = 1;
-        if (self.cfg.wal.isPmem()) {
+        if (self.wal_mode.hardwareSync()) {
             barrier.clwb(line, @sizeOf(wal.BufferHeader));
             barrier.sfence();
         }
@@ -1404,7 +1712,7 @@ pub const Controller = struct {
     pub fn clearAdoptionMark(self: *Self, host_idx: u8, index_idx: u16) !void {
         const line = try self.controlLine(host_idx, index_idx);
         line.* = std.mem.zeroes(wal.BufferHeader);
-        if (self.cfg.wal.isPmem()) {
+        if (self.wal_mode.hardwareSync()) {
             barrier.clwb(line, @sizeOf(wal.BufferHeader));
             barrier.sfence();
         }
@@ -1415,8 +1723,8 @@ pub const Controller = struct {
     /// (§3.5).
     ///
     /// The control line is not part of the copy — the mark never travels
-    /// between areas. The two extents are written back and fenced in PMEM
-    /// mode; plain mode needs nothing, its durability being the file's. The
+    /// between areas. The two extents are written back and fenced in PMEM mode;
+    /// a tmpfs page needs nothing, its durability being the mapping's. The
     /// pair's wired view is returned so the caller can re-slice the surviving
     /// writer onto it: the areas are geometrically identical by construction.
     pub fn copyTempIntoPair(self: *Self, pair: usize, k: u32) !wal.Area {
@@ -1431,7 +1739,7 @@ pub const Controller = struct {
         @memcpy(dst.data, src.data);
         @memcpy(std.mem.sliceAsBytes(dst.headers), std.mem.sliceAsBytes(src.headers));
 
-        if (self.cfg.wal.isPmem()) {
+        if (self.wal_mode.hardwareSync()) {
             barrier.clwb(dst.data.ptr, dst.data.len);
             barrier.sfence();
             barrier.clwb(dst.headers.ptr, @sizeOf(wal.BufferHeader) * dst.headers.len);
@@ -1454,13 +1762,14 @@ pub const Controller = struct {
 
     /// Runs the adoption rule of one hosted pair: before any open of it.
     ///
-    /// The mark lives on the pair area's control line; a plain battery is
-    /// zeroed at allocation, so plain mode always lands on `.ordinary`
-    /// without a mode branch. Otherwise the winning registry line decides: a
-    /// line naming the marked tag means the migration reached its commit and
-    /// the copy is finished forward (idempotent), anything else means the
-    /// previous pair won and the abandoned pair may owe a surplus record
-    /// (§3.5, §3.6).
+    /// The mark lives on the pair area's control line. A revived mark is real:
+    /// the mint publishes the ordinal-0 terminator for the tag, and a battery
+    /// that survived a crash keeps the mark a dead procedure left — so a pair
+    /// with no mark is `.ordinary`, and anything else is decided by the winning
+    /// registry line. A line naming the marked tag means the migration reached
+    /// its commit and the copy is finished forward (idempotent); anything else
+    /// means the previous pair won and the abandoned pair may owe a surplus
+    /// record (§3.5, §3.6).
     pub fn runAdoptionRule(self: *Self, host_idx: u8, index_idx: u16) !AdoptionResult {
         const line = try self.controlLine(host_idx, index_idx);
         if (line.snapshot_in_progress == 0) return .ordinary;
@@ -1548,7 +1857,7 @@ pub const Controller = struct {
         const path = try wal.walPath(self.allocator, dir, host_idx, index_idx, tag);
         defer self.allocator.free(path);
 
-        const fd = self.walOpenFile(path, false) catch |err| switch (err) {
+        const fd = self.walOpenLeaf(path, false) catch |err| switch (err) {
             // Retention, or a create that never reached the file: the new side
             // holds nothing the old one lacks.
             error.FileNotFound => return,
@@ -1588,8 +1897,7 @@ pub const Controller = struct {
 
     /// Opens the WAL of one data set for reading: the fd wrapper plus the
     /// pair's geometry, so a read operation walks the merged stream itself —
-    /// the file's flushed bytes and, in PMEM mode, the battery's chain behind
-    /// them (§5).
+    /// the file's flushed bytes and the battery's chain behind them (§5).
     pub fn walOpenRead(self: *Self, host_idx: u8, index_idx: u16, tag: u128) !*wal.WalReadFile {
         const pair = self.walPairOf(host_idx, index_idx);
         const dir = try self.indexDirPath(index_idx);
@@ -1598,14 +1906,9 @@ pub const Controller = struct {
         const path = try wal.walPath(self.allocator, dir, host_idx, index_idx, tag);
         defer self.allocator.free(path);
 
-        // Plain mode's battery is DRAM: after a restart it holds nothing the
-        // file does not, so the merged stream is the file alone there.
-        const area: ?wal.Area = if (self.cfg.wal.isPmem())
-            wal.Area.init(try self.walArea(pair), self.cfg.wal.buffers(), self.cfg.wal.lba())
-        else
-            null;
+        const area = wal.Area.init(try self.walArea(pair), self.cfg.wal.buffers(), self.cfg.wal.lba());
 
-        const fd = try self.walOpenFile(path, false);
+        const fd = try self.walOpenLeaf(path, false);
         errdefer _ = std.os.linux.close(fd);
 
         const reader = try self.allocator.create(wal.WalReadFile);
@@ -1865,7 +2168,7 @@ pub const Controller = struct {
         const path = try self.registryPath(index_idx);
         defer self.allocator.free(path);
 
-        const fd = self.walOpenFile(path, false) catch |err| switch (err) {
+        const fd = self.walOpenFile(path, false, false) catch |err| switch (err) {
             error.FileNotFound => return null,
             else => return err,
         };
@@ -3819,7 +4122,7 @@ fn layoutFixture() config.Config {
     cfg.queue_depth = 64;
     cfg.cross_task_slots = 16;
     cfg.sqpoll_threads = 1;
-    cfg.wal = .{ .plain = .{ .dir = "wal" } };
+    cfg.wal = .{ .shmem = .{ .shm = "shm", .dir = "wal" } };
     cfg.cluster = null;
     cfg.snapshots = .{};
     cfg.compensators = .{};
@@ -3830,6 +4133,52 @@ fn layoutFixture() config.Config {
         .pool_frame_size = config.bytes(1024),
     };
     return cfg;
+}
+
+/// A tmpfs battery path for a fixture: the battery is part of the `shmem`
+/// contract, not a test convenience, so a host without tmpfs has no battery to
+/// offer and the fixture must skip.
+///
+/// The pool is static because a config value cannot own the string it points
+/// at; each call mints a fresh name, so two controllers in one test never
+/// contend for one `flock`. The name carries the fixture prefix, which is what
+/// tells `releaseWalBattery` that the file is the test's to remove.
+var test_shm_pool: [2048][192]u8 = undefined;
+var test_shm_used: usize = 0;
+
+pub fn testShmFor(dir: []const u8) ?[:0]const u8 {
+    const dir_raw = std.os.linux.open("/dev/shm", .{ .ACCMODE = .RDONLY, .DIRECTORY = true }, 0);
+    if (std.os.linux.errno(dir_raw) != .SUCCESS) return null;
+    const dir_fd: posix.fd_t = @intCast(dir_raw);
+    defer _ = std.os.linux.close(dir_fd);
+    const fstype = res_handle.fileSystemType(dir_fd) catch return null;
+    if (fstype != tmpfs_magic) return null;
+    if (test_shm_used == test_shm_pool.len) return null;
+
+    const base = if (std.mem.lastIndexOfScalar(u8, dir, '/')) |at| dir[at + 1 ..] else dir;
+    var buf: [192]u8 = undefined;
+    const name = std.fmt.bufPrint(
+        &buf,
+        "{s}{s}-{d}.battery",
+        .{ fixture_battery_prefix, base, test_shm_used },
+    ) catch return null;
+    const slot = &test_shm_pool[test_shm_used];
+    test_shm_used += 1;
+    @memcpy(slot[0..name.len], name);
+    slot[name.len] = 0;
+    return slot[0..name.len :0];
+}
+
+/// Removes a fixture's battery and its sidecar: the controller never unlinks
+/// them, so the test that minted them owns the removal.
+pub fn testShmUnlink(shm: []const u8) void {
+    const allocator = std.testing.allocator;
+    const shm_z = allocator.dupeSentinel(u8, shm, 0) catch return;
+    defer allocator.free(shm_z);
+    _ = std.os.linux.unlink(shm_z);
+    const meta = std.fmt.allocPrintSentinel(allocator, "{s}.meta", .{shm}, 0) catch return;
+    defer allocator.free(meta);
+    _ = std.os.linux.unlink(meta);
 }
 
 test "role layout covers every ring index" {
@@ -3931,7 +4280,7 @@ test "roles map to the shared arrays" {
     cfg.queue_depth = 64;
     cfg.cross_task_slots = 8;
     cfg.sqpoll_threads = 1;
-    cfg.wal = .{ .plain = .{ .dir = "wal" } };
+    cfg.wal = .{ .shmem = .{ .shm = "shm", .dir = "wal" } };
     cfg.cluster = null;
     cfg.snapshots = .{};
     cfg.compensators = .{};
@@ -3978,7 +4327,7 @@ test "the derived role addresses the thread's own slot" {
     cfg.queue_depth = 64;
     cfg.cross_task_slots = 8;
     cfg.sqpoll_threads = 1;
-    cfg.wal = .{ .plain = .{ .dir = "wal" } };
+    cfg.wal = .{ .shmem = .{ .shm = "shm", .dir = "wal" } };
     cfg.cluster = null;
     cfg.snapshots = .{};
     cfg.compensators = .{};
@@ -4017,7 +4366,7 @@ fn clusterFixture(hosts: u32, own: u16, peers: []const []const u8) config.Config
         .sqpoll_threads = 1,
         .ring_slots_capacity = 4096,
         .host_index = own,
-        .wal = .{ .plain = .{ .dir = "wal", .hosts = hosts } },
+        .wal = .{ .shmem = .{ .shm = "shm", .dir = "wal", .hosts = hosts } },
         .snapshots = .{},
         .cluster = .{ .peer_port = 0, .peers = peers },
         .logging = .{
@@ -4171,7 +4520,7 @@ const TestController = struct {
             .cross_task_slots = 8,
             .sqpoll_threads = 1,
             .ring_slots_capacity = 4096,
-            .wal = .{ .plain = .{ .dir = "wal" } },
+            .wal = .{ .shmem = .{ .shm = "shm", .dir = "wal" } },
             .logging = .{
                 .method = .{ .json = {} },
                 .pool_capacity = 64,
@@ -4429,7 +4778,7 @@ test "names are numbered by alphabet starting at one" {
         .cross_task_slots = 8,
         .sqpoll_threads = 1,
         .ring_slots_capacity = 4096,
-        .wal = .{ .plain = .{ .dir = "wal" } },
+        .wal = .{ .shmem = .{ .shm = "shm", .dir = "wal" } },
         .compensators = .{ .entries = &.{
             entry{
                 .name = "alpha",
@@ -5009,6 +5358,7 @@ const WalFixture = struct {
             ".zig-cache/tmp/{s}",
             .{self.tmp.sub_path[0..]},
         );
+        const shm = testShmFor(self.dir) orelse return error.SkipZigTest;
         self.cfg = .{
             .indexes = 2,
             .elephants = 1,
@@ -5016,7 +5366,7 @@ const WalFixture = struct {
             .cross_task_slots = 8,
             .sqpoll_threads = 1,
             .ring_slots_capacity = 4096,
-            .wal = .{ .plain = .{ .dir = self.dir, .buffers = 4, .lba = config.kib(1) } },
+            .wal = .{ .shmem = .{ .shm = shm, .dir = self.dir, .buffers = 4, .lba = config.kib(1) } },
             .logging = .{
                 .method = .{ .json = {} },
                 .pool_capacity = 64,
@@ -5042,7 +5392,7 @@ const WalFixture = struct {
         const path = try wal.walPath(std.testing.allocator, dir, host_idx, index_idx, tag);
         defer std.testing.allocator.free(path);
 
-        const fd_raw = std.os.linux.open(path, .{ .ACCMODE = .RDWR, .CREAT = true }, 0o644);
+        const fd_raw = std.os.linux.open(path, .{ .ACCMODE = .RDWR, .CREAT = true, .DIRECT = true }, 0o644);
         const errno = std.os.linux.errno(fd_raw);
         if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
         return @intCast(fd_raw);
@@ -5183,12 +5533,12 @@ test "adoption publishes the temp ring's ordinal-0 terminator from the clone sta
     fixture.ctrl.closeWalWrite(null, fresh);
 }
 
-test "the battery is one zeroed plain area per pair and per temp ring" {
+test "the battery is one freshly minted area per pair and per temp ring" {
     var fixture: WalFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
 
-    try std.testing.expectEqual(wal.Mode.plain, fixture.ctrl.wal_mode);
+    try std.testing.expectEqual(wal.Mode.shmem, fixture.ctrl.wal_mode);
     try std.testing.expectEqual(@as(usize, 2), fixture.ctrl.wal_pairs);
 
     // Four 1 KiB buffers plus their headers, rounded up to the LBA/page
@@ -5277,14 +5627,15 @@ test "a pmem reopen maps the device and walks the chain the crash left" {
         // The elephant created the empty file and the index thread opens it
         // for writing, which walks the battery and publishes the pair's
         // ordinal-0 terminator into the pair's own area.
-        const file_raw = std.os.linux.open(path, .{ .ACCMODE = .RDWR, .CREAT = true }, 0o644);
+        const file_raw = std.os.linux.open(path, .{ .ACCMODE = .RDWR, .CREAT = true, .DIRECT = true }, 0o644);
         if (std.os.linux.errno(file_raw) != .SUCCESS) return error.TestUnexpectedResult;
         _ = std.os.linux.close(@intCast(file_raw));
         const writer = try ctrl.walOpenWrite(0, 0, tag);
         try std.testing.expectEqual(wal.Mode.pmem, ctrl.wal_mode);
-        try std.testing.expect(writer.pmem);
-        // A zeroed device carries no chain: the open starts at the empty state.
-        try std.testing.expectEqual(@as(u128, 0), writer.head);
+        try std.testing.expect(writer.mode == .pmem);
+        // A zeroed device carries another file's all-zero line at ordinal 0, so
+        // the open mints the pair for the tag and chains from it.
+        try std.testing.expectEqual(tag, writer.head);
 
         try writer.write(0x901, writer.head, data);
         try std.testing.expectEqual(@as(u64, 0), writer.flushed_upto);
@@ -5308,6 +5659,307 @@ test "a pmem reopen maps the device and walks the chain the crash left" {
         try std.testing.expectError(error.WalGap, writer.write(0x902, tag, data));
         try writer.write(0x902, 0x901, data);
         try std.testing.expectEqual(@as(u128, 0x902), writer.head);
+    }
+}
+
+test "the two direct-open refusals map to one name and nothing else does" {
+    try std.testing.expect(directFailure(.INVAL));
+    try std.testing.expect(directFailure(.OPNOTSUPP));
+    // A missing file is still a missing file; the direct story never hides it.
+    try std.testing.expect(!directFailure(.NOENT));
+    try std.testing.expect(!directFailure(.ACCES));
+}
+
+test "a leaf whose lba the declared alignment cannot take is refused" {
+    var fixture: WalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    // No filesystem here declares a granularity, so the probe is staged: a
+    // granule the config's lba cannot divide refuses the leaf before the file
+    // is touched, on both the write and the read side.
+    fixture.ctrl.wal_dio_align = .{ .mem = 8192, .off = 4096 };
+    try std.testing.expectError(error.WalLbaUnaligned, fixture.ctrl.walOpenWrite(0, 0, 0x71));
+    try std.testing.expectError(error.WalLbaUnaligned, fixture.ctrl.walOpenRead(0, 0, 0x71));
+}
+
+test "a filesystem that refuses a direct open stops the leaf" {
+    var fixture: WalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const fd = try fixture.create(0, 0, 0x72);
+    _ = std.os.linux.close(fd);
+
+    fixture.ctrl.test_fail_direct_io = true;
+    try std.testing.expectError(error.WalDirectUnsupported, fixture.ctrl.walOpenWrite(0, 0, 0x72));
+    try std.testing.expectError(error.WalDirectUnsupported, fixture.ctrl.walOpenRead(0, 0, 0x72));
+}
+
+test "the writer and the reader hold the leaf direct" {
+    var fixture: WalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const fd = try fixture.create(0, 0, 0x73);
+    _ = std.os.linux.close(fd);
+
+    const writer = try fixture.ctrl.walOpenWrite(0, 0, 0x73);
+    defer fixture.ctrl.closeWalWrite(0, writer);
+    const write_flags = try res_handle.openFlags(res_handle.borrow(&writer.fd));
+    try std.testing.expect(write_flags & res_handle.O_DIRECT != 0);
+
+    const reader = try fixture.ctrl.walOpenRead(0, 0, 0x73);
+    defer fixture.ctrl.walCloseRead(reader);
+    const read_flags = try res_handle.openFlags(reader.fd);
+    try std.testing.expect(read_flags & res_handle.O_DIRECT != 0);
+}
+
+test "a shmem battery is a sized tmpfs file locked for the controller's life" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer allocator.free(dir);
+    const shm = testShmFor(dir) orelse return error.SkipZigTest;
+
+    var cfg: config.Config = .{
+        .indexes = 1,
+        .elephants = 1,
+        .queue_depth = 64,
+        .cross_task_slots = 8,
+        .sqpoll_threads = 1,
+        .ring_slots_capacity = 4096,
+        .wal = .{ .shmem = .{ .shm = shm, .dir = dir, .buffers = 4, .lba = config.kib(4) } },
+        .logging = .{
+            .method = .{ .json = {} },
+            .pool_capacity = 64,
+            .pool_frame_size = config.bytes(1024),
+        },
+    };
+
+    var ctrl: Controller = undefined;
+    try ctrl.init(allocator, &cfg);
+    defer ctrl.deinit();
+
+    try ctrl.acquireWalBattery();
+    const held = ctrl.wal_battery_fd orelse return error.TestUnexpectedResult;
+    const areas = ctrl.wal_pairs + cfg.snapshots.slots;
+    try std.testing.expectEqual(
+        @as(u64, @intCast(areas * ctrl.wal_area_stride)),
+        try res_handle.fileSize(res_handle.borrow(&held)),
+    );
+
+    // The battery is locked for as long as the descriptor lives: a second
+    // opener cannot take it, which is what keeps two processes off one file.
+    const path_z = try allocator.dupeSentinel(u8, shm, 0);
+    defer allocator.free(path_z);
+    const other_raw = std.os.linux.open(path_z, .{ .ACCMODE = .RDWR }, 0);
+    if (std.os.linux.errno(other_raw) != .SUCCESS) return error.TestUnexpectedResult;
+    const other: posix.fd_t = @intCast(other_raw);
+    defer _ = std.os.linux.close(other);
+    try std.testing.expect(!try res_handle.tryLockExclusive(other));
+}
+
+test "a second owner of the battery is refused at startup" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer allocator.free(dir);
+    const shm = testShmFor(dir) orelse return error.SkipZigTest;
+
+    var cfg: config.Config = .{
+        .indexes = 1,
+        .elephants = 1,
+        .queue_depth = 64,
+        .cross_task_slots = 8,
+        .sqpoll_threads = 1,
+        .ring_slots_capacity = 4096,
+        .wal = .{ .shmem = .{ .shm = shm, .dir = dir, .buffers = 4, .lba = config.kib(4) } },
+        .logging = .{
+            .method = .{ .json = {} },
+            .pool_capacity = 64,
+            .pool_frame_size = config.bytes(1024),
+        },
+    };
+
+    var first: Controller = undefined;
+    try first.init(allocator, &cfg);
+    defer first.deinit();
+    try first.acquireWalBattery();
+
+    var second: Controller = undefined;
+    try second.init(allocator, &cfg);
+    defer second.deinit();
+    try std.testing.expectError(error.WalBatteryLocked, second.acquireWalBattery());
+}
+
+test "a battery whose sidecar disagrees is refused, not overwritten" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer allocator.free(dir);
+    if (testShmFor(dir) == null) return error.SkipZigTest;
+    const shm = try std.fmt.allocPrint(allocator, "/dev/shm/mpy6a-sidecar-{s}.battery", .{tmp.sub_path[0..]});
+    defer allocator.free(shm);
+    defer testShmUnlink(shm);
+
+    var cfg: config.Config = .{
+        .indexes = 1,
+        .elephants = 1,
+        .queue_depth = 64,
+        .cross_task_slots = 8,
+        .sqpoll_threads = 1,
+        .ring_slots_capacity = 4096,
+        .wal = .{ .shmem = .{ .shm = shm, .dir = dir, .buffers = 4, .lba = config.kib(4) } },
+        .logging = .{
+            .method = .{ .json = {} },
+            .pool_capacity = 64,
+            .pool_frame_size = config.bytes(1024),
+        },
+    };
+
+    // The first run mints the battery and its sidecar.
+    {
+        var ctrl: Controller = undefined;
+        try ctrl.init(allocator, &cfg);
+        defer ctrl.deinit();
+        try ctrl.acquireWalBattery();
+    }
+
+    // A sidecar naming another geometry is another deployment's battery: the
+    // controller refuses instead of mapping bytes it cannot attribute.
+    const meta = try std.fmt.allocPrint(allocator, "{s}.meta", .{shm});
+    defer allocator.free(meta);
+    const meta_z = try allocator.dupeSentinel(u8, meta, 0);
+    defer allocator.free(meta_z);
+    const meta_raw = std.os.linux.open(meta_z, .{ .ACCMODE = .RDWR }, 0);
+    if (std.os.linux.errno(meta_raw) != .SUCCESS) return error.TestUnexpectedResult;
+    const meta_fd: posix.fd_t = @intCast(meta_raw);
+    var held = res_handle.adopt(meta_fd);
+    defer _ = res_handle.close(&held);
+    const blank = std.mem.zeroes([@sizeOf(BatteryMeta)]u8);
+    try res_handle.writeAll(meta_fd, &blank);
+
+    var second: Controller = undefined;
+    try second.init(allocator, &cfg);
+    defer second.deinit();
+    try std.testing.expectError(error.WalBatteryMismatch, second.acquireWalBattery());
+}
+
+test "a battery on a filesystem that is not tmpfs is refused at startup" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer allocator.free(dir);
+    const shm = try std.fmt.allocPrint(allocator, "{s}/battery", .{dir});
+    defer allocator.free(shm);
+    const shm_z = try allocator.dupeSentinel(u8, shm, 0);
+    defer allocator.free(shm_z);
+    defer _ = std.os.linux.unlink(shm_z);
+
+    var cfg: config.Config = .{
+        .indexes = 1,
+        .elephants = 1,
+        .queue_depth = 64,
+        .cross_task_slots = 8,
+        .sqpoll_threads = 1,
+        .ring_slots_capacity = 4096,
+        .wal = .{ .shmem = .{ .shm = shm, .dir = dir, .buffers = 4, .lba = config.kib(4) } },
+        .logging = .{
+            .method = .{ .json = {} },
+            .pool_capacity = 64,
+            .pool_frame_size = config.bytes(1024),
+        },
+    };
+
+    var ctrl: Controller = undefined;
+    try ctrl.init(allocator, &cfg);
+    defer ctrl.deinit();
+    try std.testing.expectError(error.WalShmemNotTmpfs, ctrl.acquireWalBattery());
+}
+
+test "a shmem reopen walks the chain the crash left" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer allocator.free(dir);
+    // Not a fixture name: this battery must outlive its first controller, so
+    // the two runs are one battery, exactly as a process restart leaves it.
+    if (testShmFor(dir) == null) return error.SkipZigTest;
+    const shm = try std.fmt.allocPrint(allocator, "/dev/shm/mpy6a-reopen-{s}.battery", .{tmp.sub_path[0..]});
+    defer allocator.free(shm);
+    defer testShmUnlink(shm);
+
+    var cfg: config.Config = .{
+        .indexes = 1,
+        .elephants = 1,
+        .queue_depth = 64,
+        .cross_task_slots = 8,
+        .sqpoll_threads = 1,
+        .ring_slots_capacity = 4096,
+        .wal = .{ .shmem = .{ .shm = shm, .dir = dir, .buffers = 4, .lba = config.kib(4) } },
+        .logging = .{
+            .method = .{ .json = {} },
+            .pool_capacity = 64,
+            .pool_frame_size = config.bytes(1024),
+        },
+    };
+
+    const tag: u128 = 0xA00;
+    const data = try allocator.alloc(u8, 700);
+    defer allocator.free(data);
+    for (data, 0..) |*byte, i| byte.* = @truncate(i *% 31);
+
+    // The first run writes one record that never fills a buffer: the whole
+    // chain stays in the battery, which is the crash shape the file cannot
+    // describe.
+    {
+        var ctrl: Controller = undefined;
+        try ctrl.init(allocator, &cfg);
+        defer ctrl.deinit();
+
+        try ctrl.ensureIndexDir(0);
+        const dir_path = try ctrl.indexDirPath(0);
+        defer allocator.free(dir_path);
+        const path = try wal.walPath(allocator, dir_path, 0, 0, tag);
+        defer allocator.free(path);
+
+        const path_z = try allocator.dupeSentinel(u8, path, 0);
+        defer allocator.free(path_z);
+        const file_raw = std.os.linux.open(path_z, .{ .ACCMODE = .RDWR, .CREAT = true, .DIRECT = true }, 0o644);
+        if (std.os.linux.errno(file_raw) != .SUCCESS) return error.TestUnexpectedResult;
+        _ = std.os.linux.close(@intCast(file_raw));
+
+        const writer = try ctrl.walOpenWrite(0, 0, tag);
+        try std.testing.expectEqual(tag, writer.head);
+        try writer.write(0xA01, tag, data);
+        try std.testing.expectEqual(@as(u64, 0), writer.flushed_upto);
+    }
+
+    // The second run is a new process as far as the battery is concerned: it
+    // walks the same live tail and chains from the state it carries.
+    {
+        var ctrl: Controller = undefined;
+        try ctrl.init(allocator, &cfg);
+        defer ctrl.deinit();
+
+        const writer = try ctrl.walOpenWrite(0, 0, tag);
+        try std.testing.expectEqual(@as(u64, 0), writer.current);
+        try std.testing.expectEqual(@as(u32, @intCast(wal.framedLen(data.len))), writer.cursor);
+        try std.testing.expectEqual(@as(u128, 0xA01), writer.head);
+        try std.testing.expectEqual(@as(u64, 0), writer.flushed_upto);
+        try std.testing.expectError(error.WalGap, writer.write(0xA02, tag, data));
+        try writer.write(0xA02, 0xA01, data);
     }
 }
 
@@ -5337,7 +5989,7 @@ const RegistryFixture = struct {
             .cross_task_slots = 8,
             .sqpoll_threads = 1,
             .ring_slots_capacity = 4096,
-            .wal = .{ .plain = .{ .dir = self.dir, .buffers = 4, .hosts = hosts, .lba = config.kib(1) } },
+            .wal = .{ .shmem = .{ .shm = "shm", .dir = self.dir, .buffers = 4, .hosts = hosts, .lba = config.kib(1) } },
             .snapshots = .{ .registry_keep = keep },
             .logging = .{
                 .method = .{ .json = {} },
@@ -5761,7 +6413,7 @@ test "nextElephantRing round-robins over the elephant rings" {
     cfg.queue_depth = 64;
     cfg.cross_task_slots = 8;
     cfg.sqpoll_threads = 1;
-    cfg.wal = .{ .plain = .{ .dir = "wal" } };
+    cfg.wal = .{ .shmem = .{ .shm = "shm", .dir = "wal" } };
     cfg.cluster = null;
     cfg.snapshots = .{};
     cfg.compensators = .{};
@@ -6026,7 +6678,7 @@ fn pmemCreateFile(f: *PmemFixture, host_idx: u8, index_idx: u16, tag: u128) !pos
     const path = try wal.walPath(std.testing.allocator, dir, host_idx, index_idx, tag);
     defer std.testing.allocator.free(path);
 
-    const fd_raw = std.os.linux.open(path, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, 0o644);
+    const fd_raw = std.os.linux.open(path, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .DIRECT = true }, 0o644);
     const errno = std.os.linux.errno(fd_raw);
     if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
     return @intCast(fd_raw);
@@ -6235,34 +6887,9 @@ test "crash row post-swap: the new pair is ordinary" {
     );
 }
 
-test "plain mode's zeroed battery always lands on ordinary" {
-    var fixture: WalFixture = undefined;
-    try fixture.init();
-
-    // Both shapes: no registry at all, and a line naming a WAL. The mark can
-    // never be there, because a plain battery is zeroed at allocation.
-    try std.testing.expect(isOrdinary(try fixture.ctrl.runAdoptionRule(0, 0)));
-
-    const dir = try fixture.ctrl.indexDirPath(0);
-    defer fixture.deinit();
-    defer std.testing.allocator.free(dir);
-    const wal_path = try wal.walPath(std.testing.allocator, dir, 0, 0, 0x900);
-    defer std.testing.allocator.free(wal_path);
-    const snapshot_path = try wal.snapshotPath(std.testing.allocator, dir, 0, 0, 0x900);
-    defer std.testing.allocator.free(snapshot_path);
-    try fixture.ctrl.rewriteRegistry(0, .{
-        .host_idx = 0,
-        .snapshot_path = snapshot_path,
-        .wal_path = wal_path,
-        .state = 0x910,
-    });
-
-    try std.testing.expect(isOrdinary(try fixture.ctrl.runAdoptionRule(0, 0)));
-}
-
-/// A synchronous sink that also writes the buffer into the file: the battery
-/// and the file advance together, as a PMEM flush does with `RWF.DSYNC`.
-/// `flushComplete` then publishes the resume terminator exactly as a real
+/// A synchronous sink that also writes the run into the file: the battery and
+/// the file advance together, as a PMEM flush does with `RWF.DSYNC`.
+/// `flushComplete` then publishes the resume terminators exactly as a real
 /// completion would.
 const FileSink = struct {
     fn room(ctx: ?*anyopaque, writer: *wal.WalWriteFile) wal.WalError!void {
@@ -6270,9 +6897,9 @@ const FileSink = struct {
         _ = writer;
     }
 
-    fn submit(ctx: ?*anyopaque, writer: *wal.WalWriteFile, ordinal: u64) void {
+    fn submit(ctx: ?*anyopaque, writer: *wal.WalWriteFile, ordinal: u64, count: u32) void {
         _ = ctx;
-        const data = writer.bufferData(ordinal);
+        const data = writer.runData(ordinal, count);
         const base: posix.off_t = @intCast(ordinal * @as(u64, writer.lba));
         var done: usize = 0;
         while (done < data.len) {
@@ -6285,7 +6912,7 @@ const FileSink = struct {
             }
             done += res;
         }
-        writer.flushComplete(ordinal);
+        writer.flushComplete(count);
     }
 
     fn install(writer: *wal.WalWriteFile) void {
@@ -6481,6 +7108,9 @@ const forbidden_calls = [_][]const u8{
     "std.os.linux.socketpair",
     "std.os.linux.fdatasync",
     "std.os.linux.fsync",
+    "std.os.linux.flock",
+    "std.os.linux.fallocate",
+    "std.os.linux.fstatfs",
     "posix.open",
     "posix.close",
     "posix.mmap",
@@ -6492,6 +7122,9 @@ const forbidden_calls = [_][]const u8{
     "posix.bind",
     "posix.listen",
     "posix.signalfd",
+    "posix.flock",
+    "posix.fallocate",
+    "posix.fstatfs",
     "zigring.createTCPClientSocket",
     "zigring.createServerSocket",
     "zigring.createPeerServerSocket",
@@ -6616,7 +7249,7 @@ test "the guard tells a forbidden call from its neighbours and from fixtures" {
 test "busy force overrides the metrics until the next busy" {
     const testing = std.testing;
 
-    const cfg: config.Config = .{ .wal = .{ .plain = .{ .dir = "wal" } } };
+    const cfg: config.Config = .{ .wal = .{ .shmem = .{ .shm = "shm", .dir = "wal" } } };
     const yellow: state.Thresholds = .{ .cpu = 0.5, .io = 0.5, .mem = 0.5 };
     const red: state.Thresholds = .{ .cpu = 0.7, .io = 0.7, .mem = 0.7 };
 
@@ -6647,7 +7280,7 @@ test "busy force overrides the metrics until the next busy" {
 test "a stale busy is green" {
     const testing = std.testing;
 
-    const cfg: config.Config = .{ .wal = .{ .plain = .{ .dir = "wal" } } };
+    const cfg: config.Config = .{ .wal = .{ .shmem = .{ .shm = "shm", .dir = "wal" } } };
     const yellow: state.Thresholds = .{ .cpu = 0.5, .io = 0.5, .mem = 0.5 };
     const red: state.Thresholds = .{ .cpu = 0.7, .io = 0.7, .mem = 0.7 };
     const stale_ns: u64 = @intCast(cfg.compensator_metrics_stale.value());

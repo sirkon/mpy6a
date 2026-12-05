@@ -591,7 +591,7 @@ const StopFixture = struct {
             .cross_task_slots = 8,
             .sqpoll_threads = 1,
             .ring_slots_capacity = 4096,
-            .wal = .{ .plain = .{ .dir = "wal" } },
+            .wal = .{ .shmem = .{ .shm = "shm", .dir = "wal" } },
             .logging = .{
                 .method = .{ .json = {} },
                 .pool_capacity = 64,
@@ -800,7 +800,7 @@ const HarnessNode = struct {
             .cross_task_slots = 64,
             .sqpoll_threads = 1,
             .ring_slots_capacity = 4096,
-            .wal = .{ .plain = .{ .dir = dir, .hosts = 2 } },
+            .wal = .{ .shmem = .{ .shm = resources.testShmFor(dir) orelse return error.SkipZigTest, .dir = dir, .hosts = 2 } },
             .snapshots = .{},
             .cluster = .{
                 .peer_port = peer_port,
@@ -1108,7 +1108,7 @@ test "the gate opens before INITIALIZED" {
         .cross_task_slots = 64,
         .sqpoll_threads = 1,
         .ring_slots_capacity = 4096,
-        .wal = .{ .plain = .{ .dir = dir } },
+        .wal = .{ .shmem = .{ .shm = resources.testShmFor(dir) orelse return error.SkipZigTest, .dir = dir } },
         .snapshots = .{},
         .logging = .{
             .method = .{ .json = {} },

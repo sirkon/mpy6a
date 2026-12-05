@@ -167,7 +167,7 @@ pub const IouringSink = struct {
 };
 
 test "test logging" {
-    var cfg: config.Config = .{ .wal = .{ .plain = .{ .dir = "wal" } } };
+    var cfg: config.Config = .{ .wal = .{ .shmem = .{ .shm = "shm", .dir = "wal" } } };
     var lt: resources.Controller = undefined;
     try lt.init(std.testing.allocator, &cfg);
     defer lt.deinit();

@@ -769,8 +769,8 @@ pub const Elephant = struct {
     ///
     /// The truncate is load-bearing: a same-tag retry would otherwise reopen a
     /// file holding the failed attempt's flushed prefix, and that stale prefix
-    /// would survive the plain-mode walk as if it were content. One
-    /// `fdatasync` before the reply makes the empty length durable.
+    /// would survive the walk as if it were content. One `fdatasync` before the
+    /// reply makes the empty length durable.
     pub fn createSnapshot(self: *Elephant, job: *resources.SnapshotJob) void {
         const ctrl = self.ctrl;
         const log = self.log;
@@ -1147,27 +1147,17 @@ pub fn recoverPairInto(
     };
     const writer = try ctrl.walOpenWrite(host_idx, index_idx, tag);
 
-    switch (ctrl.wal_mode) {
-        .pmem => st.state = writer.head,
-        .plain => {
-            // An empty new file under a tag `X < Y` walks to `X` and is
-            // corrected by the line's state; a non-empty file walks past `Y`
-            // and the key is inert (§7.1).
-            const head = @max(writer.head, winning.state);
-            writer.head = head;
-            st.state = head;
-        },
-    }
+    // The battery outlives the process, so the walk sees the tail a crash
+    // left and `head` is the truth both modes share (§7.1).
+    st.state = writer.head;
     writer.attachStream(&ring.sqstream, &ring.slots);
 
     // The bring-tail after the attach, since it flushes (§7.1 step 5).
     switch (adoption) {
         .aborted => |abort| {
-            if (ctrl.cfg.wal.isPmem()) {
-                var tail = resources.Controller.TailSink.init(ctrl.allocator);
-                defer tail.deinit();
-                try ctrl.bringTail(host_idx, index_idx, abort.k, abort.tag, writer, writer.head, &tail);
-            }
+            var tail = resources.Controller.TailSink.init(ctrl.allocator);
+            defer tail.deinit();
+            try ctrl.bringTail(host_idx, index_idx, abort.k, abort.tag, writer, writer.head, &tail);
         },
         else => {},
     }
@@ -1187,9 +1177,10 @@ pub fn recoverPairInto(
     try process.drive(.{ .stream = &ring.sqstream, .slots = &ring.slots });
 }
 
-/// The config every moved tick test starts from: one front, one index, a plain
+/// The config every moved tick test starts from: one front, one index, a tmpfs
 /// battery, and an explicit elephant count and snapshot block.
-fn testConfig(dir: []const u8, hosts: u32, elephants: u16, snapshots: config.Snapshots) config.Config {
+fn testConfig(dir: []const u8, hosts: u32, elephants: u16, snapshots: config.Snapshots) !config.Config {
+    const shm = resources.testShmFor(dir) orelse return error.SkipZigTest;
     return .{
         .indexes = 1,
         .elephants = elephants,
@@ -1197,7 +1188,7 @@ fn testConfig(dir: []const u8, hosts: u32, elephants: u16, snapshots: config.Sna
         .cross_task_slots = 8,
         .sqpoll_threads = 1,
         .ring_slots_capacity = 4096,
-        .wal = .{ .plain = .{ .dir = dir, .buffers = 8, .lba = config.kib(1), .hosts = hosts } },
+        .wal = .{ .shmem = .{ .shm = shm, .dir = dir, .buffers = 8, .lba = config.kib(1), .hosts = hosts } },
         .snapshots = snapshots,
         .logging = .{
             .method = .{ .json = {} },
@@ -1245,7 +1236,7 @@ test "the tick pass ends on each skip guard" {
     const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     defer testing.allocator.free(dir);
 
-    var cfg = testConfig(dir, 1, 0, .{ .size_barrier = config.mib(1), .interval = config.seconds(1), .slots = 2, .registry_keep = 8 });
+    var cfg = try testConfig(dir, 1, 0, .{ .size_barrier = config.mib(1), .interval = config.seconds(1), .slots = 2, .registry_keep = 8 });
     var ctrl: resources.Controller = undefined;
     try ctrl.init(testing.allocator, &cfg);
     defer ctrl.deinit();
@@ -1304,7 +1295,7 @@ test "the tick pass ends on each skip guard" {
 /// Creation itself is elephant-side (`designs/wal-impl.md` §1.1), so the test
 /// stands in for it.
 fn createWalFile(path: [:0]const u8) !posix.fd_t {
-    const fd_raw = std.os.linux.open(path, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, 0o644);
+    const fd_raw = std.os.linux.open(path, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .DIRECT = true }, 0o644);
     const errno = std.os.linux.errno(fd_raw);
     if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
     return @intCast(fd_raw);
@@ -1346,7 +1337,7 @@ test "the tick picks the largest pair and dispatches the create" {
     const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     defer testing.allocator.free(dir);
 
-    var cfg = testConfig(dir, 2, 1, .{ .size_barrier = config.mib(1), .interval = config.seconds(1), .slots = 2, .registry_keep = 8 });
+    var cfg = try testConfig(dir, 2, 1, .{ .size_barrier = config.mib(1), .interval = config.seconds(1), .slots = 2, .registry_keep = 8 });
     var ctrl: resources.Controller = undefined;
     try ctrl.init(testing.allocator, &cfg);
     defer ctrl.deinit();
@@ -1405,7 +1396,7 @@ test "an exhausted snapshot pool ends the tick quietly" {
     const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     defer testing.allocator.free(dir);
 
-    var cfg = testConfig(dir, 1, 0, .{ .size_barrier = config.mib(1), .interval = config.seconds(1), .slots = 1, .registry_keep = 8 });
+    var cfg = try testConfig(dir, 1, 0, .{ .size_barrier = config.mib(1), .interval = config.seconds(1), .slots = 1, .registry_keep = 8 });
     var ctrl: resources.Controller = undefined;
     try ctrl.init(testing.allocator, &cfg);
     defer ctrl.deinit();
@@ -1444,7 +1435,7 @@ test "a refused dispatch parks in the pending op and the retry lands it" {
     const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     defer testing.allocator.free(dir);
 
-    var cfg = testConfig(dir, 1, 1, .{});
+    var cfg = try testConfig(dir, 1, 1, .{});
     var ctrl: resources.Controller = undefined;
     try ctrl.init(testing.allocator, &cfg);
     defer ctrl.deinit();
@@ -1639,7 +1630,7 @@ test "unwind A clears a published mark, rolls the slot back and dispatches clean
     const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     defer testing.allocator.free(dir);
 
-    var cfg = testConfig(dir, 1, 1, .{ .slots = 2 });
+    var cfg = try testConfig(dir, 1, 1, .{ .slots = 2 });
     var ctrl: resources.Controller = undefined;
     try ctrl.init(testing.allocator, &cfg);
     defer ctrl.deinit();
@@ -1700,7 +1691,7 @@ test "the handler pass marks, clones, adopts, composites and re-dispatches the d
     const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     defer testing.allocator.free(dir);
 
-    var cfg = testConfig(dir, 1, 1, .{ .slots = 2, .size_barrier = config.mib(1), .interval = config.seconds(1), .registry_keep = 8 });
+    var cfg = try testConfig(dir, 1, 1, .{ .slots = 2, .size_barrier = config.mib(1), .interval = config.seconds(1), .registry_keep = 8 });
     var ctrl: resources.Controller = undefined;
     try ctrl.init(testing.allocator, &cfg);
     defer ctrl.deinit();
@@ -1822,7 +1813,7 @@ test "a clone allocation failure unwinds A, clears the mark and dispatches clean
     const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     defer testing.allocator.free(dir);
 
-    var cfg = testConfig(dir, 1, 1, .{ .slots = 2, .size_barrier = config.mib(1), .interval = config.seconds(1), .registry_keep = 8 });
+    var cfg = try testConfig(dir, 1, 1, .{ .slots = 2, .size_barrier = config.mib(1), .interval = config.seconds(1), .registry_keep = 8 });
     var ctrl: resources.Controller = undefined;
     try ctrl.init(testing.allocator, &cfg);
     defer ctrl.deinit();
@@ -1894,7 +1885,7 @@ test "an adopt allocation failure unwinds A and the descriptor is already closed
     // The controller's own allocator is the poisoned one: the adopt's writer
     // object is its next allocation.
     var failing = std.testing.FailingAllocator.init(testing.allocator, .{});
-    var cfg = testConfig(dir, 1, 1, .{ .slots = 2, .size_barrier = config.mib(1), .interval = config.seconds(1), .registry_keep = 8 });
+    var cfg = try testConfig(dir, 1, 1, .{ .slots = 2, .size_barrier = config.mib(1), .interval = config.seconds(1), .registry_keep = 8 });
     var ctrl: resources.Controller = undefined;
     try ctrl.init(failing.allocator(), &cfg);
     defer ctrl.deinit();
@@ -1962,10 +1953,11 @@ const HoldFlush = struct {
         _ = writer;
     }
 
-    fn submit(ctx: ?*anyopaque, writer: *wal.WalWriteFile, ordinal: u64) void {
+    fn submit(ctx: ?*anyopaque, writer: *wal.WalWriteFile, ordinal: u64, count: u32) void {
         _ = ctx;
         _ = writer;
         _ = ordinal;
+        _ = count;
     }
 
     fn install(writer: *wal.WalWriteFile) void {
@@ -1981,7 +1973,7 @@ test "a composite event completes only when both sides' flushes cover it" {
     const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     defer testing.allocator.free(dir);
 
-    var cfg = testConfig(dir, 1, 1, .{});
+    var cfg = try testConfig(dir, 1, 1, .{});
     var ctrl: resources.Controller = undefined;
     try ctrl.init(testing.allocator, &cfg);
     defer ctrl.deinit();
@@ -2070,7 +2062,7 @@ test "unwind B reverts to the old writer, closes the new one and dispatches clea
     const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     defer testing.allocator.free(dir);
 
-    var cfg = testConfig(dir, 1, 1, .{ .slots = 2 });
+    var cfg = try testConfig(dir, 1, 1, .{ .slots = 2 });
     var ctrl: resources.Controller = undefined;
     try ctrl.init(testing.allocator, &cfg);
     defer ctrl.deinit();
@@ -2141,7 +2133,7 @@ test "an old-side flush fault freezes the front and a new-side fault stops it" {
     const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     defer testing.allocator.free(dir);
 
-    var cfg = testConfig(dir, 1, 1, .{ .slots = 2 });
+    var cfg = try testConfig(dir, 1, 1, .{ .slots = 2 });
     var ctrl: resources.Controller = undefined;
     try ctrl.init(testing.allocator, &cfg);
     defer ctrl.deinit();
@@ -2188,7 +2180,7 @@ test "the gate drops when the WAL stops" {
     const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     defer testing.allocator.free(dir);
 
-    var cfg = testConfig(dir, 1, 1, .{ .slots = 2 });
+    var cfg = try testConfig(dir, 1, 1, .{ .slots = 2 });
     var ctrl: resources.Controller = undefined;
     try ctrl.init(testing.allocator, &cfg);
     defer ctrl.deinit();
@@ -2230,7 +2222,7 @@ test "the gate stays closed after revival" {
     const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     defer testing.allocator.free(dir);
 
-    var cfg = testConfig(dir, 1, 1, .{ .slots = 2 });
+    var cfg = try testConfig(dir, 1, 1, .{ .slots = 2 });
     var ctrl: resources.Controller = undefined;
     try ctrl.init(testing.allocator, &cfg);
     defer ctrl.deinit();
@@ -2279,7 +2271,7 @@ test "the window's old side hitting capacity freezes the front" {
     const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     defer testing.allocator.free(dir);
 
-    var cfg = testConfig(dir, 1, 1, .{ .slots = 2 });
+    var cfg = try testConfig(dir, 1, 1, .{ .slots = 2 });
     var ctrl: resources.Controller = undefined;
     try ctrl.init(testing.allocator, &cfg);
     defer ctrl.deinit();
@@ -2344,7 +2336,7 @@ test "a failed procedure while frozen leaves the stop standing" {
     const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     defer testing.allocator.free(dir);
 
-    var cfg = testConfig(dir, 1, 1, .{ .slots = 2 });
+    var cfg = try testConfig(dir, 1, 1, .{ .slots = 2 });
     var ctrl: resources.Controller = undefined;
     try ctrl.init(testing.allocator, &cfg);
     defer ctrl.deinit();
@@ -2438,7 +2430,7 @@ const StartupPmem = struct {
         self.device = try std.fmt.allocPrint(allocator, "{s}/pmem0", .{self.dir});
         errdefer allocator.free(self.device);
 
-        self.cfg = testConfig(self.dir, hosts, 1, .{ .registry_keep = 2 });
+        self.cfg = try testConfig(self.dir, hosts, 1, .{ .registry_keep = 2 });
         self.cfg.wal = .{ .pmem = .{
             .dir = self.dir,
             .device = self.device,
@@ -2495,7 +2487,7 @@ const StartupPlain = struct {
         self.tmp = std.testing.tmpDir(.{});
         self.dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{self.tmp.sub_path[0..]});
         errdefer allocator.free(self.dir);
-        self.cfg = testConfig(self.dir, 1, 0, .{ .registry_keep = 2 });
+        self.cfg = try testConfig(self.dir, 1, 0, .{ .registry_keep = 2 });
         try self.ctrl.init(allocator, &self.cfg);
     }
 
@@ -2639,65 +2631,6 @@ test "startup recovers a snapshotted pair: snapshot, walked head and replay" {
     const after_registry = try f.ctrl.readWholeFile(registry_path);
     defer allocator.free(after_registry);
     try std.testing.expectEqualSlices(u8, before_registry, after_registry);
-}
-
-test "plain mode corrects an empty new WAL's tag with the registry's state" {
-    const allocator = std.testing.allocator;
-
-    var f: StartupPlain = undefined;
-    try f.init();
-    defer f.deinit();
-
-    const host: u8 = 0;
-    const index: u16 = 0;
-    const x: u128 = 0x10;
-    const y: u128 = 0x20;
-
-    try f.ctrl.ensureIndexDir(index);
-    const dir = try f.ctrl.indexDirPath(index);
-    defer allocator.free(dir);
-
-    // An empty snapshot, and the empty new WAL named `X`: the walk returns
-    // `X`, and the line's state `Y` corrects it.
-    var empty: state.IndexState = undefined;
-    try f.ctrl.initIndexState(&empty);
-    defer f.ctrl.deinitIndexState(&empty);
-    var dump: std.ArrayList(u8) = .empty;
-    defer dump.deinit(allocator);
-    try f.ctrl.dumpIndexState(&empty, &.{}, &dump);
-
-    const snapshot_path = try wal.snapshotPath(allocator, dir, host, index, x);
-    defer allocator.free(snapshot_path);
-    try writeFileBytes(snapshot_path, dump.items);
-
-    const wal_path = try wal.walPath(allocator, dir, host, index, x);
-    defer allocator.free(wal_path);
-    const created = try createWalFile(wal_path);
-    _ = std.os.linux.close(created);
-
-    try f.ctrl.rewriteRegistry(index, .{
-        .host_idx = host,
-        .snapshot_path = snapshot_path,
-        .wal_path = wal_path,
-        .state = y,
-    });
-
-    const ring_idx: u16 = 1;
-    try f.ctrl.initRing(ring_idx, 1);
-    defer f.ctrl.rings[ring_idx].deinit();
-    const logger = try f.ctrl.getLogger(ring_idx);
-    defer f.ctrl.releaseLogger(logger);
-
-    var st: state.IndexState = undefined;
-    try f.ctrl.initIndexState(&st);
-    defer f.ctrl.deinitIndexState(&st);
-
-    try recoverPair(&f.ctrl, &f.ctrl.rings[ring_idx], &logger.logger, index, host, &st);
-
-    try std.testing.expectEqual(y, st.state);
-    try std.testing.expectEqual(@as(usize, 0), st.sessions.count());
-    const pair = wal.areaIndex(host, index, f.cfg.wal.hosts());
-    try std.testing.expectEqual(y, f.ctrl.wal_writers[pair].?.head);
 }
 
 test "startup recovery re-captures the stream window after the landing handshake" {
@@ -2845,7 +2778,7 @@ const ElephantFixture = struct {
             ".zig-cache/tmp/{s}",
             .{self.tmp.sub_path[0..]},
         );
-        self.cfg = testConfig(self.dir, 1, 1, .{ .registry_keep = 2 });
+        self.cfg = try testConfig(self.dir, 1, 1, .{ .registry_keep = 2 });
         try self.ctrl.init(std.testing.allocator, &self.cfg);
         errdefer self.ctrl.deinit();
         try self.ctrl.initRing(1, 1);

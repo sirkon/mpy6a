@@ -3,11 +3,12 @@
 //! Stages A to E of designs/wal-steps.md: the format constants, the
 //! `BufferHeader` control line, the record framing, the block framing and its
 //! CRC, the pair/area partition math, the path convention, the writer's
-//! admission and copy pipeline over a plain battery, the stream-driven flush
-//! with its stop and its `drain`, and PMEM mode — the battery's publishes
-//! through `barrier.zig` and the recovery walk a reopen resumes from. The read
-//! path lands in the later stages; the format core stays pure — no descriptor,
-//! no battery, no ring — and only the writer reaches the ring.
+//! admission and copy pipeline over the battery, the stream-driven flush with
+//! its stop and its `drain`, and PMEM mode — the battery's publishes through
+//! `barrier.zig` and the recovery walk a reopen resumes from. A battery is
+//! persistent in both modes: the walk is the one recovery path. The read path
+//! lands in the later stages; the format core stays pure — no descriptor, no
+//! battery, no ring — and only the writer reaches the ring.
 //!
 //! The specification is designs/wal-impl.md: §2 for the battery, §3 for the
 //! write path, §5 for the read path. One index — a mirror included — owns one
@@ -104,11 +105,23 @@ pub const WalError = error{
 };
 
 /// How the battery is backed.
-pub const Mode = enum { plain, pmem };
+pub const Mode = enum {
+    shmem,
+    pmem,
+
+    /// Whether a publish needs a writeback and a fence to become durable. Only
+    /// a NVDIMM mapping does; a tmpfs page is the storage itself.
+    pub fn hardwareSync(self: Mode) bool {
+        return self == .pmem;
+    }
+};
 
 /// The mode a config block selects.
 pub fn modeOf(wal_cfg: config.Wal) Mode {
-    return if (wal_cfg.isPmem()) .pmem else .plain;
+    return switch (wal_cfg) {
+        .shmem => .shmem,
+        .pmem => .pmem,
+    };
 }
 
 // ============================================================================
@@ -326,6 +339,14 @@ pub fn bufferIdx(ordinal: u64, buffers: u32) usize {
     return @intCast(ordinal % buffers);
 }
 
+/// Whether `lba` satisfies the direct-I/O constraint a filesystem declared.
+/// Zero means the kernel names no constraint; any other value must divide the
+/// buffer size, which is also the length and offset granularity.
+pub fn dioFits(lba: u32, mem_align: u32, off_align: u32) bool {
+    const granule = @max(mem_align, off_align);
+    return granule == 0 or lba % granule == 0;
+}
+
 // ============================================================================
 // The battery
 // ============================================================================
@@ -364,10 +385,10 @@ pub const Area = struct {
 /// `persistHeader` way — zeroed lines classify as stale at any nonzero ordinal,
 /// so the terminator is the one line the mint leaves reachable. The data array
 /// is untouched: stale bytes are unreachable behind stale headers.
-pub fn mintArea(area: []u8, buffers: u32, lba: u32, head_state: u128, pmem: bool) void {
+pub fn mintArea(area: []u8, buffers: u32, lba: u32, head_state: u128, mode: Mode) void {
     const view = Area.init(area, buffers, lba);
     @memset(std.mem.sliceAsBytes(view.headers), 0);
-    if (pmem) {
+    if (mode.hardwareSync()) {
         barrier.clwb(view.headers.ptr, @as(usize, buffers) * HEADER);
         barrier.sfence();
     }
@@ -388,10 +409,29 @@ pub fn mintArea(area: []u8, buffers: u32, lba: u32, head_state: u128, pmem: bool
         .target_state = 0,
         ._pad_tail = @splat(0),
     };
-    if (pmem) {
+    if (mode.hardwareSync()) {
         barrier.clwb(header, @sizeOf(BufferHeader));
         barrier.sfence();
     }
+}
+
+/// Whether a battery's ordinal-0 line may belong to a file whose base state is
+/// `tag`. A filled buffer, a live tail and metadata no publish produces are all
+/// taken as this file's — that is the crash the battery exists to survive. A
+/// zero-terminator naming another state, the all-zero line included, is another
+/// file's: the battery is minted for `tag` instead of being chained.
+pub fn batteryBaseIsForeign(header: *const BufferHeader, tag: u128) bool {
+    if (header.flags & FLAG_FILLED != 0 or header.data_len != 0) return false;
+    if (header.buffer_seq != 0) return false;
+    return header.last_state != tag;
+}
+
+/// Mints the area when its ordinal-0 line belongs to another file, so an empty
+/// file never chains onto a stranger's head.
+pub fn mintIfForeignBase(area: []u8, buffers: u32, lba: u32, tag: u128, mode: Mode) void {
+    const view = Area.init(area, buffers, lba);
+    if (!batteryBaseIsForeign(&view.headers[0], tag)) return;
+    mintArea(area, buffers, lba, tag, mode);
 }
 
 // ============================================================================
@@ -445,27 +485,6 @@ pub fn flushedLen(size: u64, lba: u32) u64 {
     return size & ~(@as(u64, lba) - 1);
 }
 
-/// The fold of the first `limit` bytes of a block: `composedCrc32C` from the
-/// block's start, which is where a block's CRC begins. Zero bytes in — the
-/// start of a block with nothing flushed — is zero, not the register seed.
-fn foldAt(block: []const u8, limit: usize) u32 {
-    return blog.crc32c.composedCrc32C(0, block[0..limit]);
-}
-
-/// The state of the last record ending at or before `limit` bytes into a block:
-/// the pair a resume from that offset continues from.
-fn stateAt(block: []const u8, limit: usize, tag: u128) u128 {
-    var pos: usize = 0;
-    var last = tag;
-    while (pos < limit) {
-        const record = decodeRecord(block[pos..]) catch break;
-        if (pos + record.len > limit) break;
-        last = record.state_idx;
-        pos += record.len;
-    }
-    return last;
-}
-
 // ============================================================================
 // The writer
 // ============================================================================
@@ -475,13 +494,14 @@ fn stateAt(block: []const u8, limit: usize, tag: u128) u128 {
 ///
 /// `room` is the admission pre-check of designs/wal-steps.md §C1 step 5 — a
 /// free slot in the table and room in the SQ window, refused as
-/// `NoFreeSlots`/`RingFull`. `submit` hands one filled buffer's ordinal to the
-/// sink, which answers by calling `flushComplete` on the writer's own thread;
-/// the default answers at once, exactly as a synchronous test pump would.
+/// `NoFreeSlots`/`RingFull`. `submit` hands one run of consecutive filled
+/// buffers — its first ordinal and how many it holds — to the sink, which
+/// answers by calling `flushComplete` on the writer's own thread; the default
+/// answers at once, exactly as a synchronous test pump would.
 pub const FlushSink = struct {
     ctx: ?*anyopaque = null,
     room: *const fn (ctx: ?*anyopaque, writer: *WalWriteFile) WalError!void = alwaysRoom,
-    submit: *const fn (ctx: ?*anyopaque, writer: *WalWriteFile, ordinal: u64) void = syncSubmit,
+    submit: *const fn (ctx: ?*anyopaque, writer: *WalWriteFile, ordinal: u64, count: u32) void = syncSubmit,
 };
 
 /// The plain sink's answer to the pre-check: a battery with no ring behind it
@@ -491,20 +511,21 @@ fn alwaysRoom(ctx: ?*anyopaque, writer: *WalWriteFile) WalError!void {
     _ = writer;
 }
 
-/// The plain sink's submission: nothing to wait for, so the flush completes
-/// inside the call.
-fn syncSubmit(ctx: ?*anyopaque, writer: *WalWriteFile, ordinal: u64) void {
+/// The plain sink's submission: nothing to wait for, so the whole run
+/// completes inside the call.
+fn syncSubmit(ctx: ?*anyopaque, writer: *WalWriteFile, ordinal: u64, count: u32) void {
     _ = ctx;
-    writer.flushComplete(ordinal);
+    _ = ordinal;
+    writer.flushComplete(count);
 }
 
-/// The thread's flush sink: one SQE per filled buffer through its stream
-/// window (§3.3), and the slot the admission pre-check took carried into the
-/// submission that follows it in the same `write`.
+/// The thread's flush sink: one SQE per run of filled buffers through its
+/// stream window (§3.3), and the slot the admission pre-check took carried
+/// into the submission that follows it in the same `write`.
 ///
 /// Exactly one flush is ever in flight, so one reserved and one in-flight slot
-/// cover the queue: the writer submits the next buffer only from the
-/// completion of the previous one.
+/// cover the queue: the writer submits the next run only from the completion of
+/// the previous one.
 pub const WalFlushSink = struct {
     const Self = @This();
 
@@ -514,6 +535,9 @@ pub const WalFlushSink = struct {
     reserved: ?u64 = null,
     /// The slot of the flush in flight: its completion retires it.
     inflight: ?u64 = null,
+    /// How many buffers that flush covers, so its completion retires exactly
+    /// them.
+    inflight_count: u32 = 0,
 
     /// The pre-check of §C1 step 5: a slot from the table, then room in the
     /// window. A refusal hands the slot back, so it moves nothing.
@@ -530,14 +554,15 @@ pub const WalFlushSink = struct {
         return error.RingFull;
     }
 
-    /// One flush: `pushWriteOffset` at the buffer's own file offset, then the
-    /// stream commits it. The write flags carry `RWF.DSYNC` in PMEM mode,
-    /// where the device's volatile cache drains with the record.
+    /// One flush: `pushWriteOffset` for the whole run at its first buffer's
+    /// file offset, then the stream commits it. `RWF.DSYNC` is unconditional:
+    /// the battery outlives the process, so a published terminator must mean
+    /// the bytes are on the device, not in a cache the crash takes with it.
     ///
     /// Both failures are backpressure, not OS errors — the window closing and
     /// the table emptying are the states the pre-check guards — so the writer
     /// parks and the drain retries.
-    fn submit(ctx: ?*anyopaque, writer: *WalWriteFile, ordinal: u64) void {
+    fn submit(ctx: ?*anyopaque, writer: *WalWriteFile, ordinal: u64, count: u32) void {
         const self = fromCtx(ctx);
         if (self.reserved == null) {
             self.reserved = self.slots.add(.{ .wal_flush = .{ .writer = writer } }) catch {
@@ -548,7 +573,7 @@ pub const WalFlushSink = struct {
         const task_idx = self.reserved.?;
         self.reserved = null;
 
-        const data = writer.bufferData(ordinal);
+        const data = writer.runData(ordinal, count);
         self.stream.pushWriteOffset(
             res_handle.borrow(&writer.fd),
             task_idx,
@@ -556,7 +581,7 @@ pub const WalFlushSink = struct {
             data.ptr,
             data.len,
             .{},
-            if (writer.pmem) std.os.linux.RWF.DSYNC else 0,
+            std.os.linux.RWF.DSYNC,
         ) orelse {
             self.slots.del(task_idx);
             writer.parkFlush();
@@ -571,6 +596,7 @@ pub const WalFlushSink = struct {
             return;
         };
         self.inflight = task_idx;
+        self.inflight_count = count;
     }
 
     /// Hands back the slot a pre-check took but never used.
@@ -583,6 +609,7 @@ pub const WalFlushSink = struct {
     fn retire(self: *Self) void {
         if (self.inflight) |task_idx| self.slots.del(task_idx);
         self.inflight = null;
+        self.inflight_count = 0;
     }
 
     fn fromCtx(ctx: ?*anyopaque) *Self {
@@ -595,8 +622,8 @@ pub const WalFlushSink = struct {
 ///
 /// The tag is the file's base state — the state its first record must chain
 /// from — and `head` is the state the next record must chain from. At open they
-/// coincide; the recovery walk supersedes `head` from the battery (PMEM) or from
-/// the file itself (plain mode) in the later stages.
+/// coincide; the recovery walk supersedes `head` from the battery's chain in the
+/// later stages.
 pub const WalWriteFile = struct {
     const Self = @This();
 
@@ -614,9 +641,10 @@ pub const WalWriteFile = struct {
     headers: []BufferHeader,
     lba: u32,
     buffers: u32,
-    /// PMEM mode adds `CLWB`/`SFENCE` to every publish and `RWF.DSYNC` to
-    /// every flush; plain mode does neither.
-    pmem: bool,
+    /// The battery's mode: `pmem` adds `CLWB`/`SFENCE` to every publish, since
+    /// its storage needs the writeback; `shmem` relies on the page being the
+    /// storage and publishes with plain stores. Both flush with `RWF.DSYNC`.
+    mode: Mode,
 
     /// The first ordinal whose buffer has no flush outstanding.
     flushed_upto: u64 = 0,
@@ -675,14 +703,14 @@ pub const WalWriteFile = struct {
             .headers = area.headers,
             .lba = wal_cfg.lba(),
             .buffers = wal_cfg.buffers(),
-            .pmem = wal_cfg.isPmem(),
+            .mode = modeOf(wal_cfg),
             .flushed_state = state,
         };
     }
 
     /// Wires this writer's flushes through the thread's stream window: every
-    /// completed buffer leaves as one `pushWriteOffset` SQE from the writer's
-    /// own slot, with `RWF.DSYNC` following the mode (§3.3).
+    /// completed run of buffers leaves as one `pushWriteOffset` SQE from the
+    /// writer's own slot, with `RWF.DSYNC` (§3.3).
     ///
     /// Call it once the writer sits at its final address: the sink is reached
     /// through a pointer into the writer itself.
@@ -696,23 +724,22 @@ pub const WalWriteFile = struct {
         };
     }
 
-    /// Recovers the chain a reopen resumes from: the battery's in PMEM mode
-    /// (§3.4's PMEM arm), the file's own parse in plain mode.
+    /// Recovers the chain a reopen resumes from: the battery's own chain (§3.4).
     ///
-    /// `size` is the file's length; its effective length counts the buffers the
-    /// file itself has flushed, so the walk starts at the first buffer it has
-    /// not and stops where §5's table stops — a stale control line, the
-    /// zero-terminator, the live tail, torn metadata. The line it stopped at
-    /// yields the resume point: `current` and `cursor` are the buffer and the
-    /// byte the next record starts at, `head` is the state it must chain from,
-    /// and the stopped line carries the fold to continue its block with.
+    /// The battery outlives the process, so a reopen has one source: `size` is
+    /// the file's length and its effective length counts the buffers the file
+    /// itself has flushed, so the walk starts at the first buffer it has not and
+    /// stops where §5's table stops — a stale control line, the zero-terminator,
+    /// the live tail, torn metadata. The line it stopped at yields the resume
+    /// point: `current` and `cursor` are the buffer and the byte the next record
+    /// starts at, `head` is the state it must chain from, and the stopped line
+    /// carries the fold to continue its block with.
     ///
     /// A stop on a line this file never published — a stale lap or torn
     /// metadata — republishes it as its zero-terminator first, so the battery's
     /// core invariant (a data area receives bytes only after its control line is
     /// a terminator for its ordinal) holds for the resumed writer too.
     pub fn walk(self: *Self, size: u64) !void {
-        if (!self.pmem) return self.walkPlain(size);
         const flushed = flushedLen(size, self.lba) / self.lba;
 
         // The flush frontier's pair: what the first reclamation of the resumed
@@ -769,87 +796,6 @@ pub const WalWriteFile = struct {
         self.head = chain.last_state;
     }
 
-    /// The plain-mode resume (§3.4): the battery is DRAM and gone after a
-    /// restart, so the file is the only source.
-    ///
-    /// The open block's flushed extent is parsed once, cold, with the reader's
-    /// own framing: records parse while they fit, `head` becomes the last
-    /// complete record's state (the tag when the file is empty), the write
-    /// offset is that record's end — or the block's end when the parse stopped
-    /// at the padding of a closed block — and the open block's fold is reseeded
-    /// over its flushed bytes, skipped when the file end is on a block
-    /// boundary. A torn record at the extent end is dropped exactly as the
-    /// reader drops it.
-    ///
-    /// The buffers the resumed writer will rewrite are the flush frontier, so
-    /// the queue starts at the one holding the write offset: its line carries
-    /// the fold the next record continues from, and the pair a resume from that
-    /// buffer continues from is what its reclamation will publish.
-    fn walkPlain(self: *Self, size: u64) !void {
-        const lba: u64 = self.lba;
-        const flushed = flushedLen(size, self.lba);
-        const n = flushed / lba;
-
-        self.flushed_upto = n;
-        self.flushed_state = self.tag;
-        self.flushed_crc = 0;
-        self.current = n;
-        self.cursor = 0;
-        self.head = self.tag;
-
-        if (flushed == 0) {
-            self.publishTerminator(0, self.tag, 0);
-            return;
-        }
-
-        // The open block: the one holding the last flushed byte. A file end on
-        // a block boundary is the closed block before it, and the writer opens
-        // the next one empty.
-        const block_start = (flushed - 1) / BLOCK * BLOCK;
-        const region_len: usize = @intCast(flushed - block_start);
-        const allocator = std.heap.page_allocator;
-        const region = try allocator.alloc(u8, region_len);
-        defer allocator.free(region);
-        try res_handle.readFully(res_handle.borrow(&self.fd), region, block_start);
-
-        var pos: usize = 0;
-        var last = self.tag;
-        var padding = false;
-        while (pos < region.len) {
-            const record = decodeRecord(region[pos..]) catch |err| {
-                padding = err == error.InvalidStateIdx;
-                break;
-            };
-            last = record.state_idx;
-            pos += record.len;
-        }
-
-        // The write offset: the last complete record's end, or the block's end
-        // when the parse stopped at a closed block's padding.
-        const offset = if (padding) block_start + BLOCK else block_start + pos;
-        self.current = offset / lba;
-        self.cursor = @intCast(offset % lba);
-        self.head = last;
-
-        // The fold at the write offset the next record continues from, and the
-        // pair a resume from the buffer it lands in continues from. A padding
-        // run reaches the block's end, so both land on a block boundary there:
-        // the next block starts empty and folds from zero. The byte counts are
-        // clamped because a crash can flush a padding run's opening buffers
-        // without its last one.
-        const frontier = self.current * lba;
-        const within: usize = @intCast(@min(frontier - block_start, region.len));
-        self.flushed_upto = self.current;
-        self.flushed_state = stateAt(region, within, self.tag);
-        self.flushed_crc = if (frontier % BLOCK == 0) 0 else foldAt(region, within);
-        self.publishCommit(
-            self.current,
-            self.cursor,
-            if (offset % BLOCK == 0) 0 else foldAt(region, @intCast(offset - block_start)),
-            last,
-        );
-    }
-
     /// The pair a resume from `ordinal`'s extent 0 continues from, read across
     /// the flush frontier.
     ///
@@ -888,6 +834,16 @@ pub const WalWriteFile = struct {
     pub fn bufferData(self: *Self, ordinal: u64) []u8 {
         const idx = bufferIdx(ordinal, self.buffers);
         return self.data[idx * self.lba ..][0..self.lba];
+    }
+
+    /// The data of a run of consecutive buffers: one aligned slice, so a
+    /// coalesced flush is one write. A run never crosses the ring's wrap, so
+    /// its slots are contiguous in the array.
+    pub fn runData(self: *Self, ordinal: u64, count: u32) []u8 {
+        const idx = bufferIdx(ordinal, self.buffers);
+        std.debug.assert(count >= 1 and idx + count <= self.buffers);
+        const start = idx * @as(usize, self.lba);
+        return self.data[start..][0 .. @as(usize, count) * self.lba];
     }
 
     /// Publishes the zero-terminator for `ordinal`: `data_len = 0`, `filled`
@@ -942,12 +898,12 @@ pub const WalWriteFile = struct {
         self.persistHeader(self.writeHeader(ordinal, data_len, crc_running, last_state));
     }
 
-    /// Persistence seam for control-line publishes: plain mode is a no-op,
-    /// since a DRAM battery becomes durable with its flush, not with the
-    /// publish. PMEM mode writes the line back and fences it here (§2), which
-    /// is what makes one publish one atomic-in-practice cache line.
+    /// Persistence seam for control-line publishes: PMEM mode writes the line
+    /// back and fences it here (§2), which is what makes one publish one
+    /// atomic-in-practice cache line. A tmpfs page is the storage, so its
+    /// publish is a plain store.
     fn persistHeader(self: *Self, header: *BufferHeader) void {
-        if (self.pmem) {
+        if (self.mode.hardwareSync()) {
             barrier.clwb(header, @sizeOf(BufferHeader));
             barrier.sfence();
         }
@@ -956,9 +912,9 @@ pub const WalWriteFile = struct {
 
     /// The data half of the PMEM publish (§3.2 step 4): the bytes just copied
     /// into a buffer are written back and fenced before anything chains on
-    /// them. Plain mode drops out here — its durability starts at the flush.
+    /// them. A tmpfs page drops out here — its durability starts at the flush.
     fn persistData(self: *Self, bytes: []const u8) void {
-        if (!self.pmem) return;
+        if (!self.mode.hardwareSync()) return;
         barrier.clwb(bytes.ptr, bytes.len);
         barrier.sfence();
     }
@@ -1166,17 +1122,31 @@ pub const WalWriteFile = struct {
         return sink.room(sink.ctx, self);
     }
 
-    /// Hands one filled buffer to the sink. At most one flush is ever in
-    /// flight, so the flag is set here, before the sink can answer.
-    fn submitFlush(self: *Self, ordinal: u64) void {
+    /// Hands one run of filled buffers to the sink. At most one flush is ever
+    /// in flight, so the flag is set here, before the sink can answer.
+    fn submitFlush(self: *Self, ordinal: u64, count: u32) void {
         std.debug.assert(!self.flush_in_flight);
         self.flush_in_flight = true;
-        self.sink.submit(self.sink.ctx, self, ordinal);
+        self.sink.submit(self.sink.ctx, self, ordinal, count);
     }
 
-    /// Submits the oldest filled buffer's flush when nothing is in flight, and
-    /// parks `flush_pending` when the sink has no room for it: backpressure is
-    /// not an error, only a delay.
+    /// How many buffers the pending flush covers: the consecutive filled ones
+    /// from `flushed_upto`, stopping at the ring's wrap because a slot array is
+    /// contiguous only up to its end.
+    fn flushRun(self: *const Self) u32 {
+        var count: u32 = 0;
+        var ordinal = self.flushed_upto;
+        while (count < self.buffers and self.isFilled(ordinal)) {
+            if (count != 0 and bufferIdx(ordinal, self.buffers) == 0) break;
+            count += 1;
+            ordinal += 1;
+        }
+        return count;
+    }
+
+    /// Submits the oldest run of filled buffers' flush when nothing is in
+    /// flight, and parks `flush_pending` when the sink has no room for it:
+    /// backpressure is not an error, only a delay.
     ///
     /// Public for the window's bounded drain (§3.4): a parked submission has no
     /// completion owed to it, so the drain retries it as its own completions
@@ -1192,18 +1162,32 @@ pub const WalWriteFile = struct {
             return;
         };
         self.flush_pending = false;
-        self.submitFlush(self.flushed_upto);
+        const count = self.flushRun();
+        std.debug.assert(count != 0);
+        self.submitFlush(self.flushed_upto, count);
     }
 
-    /// The flush of `ordinal` completed: its slot becomes the zero-terminator
-    /// for that ordinal, the queue advances and the next filled buffer submits.
+    /// The run of `count` buffers starting at `flushed_upto` completed: each
+    /// buffer's slot becomes the zero-terminator for its ordinal, the queue
+    /// advances and the next run submits.
     ///
-    /// The terminator carries the pair a resume *from* `ordinal` continues from
-    /// — the state committed at or before its start and the fold of its block
-    /// at extent 0 — so a walk that stops on it resumes correctly (§2).
-    pub fn flushComplete(self: *Self, ordinal: u64) void {
+    /// The terminators go out in ascending ordinal — data first, then the line,
+    /// exactly as one buffer at a time would have — and each carries the pair a
+    /// resume *from* its ordinal continues from (§2).
+    pub fn flushComplete(self: *Self, count: u32) void {
         std.debug.assert(self.flush_in_flight);
-        std.debug.assert(ordinal == self.flushed_upto);
+        std.debug.assert(count >= 1);
+        for (0..count) |_| self.retireOne();
+        self.flush_in_flight = false;
+
+        // The next run submits if its first buffer is marked filled.
+        self.driveFlush();
+    }
+
+    /// One buffer of a completed run: its terminator, then the queue's pair and
+    /// frontier.
+    fn retireOne(self: *Self) void {
+        const ordinal = self.flushed_upto;
         const header = &self.headers[bufferIdx(ordinal, self.buffers)];
         std.debug.assert(header.flags & FLAG_FILLED != 0);
 
@@ -1217,10 +1201,6 @@ pub const WalWriteFile = struct {
         self.flushed_state = next_state;
         self.flushed_crc = next_crc;
         self.flushed_upto = ordinal + 1;
-        self.flush_in_flight = false;
-
-        // The next buffer submits if it is marked filled.
-        self.driveFlush();
     }
 
     /// One flush completion: its slot retires, and then either the queue
@@ -1228,14 +1208,20 @@ pub const WalWriteFile = struct {
     ///
     /// A negative `res` is the kernel's errno — a real OS error with no caller
     /// to return it to, so it is not retried (§3.3) and ends the writer (§3.5).
+    /// A short run is the same stop: the terminators of the buffers it did not
+    /// cover would claim bytes the file never took.
     pub fn flushResult(self: *Self, cqe: zigring.CQE) void {
         std.debug.assert(self.flush_in_flight);
+        var count: u32 = 1;
         if (self.stream != null) {
             std.debug.assert(self.ring_sink.inflight == cqe.taskIdx());
+            count = self.ring_sink.inflight_count;
             self.ring_sink.retire();
         }
         if (cqe.res < 0) return self.fault(cqe.errno());
-        self.flushComplete(self.flushed_upto);
+        const wrote: u64 = @intCast(cqe.res);
+        if (wrote != @as(u64, count) * self.lba) return self.fault(.IO);
+        self.flushComplete(count);
     }
 
     /// The stop (§3.5): an OS error ends this writer for good. Every later
@@ -1356,9 +1342,9 @@ pub const ReadSink = struct {
 /// One read operation over a `WalReadFile`: the handle a `file_read` slot
 /// carries, so its completion steps the walk it belongs to.
 ///
-/// The merged stream is the file's flushed bytes `[0, file_len)` followed, in
-/// PMEM mode, by the battery's chain. It is parsed in block-sized pieces; a
-/// closed block ends at its padding, everything else is framed alone.
+/// The merged stream is the file's flushed bytes `[0, file_len)` followed by
+/// the battery's chain. It is parsed in block-sized pieces; a closed block ends
+/// at its padding, everything else is framed alone.
 pub const FileReadProcess = struct {
     const Self = @This();
 
@@ -1497,6 +1483,11 @@ pub const FileReadProcess = struct {
         self.file_part = file_part;
         if (avail > file_part) self.copyChain(self.buf[file_part..avail], start + file_part);
         if (file_part == 0) return null;
+        // Every read this process arms is a direct one, so its length must be a
+        // multiple of the LBA: `flushedLen` rounds the file down to one, and
+        // `BLOCK` is a multiple by `validateWal`'s rule, which leaves both
+        // sources of `file_part` aligned.
+        std.debug.assert(file_part % @as(usize, self.file.lba) == 0);
         return .{ .offset = start, .dst = self.buf[0..file_part] };
     }
 
@@ -1689,13 +1680,12 @@ pub const WalReadFile = struct {
     tag: u128,
     lba: u32,
     buffers: u32,
-    /// The pair's battery area — the merged stream's second half. PMEM mode
-    /// only: a plain battery is DRAM and gone after a restart, so the file is
-    /// the only source there.
+    /// The pair's battery area — the merged stream's second half. Null is a
+    /// reader with no battery behind it, a shape only a test wants.
     area: ?Area,
 
     /// Opens a reader over `fd`, wired to the pair's geometry. `area` is the
-    /// pair's battery in PMEM mode and null in plain mode.
+    /// pair's battery area, or null where a test reads the file alone.
     pub fn init(
         fd: posix.fd_t,
         wal_cfg: config.Wal,
@@ -2003,6 +1993,15 @@ test "buffer indexes wrap at the ring depth" {
     try testing.expectEqual(@as(usize, 0), bufferIdx(std.math.maxInt(u64), 3));
 }
 
+test "dioFits refuses an lba the device cannot take" {
+    // No declared constraint: every power of two is fine.
+    try testing.expect(dioFits(4096, 0, 0));
+    // Either field constrains the granule, and the larger one decides.
+    try testing.expect(!dioFits(1024, 4096, 4096));
+    try testing.expect(dioFits(8192, 4096, 0));
+    try testing.expect(!dioFits(8192, 0, 16384));
+}
+
 test "the area stride hosts a control line after the header array" {
     const page_sizes = [_]usize{ 4096, 16384 };
     const lbas = [_]u32{ 512, 1024, 4096, 16384, 1 << 20 };
@@ -2033,11 +2032,11 @@ test "the area stride hosts a control line after the header array" {
 
 test "the mint kills a stale temp ring and publishes the ordinal-0 terminator" {
     const page = std.heap.pageSize();
-    const wal_cfg: config.Wal = .{ .plain = .{ .dir = "wal", .buffers = 4, .lba = config.kib(1) } };
+    const wal_cfg: config.Wal = .{ .shmem = .{ .dir = "wal", .shm = "shm", .buffers = 4, .lba = config.kib(1) } };
     const stride = areaStride(4, 1024, page);
 
-    const bytes = try openTestBattery(testing.allocator, wal_cfg, 1, stride, page);
-    defer closeTestBattery(testing.allocator, wal_cfg, bytes, page);
+    const bytes = try openTestBattery(testing.allocator, wal_cfg.lba(), null, 1, stride, page);
+    defer closeTestBattery(testing.allocator, wal_cfg.lba(), null, bytes, page);
 
     const area = Area.init(bytes, 4, 1024);
 
@@ -2056,7 +2055,7 @@ test "the mint kills a stale temp ring and publishes the ordinal-0 terminator" {
         ._pad_tail = @splat(0),
     };
 
-    mintArea(bytes, 4, 1024, 0x777, false);
+    mintArea(bytes, 4, 1024, 0x777, .shmem);
 
     for (0..4) |ordinal| {
         switch (walkVerdict(&area.headers[ordinal], ordinal, 1024)) {
@@ -2082,7 +2081,7 @@ test "the mint kills a stale temp ring and publishes the ordinal-0 terminator" {
     try writer.write(0x778, 0x777, &data);
     try testing.expectEqual(@as(u64, 0), area.headers[0].buffer_seq);
 
-    mintArea(bytes, 4, 1024, 0x800, false);
+    mintArea(bytes, 4, 1024, 0x800, .shmem);
     try testing.expectEqual(@as(u128, 0x800), area.headers[0].last_state);
     for (0..4) |ordinal| {
         switch (walkVerdict(&area.headers[ordinal], ordinal, 1024)) {
@@ -2095,15 +2094,15 @@ test "the mint kills a stale temp ring and publishes the ordinal-0 terminator" {
 
 test "the walk never reaches the temp section" {
     const page = std.heap.pageSize();
-    const wal_cfg: config.Wal = .{ .plain = .{ .dir = "wal", .buffers = 4, .lba = config.kib(1) } };
+    const wal_cfg: config.Wal = .{ .shmem = .{ .dir = "wal", .shm = "shm", .buffers = 4, .lba = config.kib(1) } };
     const stride = areaStride(4, 1024, page);
 
     // Two areas: a minted pair area, then a temp ring carrying a chain that
     // would look continuable if the walk crossed the area boundary.
-    const bytes = try openTestBattery(testing.allocator, wal_cfg, 2, stride, page);
-    defer closeTestBattery(testing.allocator, wal_cfg, bytes, page);
+    const bytes = try openTestBattery(testing.allocator, wal_cfg.lba(), null, 2, stride, page);
+    defer closeTestBattery(testing.allocator, wal_cfg.lba(), null, bytes, page);
 
-    mintArea(bytes[0..stride], 4, 1024, 0x10, false);
+    mintArea(bytes[0..stride], 4, 1024, 0x10, .shmem);
     const temp = Area.init(bytes[stride..][0..stride], 4, 1024);
     for (temp.headers, 0..) |*header, ordinal| {
         header.* = .{
@@ -2126,14 +2125,73 @@ test "the walk never reaches the temp section" {
     try testing.expectEqual(@as(u64, 0), chainLen(&reader, 0));
 }
 
-test "a plain battery is allocated zeroed and carved by stride" {
+test "a foreign ordinal-0 terminator mints the battery for its tag" {
     const page = std.heap.pageSize();
-    const wal_cfg: config.Wal = .{ .plain = .{ .dir = "wal", .buffers = 4, .lba = config.kib(4) } };
+    const wal_cfg: config.Wal = .{ .shmem = .{ .dir = "wal", .shm = "shm", .buffers = 4, .lba = config.kib(1) } };
+    const stride = areaStride(4, 1024, page);
+
+    const bytes = try openTestBattery(testing.allocator, wal_cfg.lba(), null, 1, stride, page);
+    defer closeTestBattery(testing.allocator, wal_cfg.lba(), null, bytes, page);
+
+    // Another file's terminator: a zero-length, unfilled line at ordinal 0
+    // whose state is not this file's tag.
+    mintArea(bytes, 4, 1024, 0x777, .shmem);
+    try testing.expect(batteryBaseIsForeign(&Area.init(bytes, 4, 1024).headers[0], 0x888));
+
+    mintIfForeignBase(bytes, 4, 1024, 0x888, .shmem);
+
+    const header = Area.init(bytes, 4, 1024).headers[0];
+    try testing.expectEqual(@as(u128, 0x888), header.last_state);
+    try testing.expectEqual(@as(u32, 0), header.data_len);
+    try testing.expectEqual(@as(u32, 0), header.flags);
+    try testing.expectEqual(@as(u64, 0), header.buffer_seq);
+}
+
+test "a recoverable ordinal-0 tail is not minted" {
+    const page = std.heap.pageSize();
+    const wal_cfg: config.Wal = .{ .shmem = .{ .dir = "wal", .shm = "shm", .buffers = 4, .lba = config.kib(1) } };
+    const stride = areaStride(4, 1024, page);
+
+    const bytes = try openTestBattery(testing.allocator, wal_cfg.lba(), null, 1, stride, page);
+    defer closeTestBattery(testing.allocator, wal_cfg.lba(), null, bytes, page);
+
+    // The crash the battery exists to survive: a live tail at ordinal 0. Its
+    // state says nothing about the file's tag, so it must be taken as this
+    // file's and left alone.
+    const area = Area.init(bytes, 4, 1024);
+    area.headers[0] = .{
+        .data_len = 128,
+        .flags = 0,
+        .buffer_seq = 0,
+        .crc_running = 7,
+        .snapshot_in_progress = 0,
+        .new_wal_buffer_idx = 0,
+        .last_state = 0x777,
+        .target_state = 0,
+        ._pad_tail = @splat(0),
+    };
+    @memset(area.data[0..128], 0x5a);
+
+    try testing.expect(!batteryBaseIsForeign(&area.headers[0], 0x888));
+    mintIfForeignBase(bytes, 4, 1024, 0x888, .shmem);
+
+    const header = Area.init(bytes, 4, 1024).headers[0];
+    try testing.expectEqual(@as(u128, 0x777), header.last_state);
+    try testing.expectEqual(@as(u32, 128), header.data_len);
+    try testing.expectEqual(@as(u32, 7), header.crc_running);
+    var expected: [128]u8 = undefined;
+    @memset(&expected, 0x5a);
+    try testing.expectEqualSlices(u8, &expected, area.data[0..128]);
+}
+
+test "the fixture's battery is allocated zeroed and carved by stride" {
+    const page = std.heap.pageSize();
+    const wal_cfg: config.Wal = .{ .shmem = .{ .dir = "wal", .shm = "shm", .buffers = 4, .lba = config.kib(4) } };
     const pairs: usize = 3;
     const stride = areaStride(4, 4096, page);
 
-    const bytes = try openTestBattery(testing.allocator, wal_cfg, pairs, stride, page);
-    defer closeTestBattery(testing.allocator, wal_cfg, bytes, page);
+    const bytes = try openTestBattery(testing.allocator, wal_cfg.lba(), null, pairs, stride, page);
+    defer closeTestBattery(testing.allocator, wal_cfg.lba(), null, bytes, page);
 
     try testing.expectEqual(batterySize(pairs, stride), bytes.len);
     try testing.expectEqual(@as(usize, 0), @intFromPtr(bytes.ptr) % areaGranule(4096, page));
@@ -2154,11 +2212,11 @@ test "a plain battery is allocated zeroed and carved by stride" {
 
 test "a header publish overwrites the whole control line" {
     const page = std.heap.pageSize();
-    const wal_cfg: config.Wal = .{ .plain = .{ .dir = "wal", .buffers = 4, .lba = config.kib(4) } };
+    const wal_cfg: config.Wal = .{ .shmem = .{ .dir = "wal", .shm = "shm", .buffers = 4, .lba = config.kib(4) } };
     const stride = areaStride(4, 4096, page);
 
-    const bytes = try openTestBattery(testing.allocator, wal_cfg, 1, stride, page);
-    defer closeTestBattery(testing.allocator, wal_cfg, bytes, page);
+    const bytes = try openTestBattery(testing.allocator, wal_cfg.lba(), null, 1, stride, page);
+    defer closeTestBattery(testing.allocator, wal_cfg.lba(), null, bytes, page);
 
     var writer = WalWriteFile.init(.{}, Area.init(bytes, 4, 4096), wal_cfg, 0, 0, 0x1234);
 
@@ -2209,34 +2267,34 @@ test "the control line keeps its pinned layout with the adoption fields" {
 
 test "a fresh writer chains from its tag" {
     const page = std.heap.pageSize();
-    const plain: config.Wal = .{ .plain = .{ .dir = "wal", .buffers = 4, .lba = config.kib(1) } };
+    const shmem_cfg: config.Wal = .{ .shmem = .{ .dir = "wal", .shm = "shm", .buffers = 4, .lba = config.kib(1) } };
     const pmem: config.Wal = .{ .pmem = .{ .dir = "wal", .device = "/dev/dax0.0", .buffers = 4, .lba = config.kib(1) } };
     const stride = areaStride(4, 1024, page);
 
     // The area's shape does not depend on the mode, so one plain allocation
     // serves the field wiring of both.
-    const bytes = try openTestBattery(testing.allocator, plain, 1, stride, page);
-    defer closeTestBattery(testing.allocator, plain, bytes, page);
+    const bytes = try openTestBattery(testing.allocator, shmem_cfg.lba(), null, 1, stride, page);
+    defer closeTestBattery(testing.allocator, shmem_cfg.lba(), null, bytes, page);
 
     const area = Area.init(bytes, 4, 1024);
-    const writer = WalWriteFile.init(.{}, area, plain, 1, 2, 0xAA);
+    const writer = WalWriteFile.init(.{}, area, shmem_cfg, 1, 2, 0xAA);
     try testing.expectEqual(@as(u128, 0xAA), writer.tag);
     try testing.expectEqual(@as(u128, 0xAA), writer.head);
     try testing.expectEqual(@as(u64, 0), writer.flushed_upto);
     try testing.expect(!writer.flush_in_flight);
     try testing.expect(!writer.flush_pending);
     try testing.expect(!writer.faulted);
-    try testing.expect(!writer.pmem);
-    try testing.expect(WalWriteFile.init(.{}, area, pmem, 1, 2, 0xAA).pmem);
+    try testing.expect(writer.mode == .shmem);
+    try testing.expect(WalWriteFile.init(.{}, area, pmem, 1, 2, 0xAA).mode == .pmem);
 }
 
 test "the admission guards refuse without moving anything" {
     const page = std.heap.pageSize();
-    const wal_cfg: config.Wal = .{ .plain = .{ .dir = "wal", .buffers = 4, .lba = config.kib(1) } };
+    const wal_cfg: config.Wal = .{ .shmem = .{ .dir = "wal", .shm = "shm", .buffers = 4, .lba = config.kib(1) } };
     const stride = areaStride(4, 1024, page);
 
-    const bytes = try openTestBattery(testing.allocator, wal_cfg, 1, stride, page);
-    defer closeTestBattery(testing.allocator, wal_cfg, bytes, page);
+    const bytes = try openTestBattery(testing.allocator, wal_cfg.lba(), null, 1, stride, page);
+    defer closeTestBattery(testing.allocator, wal_cfg.lba(), null, bytes, page);
 
     var writer = WalWriteFile.init(.{}, Area.init(bytes, 4, 1024), wal_cfg, 0, 0, 0x10);
     writer.publishTerminator(0, 0x10, 0);
@@ -2262,66 +2320,68 @@ test "the admission guards refuse without moving anything" {
 // ============================================================================
 
 /// Acquires a battery for the fixtures below: `areas × stride` bytes aligned to
-/// the area granule. Plain mode allocates zeroed ordinary memory, PMEM mode
-/// maps `device` as found. Unlike the controller's battery, this one serves
-/// arbitrary geometries, so it keeps its own bodies.
+/// the area granule. `device` names a mapped device; `null` allocates zeroed
+/// ordinary memory, which is what every fixture but the mapping itself wants.
+/// Unlike the controller's battery, this one serves arbitrary geometries, so it
+/// keeps its own body.
 fn openTestBattery(
     allocator: std.mem.Allocator,
-    wal_cfg: config.Wal,
+    lba: u32,
+    device: ?[]const u8,
     areas: usize,
     stride: usize,
     page_size: usize,
 ) ![]u8 {
     const total = batterySize(areas, stride);
-    const alignment: std.mem.Alignment = .fromByteUnits(areaGranule(wal_cfg.lba(), page_size));
+    const alignment: std.mem.Alignment = .fromByteUnits(areaGranule(lba, page_size));
 
-    switch (wal_cfg) {
-        .plain => {
-            const raw = allocator.rawAlloc(total, alignment, @returnAddress()) orelse
-                return error.OutOfMemory;
-            const bytes = raw[0..total];
-            @memset(bytes, 0);
-            return bytes;
-        },
-        .pmem => |pmem| {
-            const path = try allocator.dupeSentinel(u8, pmem.device, 0);
-            defer allocator.free(path);
+    const device_path = device orelse {
+        const raw = allocator.rawAlloc(total, alignment, @returnAddress()) orelse
+            return error.OutOfMemory;
+        const bytes = raw[0..total];
+        @memset(bytes, 0);
+        return bytes;
+    };
 
-            const fd_raw = std.os.linux.open(path, .{ .ACCMODE = .RDWR }, 0);
-            const open_errno = std.os.linux.errno(fd_raw);
-            if (open_errno != .SUCCESS) return std.posix.unexpectedErrno(open_errno);
-            const fd: posix.fd_t = @intCast(fd_raw);
-            defer _ = std.os.linux.close(fd);
+    const path = try allocator.dupeSentinel(u8, device_path, 0);
+    defer allocator.free(path);
 
-            const size = try res_handle.fileSize(fd);
-            if (size < total) return error.WalBatteryTooSmall;
+    const fd_raw = std.os.linux.open(path, .{ .ACCMODE = .RDWR }, 0);
+    const open_errno = std.os.linux.errno(fd_raw);
+    if (open_errno != .SUCCESS) return std.posix.unexpectedErrno(open_errno);
+    const fd: posix.fd_t = @intCast(fd_raw);
+    defer _ = std.os.linux.close(fd);
 
-            return try posix.mmap(
-                null,
-                total,
-                .{ .READ = true, .WRITE = true },
-                .{ .TYPE = .SHARED },
-                fd,
-                0,
-            );
-        },
-    }
+    const size = try res_handle.fileSize(fd);
+    if (size < total) return error.WalBatteryTooSmall;
+
+    return try posix.mmap(
+        null,
+        total,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .SHARED },
+        fd,
+        0,
+    );
 }
 
-/// Releases a battery acquired by `openTestBattery`, matching its mode.
+/// Releases a battery acquired by `openTestBattery`: ordinary memory goes back
+/// to the allocator, a mapping is unmapped.
 fn closeTestBattery(
     allocator: std.mem.Allocator,
-    wal_cfg: config.Wal,
+    lba: u32,
+    device: ?[]const u8,
     bytes: []u8,
     page_size: usize,
 ) void {
-    switch (wal_cfg) {
-        .plain => allocator.rawFree(
+    if (device == null) {
+        allocator.rawFree(
             bytes,
-            .fromByteUnits(areaGranule(wal_cfg.lba(), page_size)),
+            .fromByteUnits(areaGranule(lba, page_size)),
             @returnAddress(),
-        ),
-        .pmem => _ = std.os.linux.munmap(bytes.ptr, bytes.len),
+        );
+    } else {
+        _ = std.os.linux.munmap(bytes.ptr, bytes.len);
     }
 }
 
@@ -2330,24 +2390,26 @@ fn closeTestBattery(
 const Pair = struct {
     /// What the writer sees: the mode decides the publishes and the flush flags.
     wal_cfg: config.Wal,
-    /// How the bytes were acquired — always ordinary memory here, so a
-    /// PMEM-shaped pair is the barrier module's no-op seam over DRAM.
-    battery_cfg: config.Wal,
+    /// How the bytes were acquired: `null` is ordinary memory, so a PMEM-shaped
+    /// pair is the barrier module's no-op seam over DRAM.
+    battery_device: ?[]const u8,
     stride: usize,
     bytes: []u8,
     writer: WalWriteFile,
 
-    /// The pair the write-path suite drives: plain while the barrier's
+    /// The pair the write-path suite drives: shmem while the barrier's
     /// publishes are real, PMEM-shaped once they are compiled out. That is the
-    /// plan's §E1 seam read from the other side — with no writeback left, a
-    /// PMEM battery of ordinary memory is just memory, so the same suite proves
-    /// the mode adds nothing but the persistence.
+    /// plan's §E1 seam read from the other side: with no writeback left, a
+    /// battery of ordinary memory is just memory, so the same suite proves the
+    /// mode adds nothing but the persistence.
     ///
     /// `lba` is raw bytes here: these tests cover internal geometry down to a
     /// 512-byte LBA, which a config document can no longer express.
     fn acquire(buffers: u32, lba: u32, tag: u128) !Pair {
         if (barrier.enabled) {
-            const wal_cfg: config.Wal = .{ .plain = .{ .dir = "wal", .buffers = buffers, .lba = .{ .raw = lba } } };
+            const wal_cfg: config.Wal = .{
+                .shmem = .{ .dir = "wal", .shm = "shm", .buffers = buffers, .lba = .{ .raw = lba } },
+            };
             return acquireIn(wal_cfg, buffers, lba, tag);
         }
         return acquirePmem(buffers, lba, tag);
@@ -2363,14 +2425,14 @@ const Pair = struct {
     }
 
     fn acquireIn(wal_cfg: config.Wal, buffers: u32, lba: u32, tag: u128) !Pair {
-        const battery_cfg: config.Wal = .{ .plain = .{ .dir = "wal", .buffers = buffers, .lba = .{ .raw = lba } } };
+        const device: ?[]const u8 = null;
         const page = std.heap.pageSize();
         const stride = areaStride(buffers, lba, page);
-        const bytes = try openTestBattery(testing.allocator, battery_cfg, 1, stride, page);
+        const bytes = try openTestBattery(testing.allocator, lba, device, 1, stride, page);
 
         var pair = Pair{
             .wal_cfg = wal_cfg,
-            .battery_cfg = battery_cfg,
+            .battery_device = device,
             .stride = stride,
             .bytes = bytes,
             .writer = WalWriteFile.init(.{}, Area.init(bytes, buffers, lba), wal_cfg, 0, 0, tag),
@@ -2382,23 +2444,29 @@ const Pair = struct {
     }
 
     fn release(self: *Pair) void {
-        closeTestBattery(testing.allocator, self.battery_cfg, self.bytes, std.heap.pageSize());
+        closeTestBattery(testing.allocator, self.wal_cfg.lba(), self.battery_device, self.bytes, std.heap.pageSize());
     }
 };
 
 /// The sink the tests drive by hand: `room` can refuse, `submit` counts the
-/// ordinal and completes at once unless `hold` is set. A held sink is how a
-/// test sees the battery's committed lines without the reclamation that
-/// follows a completed flush.
+/// run it was handed and completes it at once unless `hold` is set. A held
+/// sink is how a test sees the battery's committed lines without the
+/// reclamation that follows a completed flush.
 const TestSink = struct {
     var submits: usize = 0;
+    /// Buffers retired by the completions this sink made: a coalesced run
+    /// retires as many as it holds in one submission.
+    var retired: usize = 0;
     var last_ordinal: u64 = 0;
+    var last_count: u32 = 0;
     var hold: bool = true;
     var refusal: ?WalError = null;
 
     fn reset(hold_completions: bool) void {
         submits = 0;
+        retired = 0;
         last_ordinal = 0;
+        last_count = 0;
         hold = hold_completions;
         refusal = null;
     }
@@ -2409,13 +2477,15 @@ const TestSink = struct {
         if (refusal) |err| return err;
     }
 
-    fn submit(ctx: ?*anyopaque, writer: *WalWriteFile, ordinal: u64) void {
+    fn submit(ctx: ?*anyopaque, writer: *WalWriteFile, ordinal: u64, count: u32) void {
         _ = ctx;
         std.debug.assert(writer.flush_in_flight);
         submits += 1;
         last_ordinal = ordinal;
+        last_count = count;
         if (hold) return;
-        writer.flushComplete(ordinal);
+        retired += count;
+        writer.flushComplete(count);
     }
 
     fn install(writer: *WalWriteFile) void {
@@ -2773,7 +2843,7 @@ test "a submission the sink cannot take yet is parked and retried" {
     // Its completion would submit the next filled buffer, and the sink has no
     // room for it: backpressure, not an error, so the submission parks.
     TestSink.refusal = error.NoFreeSlots;
-    pair.writer.flushComplete(0);
+    pair.writer.flushComplete(1);
     try testing.expectEqual(@as(u64, 1), pair.writer.flushed_upto);
     try testing.expect(!pair.writer.flush_in_flight);
     try testing.expect(pair.writer.flush_pending);
@@ -2872,7 +2942,7 @@ test "writes keep the chain and the terminator invariant" {
 
         const start_ordinal = pair.writer.current;
         const published = PublishLog.len;
-        const submitted = TestSink.submits;
+        const retired = TestSink.retired;
 
         try pair.writer.write(state + 1, state, data[0..len]);
         state += 1;
@@ -2894,8 +2964,8 @@ test "writes keep the chain and the terminator invariant" {
 
         // Commit-last: the write's own publishes end with the commit of the
         // buffer that was current at its start — the reclamation publishes that
-        // follow every completed flush excluded.
-        const reclaimed = TestSink.submits - submitted;
+        // follow every completed flush excluded, one per retired buffer.
+        const reclaimed = TestSink.retired - retired;
         try testing.expect(PublishLog.len - reclaimed > published);
         try testing.expectEqual(start_ordinal, PublishLog.entries[PublishLog.len - 1 - reclaimed].seq);
     }
@@ -2988,22 +3058,118 @@ test "never two flushes in flight" {
     try testing.expectEqual(@as(usize, 1), TestSink.submits);
     try testing.expectEqual(@as(u64, 0), pair.writer.flushed_upto);
 
-    // Every completion submits exactly the next buffer, and the queue ends
-    // empty rather than submitting a buffer that holds no flush.
-    pair.writer.flushComplete(0);
+    // Every completion submits exactly the next run, and the queue ends empty
+    // rather than submitting buffers that hold no flush.
+    pair.writer.flushComplete(1);
     try testing.expectEqual(@as(usize, 2), TestSink.submits);
     try testing.expectEqual(@as(u64, 1), TestSink.last_ordinal);
+    try testing.expectEqual(@as(u32, 2), TestSink.last_count);
     try testing.expect(pair.writer.flush_in_flight);
 
-    pair.writer.flushComplete(1);
-    try testing.expectEqual(@as(usize, 3), TestSink.submits);
-    try testing.expectEqual(@as(u64, 2), TestSink.last_ordinal);
-    try testing.expect(pair.writer.flush_in_flight);
-
+    // The two pending buffers went out as one run, so one completion retires
+    // both of them.
     pair.writer.flushComplete(2);
-    try testing.expectEqual(@as(usize, 3), TestSink.submits);
+    try testing.expectEqual(@as(usize, 2), TestSink.submits);
     try testing.expect(!pair.writer.flush_in_flight);
     try testing.expectEqual(@as(u64, 3), pair.writer.flushed_upto);
+}
+
+test "a flush coalesces the consecutive filled buffers of one lap" {
+    var pair = try Pair.acquire(4, 512, 0xA0);
+    defer pair.release();
+
+    TestSink.reset(true);
+    TestSink.install(&pair.writer);
+
+    // A record framing to exactly two buffers fills both in one call, so the
+    // queue offers the sink one run of two instead of two flushes.
+    const data = try payload(testing.allocator, 2 * 512 - 18, 5);
+    defer testing.allocator.free(data);
+    try pair.writer.write(0xA1, 0xA0, data);
+
+    try testing.expectEqual(@as(u64, 2), pair.writer.current);
+    try testing.expectEqual(@as(usize, 1), TestSink.submits);
+    try testing.expectEqual(@as(u64, 0), TestSink.last_ordinal);
+    try testing.expectEqual(@as(u32, 2), TestSink.last_count);
+}
+
+test "a coalesced completion publishes one terminator per buffer, in order" {
+    var pair = try Pair.acquire(4, 512, 0xA8);
+    defer pair.release();
+
+    TestSink.reset(true);
+    TestSink.install(&pair.writer);
+    PublishLog.reset();
+    PublishLog.install(&pair.writer);
+
+    const data = try payload(testing.allocator, 2 * 512 - 18, 9);
+    defer testing.allocator.free(data);
+    try pair.writer.write(0xA9, 0xA8, data);
+    try testing.expectEqual(@as(u32, 2), TestSink.last_count);
+
+    const before = PublishLog.len;
+    pair.writer.flushComplete(2);
+
+    // One completion retires the whole run: each buffer's line became its own
+    // zero-terminator, and the frontier moved by the run's length. The pairs
+    // went out in ascending ordinal, so a crash between two of them never
+    // leaves a hole.
+    for (0..2) |ordinal| {
+        const entry = PublishLog.entries[before + ordinal];
+        try testing.expectEqual(@as(u64, ordinal), entry.seq);
+        try testing.expectEqual(@as(u32, 0), entry.data_len);
+        try testing.expect(!entry.filled);
+    }
+    try testing.expectEqual(before + 2, PublishLog.len);
+    try testing.expectEqual(@as(u64, 2), pair.writer.flushed_upto);
+    try testing.expectEqual(@as(u128, 0xA9), pair.writer.flushed_state);
+}
+
+test "a run never crosses the ring's wrap" {
+    var pair = try Pair.acquire(4, 512, 0xB8);
+    defer pair.release();
+
+    // Two records that fill exactly one buffer each, flushed at once: the
+    // frontier reaches ordinal 2.
+    TestSink.reset(false);
+    TestSink.install(&pair.writer);
+
+    const data = try payload(testing.allocator, 494, 4);
+    defer testing.allocator.free(data);
+
+    var state: u128 = 0xB8;
+    for (0..2) |_| {
+        try pair.writer.write(state + 1, state, data);
+        state += 1;
+    }
+    try testing.expectEqual(@as(u64, 2), pair.writer.flushed_upto);
+
+    // Held from here: buffer 2 fills and submits, then buffers 3 and 0 fill
+    // while that flush is in flight — ordinal 4 wraps into the first slot.
+    TestSink.hold = true;
+    for (0..3) |_| {
+        try pair.writer.write(state + 1, state, data);
+        state += 1;
+    }
+    try testing.expectEqual(@as(u64, 5), pair.writer.current);
+    try testing.expectEqual(@as(u64, 2), TestSink.last_ordinal);
+    try testing.expectEqual(@as(u32, 1), TestSink.last_count);
+
+    // Its completion finds the window refusing the two buffers waiting, and
+    // the retry takes only the one that fits the ring's tail.
+    TestSink.refusal = error.RingFull;
+    pair.writer.flushComplete(1);
+    try testing.expect(pair.writer.flush_pending);
+
+    TestSink.refusal = null;
+    pair.writer.driveFlush();
+    try testing.expectEqual(@as(u64, 3), TestSink.last_ordinal);
+    try testing.expectEqual(@as(u32, 1), TestSink.last_count);
+
+    // Retired, the buffer across the wrap is its own run: a new SQE.
+    pair.writer.flushComplete(1);
+    try testing.expectEqual(@as(u64, 4), TestSink.last_ordinal);
+    try testing.expectEqual(@as(u32, 1), TestSink.last_count);
 }
 
 test "the floor chains from the tag base and from the empty state" {
@@ -3117,15 +3283,22 @@ test "drain retries a parked submission and does not wait without a ring" {
     TestSink.reset(true);
     TestSink.install(&pair.writer);
 
-    // A record spanning three buffers: the first fills and submits, the flush
-    // that follows has nowhere to go while the window refuses it.
-    const data = try payload(testing.allocator, 1100, 6);
+    // A record filling exactly one buffer submits as a run of one and stays in
+    // flight. A second record fills the next buffer meanwhile, so the run that
+    // completion releases has nowhere to go while the window refuses it.
+    const data = try payload(testing.allocator, 494, 6);
     defer testing.allocator.free(data);
     try pair.writer.write(0xB1, 0xB0, data);
     try testing.expect(pair.writer.flush_in_flight);
+    try testing.expectEqual(@as(u32, 1), TestSink.last_count);
+
+    const tail = try payload(testing.allocator, 494, 7);
+    defer testing.allocator.free(tail);
+    try pair.writer.write(0xB2, 0xB1, tail);
+    try testing.expectEqual(@as(u64, 2), pair.writer.current);
 
     TestSink.refusal = error.RingFull;
-    pair.writer.flushComplete(0);
+    pair.writer.flushComplete(1);
     try testing.expect(pair.writer.flush_pending);
     try testing.expectEqual(@as(usize, 1), TestSink.submits);
 
@@ -3143,13 +3316,13 @@ test "drain retries a parked submission and does not wait without a ring" {
 // ============================================================================
 
 test "the write path runs on a PMEM-shaped battery" {
-    // The pair's mode is PMEM — publishes go through the barrier module and the
-    // flushes would carry `RWF.DSYNC` — while its bytes are ordinary memory,
-    // which is exactly the shape the barrier's no-op seam admits.
+    // The pair's mode is PMEM — publishes go through the barrier module — while
+    // its bytes are ordinary memory, which is exactly the shape the barrier's
+    // no-op seam admits.
     var pair = try Pair.acquirePmem(4, 512, 0x200);
     defer pair.release();
 
-    try testing.expect(pair.writer.pmem);
+    try testing.expect(pair.writer.mode == .pmem);
 
     TestSink.reset(false);
     TestSink.install(&pair.writer);
@@ -3427,7 +3600,7 @@ test "a committed buffer past the file's flush frontier keeps the frontier pair"
     // Now let the first flush through: the live writer's first reclamation
     // publishes the frontier pair, which is what the reopened writer would
     // publish too.
-    pair.writer.flushComplete(0);
+    pair.writer.flushComplete(1);
     try testing.expectEqual(@as(u128, 0x800), pair.writer.headers[0].last_state);
     try testing.expectEqual(@as(u32, 0), pair.writer.headers[0].crc_running);
 }
@@ -3454,9 +3627,30 @@ fn syntheticOffset(index: usize, lba: u32) u64 {
     return @as(u64, index / per_block) * BLOCK + @as(u64, index % per_block) * lba;
 }
 
-/// Creates (or empties) one file of the fixture.
+/// Creates (or empties) one file of the fixture. The scratch files are cache
+/// files by nature: a test mutates them a byte at a time and reads them whole.
 fn createFile(path: [:0]const u8) !posix.fd_t {
     const fd_raw = std.os.linux.open(path, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, 0o644);
+    const errno = std.os.linux.errno(fd_raw);
+    if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
+    return @intCast(fd_raw);
+}
+
+/// Creates (or empties) the fixture's WAL leaf with `O_DIRECT`: the bytes are
+/// written and read the way a live leaf is, so a cached read can never stand in
+/// for a direct one.
+fn createWalLeaf(path: [:0]const u8) !posix.fd_t {
+    const fd_raw = std.os.linux.open(path, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .DIRECT = true }, 0o644);
+    const errno = std.os.linux.errno(fd_raw);
+    if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
+    return @intCast(fd_raw);
+}
+
+/// Opens an existing file through a buffered descriptor. The fixture's
+/// byte-level checks take arbitrary buffers and lengths, which a direct
+/// descriptor refuses.
+fn openBuffered(path: [:0]const u8) !posix.fd_t {
+    const fd_raw = std.os.linux.open(path, .{ .ACCMODE = .RDWR }, 0);
     const errno = std.os.linux.errno(fd_raw);
     if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
     return @intCast(fd_raw);
@@ -3475,6 +3669,9 @@ const Synth = struct {
     root: []u8,
     path: [:0]u8,
     fd: posix.fd_t,
+    /// The same file through a buffered descriptor: the byte-level checks and
+    /// the corruption writes take arbitrary buffers and lengths.
+    inspect: posix.fd_t,
     /// The first ordinal whose flush is held back instead of written and
     /// completed.
     hold_from: u64 = std.math.maxInt(u64),
@@ -3493,8 +3690,24 @@ const Synth = struct {
         self.path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/wal", .{self.root}, 0);
         errdefer testing.allocator.free(self.path);
 
-        self.fd = try createFile(self.path);
+        // The fixture flushes and reads the leaf directly, so the filesystem
+        // has to take this geometry. A host whose declared granule it cannot
+        // divide is skipped, not served quietly from the cache.
+        const root_z = try testing.allocator.dupeSentinel(u8, self.root, 0);
+        defer testing.allocator.free(root_z);
+        const dir_fd_raw = std.os.linux.open(root_z, .{ .ACCMODE = .RDONLY, .DIRECTORY = true }, 0);
+        const dir_errno = std.os.linux.errno(dir_fd_raw);
+        if (dir_errno != .SUCCESS) return std.posix.unexpectedErrno(dir_errno);
+        const dir_fd: posix.fd_t = @intCast(dir_fd_raw);
+        defer _ = std.os.linux.close(dir_fd);
+        const probe = try res_handle.dioAlign(dir_fd);
+        if (!dioFits(lba, probe.mem, probe.off)) return error.SkipZigTest;
+
+        self.fd = try createWalLeaf(self.path);
         errdefer _ = std.os.linux.close(self.fd);
+
+        self.inspect = try openBuffered(self.path);
+        errdefer _ = std.os.linux.close(self.inspect);
 
         self.hold_from = std.math.maxInt(u64);
         self.pair = if (pmem)
@@ -3506,6 +3719,7 @@ const Synth = struct {
     }
 
     fn deinit(self: *Synth) void {
+        _ = std.os.linux.close(self.inspect);
         _ = std.os.linux.close(self.fd);
         self.pair.release();
         testing.allocator.free(self.path);
@@ -3530,16 +3744,26 @@ const Synth = struct {
         _ = writer;
     }
 
-    /// Writes the completed buffer at its own offset and completes the flush,
-    /// so the file sees exactly the bytes a live flush would have written.
-    fn submit(ctx: ?*anyopaque, writer: *WalWriteFile, ordinal: u64) void {
+    /// Writes the completed run at its own offset and completes the flush, so
+    /// the file sees exactly the bytes a live flush would have written.
+    ///
+    /// The descriptor is direct: the write takes the slice as it lies. That
+    /// works because the run starts on an LBA multiple of the area's granule
+    /// and is a whole number of LBAs long — not because this call rounds
+    /// anything — so an allocation with a narrower granule would fail here
+    /// instead of quietly buffering.
+    ///
+    /// A run reaching a held ordinal is neither written nor completed at all:
+    /// the hold means "these buffers are still only in the battery", and the
+    /// kernel cannot cut one submission into two writes.
+    fn submit(ctx: ?*anyopaque, writer: *WalWriteFile, ordinal: u64, count: u32) void {
         const self: *Synth = @ptrCast(@alignCast(ctx.?));
-        if (ordinal >= self.hold_from) return;
-        const data = writer.bufferData(ordinal);
+        if (ordinal + count > self.hold_from) return;
+        const data = writer.runData(ordinal, count);
         const at: posix.off_t = @intCast(ordinal * @as(u64, writer.lba));
         const res = std.os.linux.pwrite(self.fd, data.ptr, data.len, at);
         std.debug.assert(std.os.linux.errno(res) == .SUCCESS);
-        writer.flushComplete(ordinal);
+        writer.flushComplete(count);
     }
 
     /// Appends one record, chaining from the writer's own head.
@@ -3547,20 +3771,17 @@ const Synth = struct {
         try self.pair.writer.write(state, self.pair.writer.head, op);
     }
 
-    /// The read side over the file: `O_DIRECT` where the filesystem has it —
-    /// a real device's shape — and buffered where it does not, which is every
-    /// logic test on tmpfs. A non-null `area` appends the battery's chain.
+    /// The read side over the file: `O_DIRECT`, the way a live leaf is read. A
+    /// cache-backed fallback is not offered — the fixture has to prove the
+    /// direct path, and a host that refuses the geometry is skipped at `init`.
+    /// A non-null `area` appends the battery's chain.
     fn openRead(self: *Synth, area: ?Area) !WalReadFile {
         // The fsync makes the buffered writes visible to an `O_DIRECT` read:
         // that path does not consult the page cache.
         _ = std.os.linux.fsync(self.fd);
 
-        var fd_raw = std.os.linux.open(self.path, .{ .ACCMODE = .RDONLY, .DIRECT = true }, 0);
-        var errno = std.os.linux.errno(fd_raw);
-        if (errno == .INVAL or errno == .OPNOTSUPP) {
-            fd_raw = std.os.linux.open(self.path, .{ .ACCMODE = .RDONLY }, 0);
-            errno = std.os.linux.errno(fd_raw);
-        }
+        const fd_raw = std.os.linux.open(self.path, .{ .ACCMODE = .RDONLY, .DIRECT = true }, 0);
+        const errno = std.os.linux.errno(fd_raw);
         if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
         return WalReadFile.init(@intCast(fd_raw), self.pair.wal_cfg, area, 0, 0, self.pair.writer.tag);
     }
@@ -3600,6 +3821,20 @@ fn fillRecords(synth: *Synth, states: []u128, base: u128) !void {
         recordOp(&op, state.*, 0);
         try synth.write(state.*, &op);
     }
+}
+
+test "the fixture's leaf is direct on both sides" {
+    var synth: Synth = undefined;
+    try synth.init(8, 65536, 0x9200, false);
+    defer synth.deinit();
+
+    const leaf_flags = try res_handle.openFlags(synth.fd);
+    try testing.expect(leaf_flags & res_handle.O_DIRECT != 0);
+
+    const reader = try synth.openRead(null);
+    defer _ = std.os.linux.close(reader.fd);
+    const read_flags = try res_handle.openFlags(reader.fd);
+    try testing.expect(read_flags & res_handle.O_DIRECT != 0);
 }
 
 test "a synthetic file reads back every record it holds" {
@@ -3677,6 +3912,45 @@ test "a read completion steps the process and retires its slot" {
     try testing.expect(ring_slots.get(task_idx) == null);
     try testing.expectEqual(written.len, delivered.len);
     try testing.expectEqualSlices(u128, &written, delivered.states[0..written.len]);
+}
+
+test "a block's tail asks for a length the device accepts" {
+    var synth: Synth = undefined;
+    try synth.init(8, 65536, 0x9100, false);
+    defer synth.deinit();
+
+    // Twenty 64 KiB records: fifteen fit the first block's content, the
+    // sixteenth overruns it by four bytes and is pushed past a padding buffer,
+    // so the file is one full block plus five buffers — the second read is a
+    // tail. Its length has to be an LBA multiple even though the block is not
+    // one.
+    var written: [20]u128 = undefined;
+    try fillRecords(&synth, &written, 0x9100);
+
+    var reader = try synth.openRead(null);
+    defer _ = std.os.linux.close(reader.fd);
+
+    var delivered: Delivered = .{};
+    defer delivered.deinit();
+
+    const process = try reader.beginRead(testing.allocator, .read_all, delivered.drain());
+    defer reader.endRead(testing.allocator, process);
+
+    var requests: usize = 0;
+    var tail: ?usize = null;
+    while (try process.advance()) |request| {
+        try testing.expectEqual(@as(u64, 0), request.offset % BLOCK);
+        try testing.expectEqual(@as(usize, 0), request.dst.len % 65536);
+        if (request.offset == BLOCK) tail = request.dst.len;
+        try res_handle.readFully(reader.fd, request.dst, request.offset);
+        try process.consume(request.dst.len);
+        requests += 1;
+    }
+
+    try testing.expect(process.done);
+    try testing.expectEqual(@as(usize, 2), requests);
+    try testing.expectEqual(@as(?usize, 5 * 65536), tail);
+    try testing.expectEqual(written.len, delivered.len);
 }
 
 test "the seek converges on the block the target's record starts in" {
@@ -3840,7 +4114,7 @@ test "a zero state ends the readout and is never delivered" {
     // longer matches, so the block is framed alone and the reserved empty
     // state stops the readout there.
     const blank: [16]u8 = @splat(0);
-    try res_handle.pwriteAll(synth.fd, &blank, syntheticOffset(20, 65536));
+    try res_handle.pwriteAll(synth.inspect, &blank, syntheticOffset(20, 65536));
 
     var reader = try synth.openRead(null);
     defer _ = std.os.linux.close(reader.fd);
@@ -3881,7 +4155,7 @@ test "truncations and byte flips never panic, and stop" {
     const size: usize = @intCast(try res_handle.fileSize(synth.fd));
     const content = try testing.allocator.alloc(u8, size);
     defer testing.allocator.free(content);
-    try res_handle.readFully(synth.fd, content, 0);
+    try res_handle.readFully(synth.inspect, content, 0);
 
     const scratch = try synth.scratch("mutated");
     defer _ = std.os.linux.close(scratch);
@@ -3926,180 +4200,6 @@ test "truncations and byte flips never panic, and stop" {
         for (delivered.states[0..delivered.len]) |state| try testing.expect(state != 0);
         delivered.deinit();
     }
-}
-
-test "a plain reopen recovers its head from the file itself" {
-    var synth: Synth = undefined;
-    try synth.init(8, 65536, 0x7000, false);
-    defer synth.deinit();
-
-    // A plain configuration even where the barrier module is live: that
-    // battery is DRAM and gone, so the file is the only source.
-    const plain_cfg: config.Wal = .{ .plain = .{ .dir = "wal", .buffers = 8, .lba = config.kib(64) } };
-
-    var states: [46]u128 = undefined;
-    try fillRecords(&synth, &states, 0x7000);
-    const size = try res_handle.fileSize(synth.fd);
-
-    var reopened = WalWriteFile.init(
-        res_handle.adopt(synth.fd),
-        Area.init(synth.pair.bytes, 8, 65536),
-        plain_cfg,
-        0,
-        0,
-        0x7000,
-    );
-    try reopened.walk(size);
-
-    // The file ends on a buffer boundary inside block 3, so the resume is the
-    // empty buffer after the last record.
-    try testing.expectEqual(states[states.len - 1], reopened.head);
-    try testing.expectEqual(@as(u64, 49), reopened.current);
-    try testing.expectEqual(@as(u32, 0), reopened.cursor);
-    try testing.expectEqual(@as(u64, 49), reopened.flushed_upto);
-    try testing.expectEqual(states[states.len - 1], reopened.flushed_state);
-
-    // The fold of the open block's flushed bytes: block 3's first record.
-    const block_start: usize = @intCast((size - 1) / BLOCK * BLOCK);
-    const region = try testing.allocator.alloc(u8, @intCast(size - block_start));
-    defer testing.allocator.free(region);
-    try res_handle.readFully(synth.fd, region, block_start);
-    try testing.expectEqual(blog.crc32c.hardwareCrc32C(region), reopened.flushed_crc);
-
-    // The line the next record continues from carries the same fold.
-    const line = reopened.headers[bufferIdx(49, 8)];
-    try testing.expectEqual(@as(u64, 49), line.buffer_seq);
-    try testing.expectEqual(@as(u32, 0), line.data_len);
-    try testing.expectEqual(@as(u32, 0), line.flags);
-    try testing.expectEqual(reopened.flushed_crc, line.crc_running);
-    try testing.expectEqual(states[states.len - 1], line.last_state);
-}
-
-test "a plain reopen stops at the padding a crash left half written" {
-    var synth: Synth = undefined;
-    try synth.init(40, 65536, 0xA000, false);
-    defer synth.deinit();
-
-    const plain_cfg: config.Wal = .{ .plain = .{ .dir = "wal", .buffers = 40, .lba = config.kib(64) } };
-
-    var op: [50000]u8 = undefined;
-    recordOp(&op, 0xA001, 0);
-    try synth.write(0xA001, &op);
-
-    // A record too large for what is left of the block pads the remainder
-    // first. The crash flushes only the padding run's opening buffers, so the
-    // zeros reach the file while the block's end never does.
-    const big = try testing.allocator.alloc(u8, 1048000);
-    defer testing.allocator.free(big);
-    recordOp(big, 0xA002, 0);
-    synth.hold_from = 4;
-    try synth.write(0xA002, big);
-
-    const size = try res_handle.fileSize(synth.fd);
-    try testing.expectEqual(@as(u64, 4 * 65536), size);
-
-    var reopened = WalWriteFile.init(
-        res_handle.adopt(synth.fd),
-        Area.init(synth.pair.bytes, 40, 65536),
-        plain_cfg,
-        0,
-        0,
-        0xA000,
-    );
-    try reopened.walk(size);
-
-    // The padding run means the block was closed, so the writer opens the next
-    // one: the head is the record before the run and the fold starts empty.
-    try testing.expectEqual(@as(u128, 0xA001), reopened.head);
-    try testing.expectEqual(@as(u64, 16), reopened.current);
-    try testing.expectEqual(@as(u32, 0), reopened.cursor);
-    try testing.expectEqual(@as(u128, 0xA001), reopened.flushed_state);
-    try testing.expectEqual(@as(u32, 0), reopened.flushed_crc);
-}
-
-test "a plain reopen drops the record straddling the flush frontier" {
-    var synth: Synth = undefined;
-    try synth.init(8, 65536, 0x8000, false);
-    defer synth.deinit();
-
-    const plain_cfg: config.Wal = .{ .plain = .{ .dir = "wal", .buffers = 8, .lba = config.kib(64) } };
-
-    // Two records of 60000 op bytes: the first ends inside the first buffer,
-    // the second straddles the frontier. Only whole buffers reach the file, so
-    // the record crossing it is torn and dropped.
-    const op_len = 60000;
-    var op: [op_len]u8 = undefined;
-    recordOp(&op, 0x8001, 0);
-    try synth.write(0x8001, &op);
-    recordOp(&op, 0x8002, 0);
-    try synth.write(0x8002, &op);
-
-    const size = try res_handle.fileSize(synth.fd);
-    try testing.expectEqual(@as(u64, 65536), size);
-
-    var reopened = WalWriteFile.init(
-        res_handle.adopt(synth.fd),
-        Area.init(synth.pair.bytes, 8, 65536),
-        plain_cfg,
-        0,
-        0,
-        0x8000,
-    );
-    try reopened.walk(size);
-
-    // The writer resumes at the first record's end, inside the buffer it must
-    // rewrite and re-flush.
-    const first_framed = framedLen(op_len);
-    try testing.expectEqual(@as(u128, 0x8001), reopened.head);
-    try testing.expectEqual(@as(u64, 0), reopened.current);
-    try testing.expectEqual(@as(u32, @intCast(first_framed)), reopened.cursor);
-    try testing.expectEqual(@as(u64, 0), reopened.flushed_upto);
-    try testing.expectEqual(@as(u128, 0x8000), reopened.flushed_state);
-    try testing.expectEqual(@as(u32, 0), reopened.flushed_crc);
-
-    // The fold at the write offset is the first record's frame.
-    const kept = try testing.allocator.alloc(u8, first_framed);
-    defer testing.allocator.free(kept);
-    try res_handle.readFully(synth.fd, kept, 0);
-
-    const line = reopened.headers[0];
-    try testing.expectEqual(@as(u64, 0), line.buffer_seq);
-    try testing.expectEqual(@as(u32, @intCast(first_framed)), line.data_len);
-    try testing.expectEqual(@as(u32, 0), line.flags);
-    try testing.expectEqual(blog.crc32c.hardwareCrc32C(kept), line.crc_running);
-    try testing.expectEqual(@as(u128, 0x8001), line.last_state);
-
-    // The resumed writer continues the block from there: the record that was
-    // torn is written again, from the offset the parse stopped at.
-    recordOp(&op, 0x8003, 0);
-    try reopened.write(0x8003, 0x8001, &op);
-    try testing.expectEqual(@as(u128, 0x8003), reopened.head);
-    try testing.expectEqual(@as(u64, 1), reopened.current);
-    try testing.expectEqual(
-        @as(u32, @intCast(first_framed + framedLen(op_len) - 65536)),
-        reopened.cursor,
-    );
-
-    // The new record's frame starts at the offset the parse stopped at: the
-    // record the crash tore is written again over exactly its own bytes.
-    var expected: [op_len + 19]u8 = undefined;
-    const frame = expected[0..framedLen(op_len)];
-    std.mem.writeInt(u128, frame[0..16], 0x8003, .little);
-    const len_len = try binary.putUvarint(frame[16..], op_len);
-    recordOp(&op, 0x8003, 0);
-    @memcpy(frame[16 + len_len ..][0..op_len], &op);
-
-    const filled = Area.init(synth.pair.bytes, 8, 65536).data[0..65536];
-    try testing.expectEqualSlices(u8, frame[0 .. 65536 - first_framed], filled[first_framed..]);
-
-    // The flush of that buffer reclaimed it with the recovered frontier pair:
-    // the file's base state and an empty fold.
-    const reclaimed = reopened.headers[0];
-    try testing.expectEqual(@as(u64, 0), reclaimed.buffer_seq);
-    try testing.expectEqual(@as(u32, 0), reclaimed.data_len);
-    try testing.expectEqual(@as(u32, 0), reclaimed.flags);
-    try testing.expectEqual(@as(u32, 0), reclaimed.crc_running);
-    try testing.expectEqual(@as(u128, 0x8000), reclaimed.last_state);
 }
 
 // ============================================================================

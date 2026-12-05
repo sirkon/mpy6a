@@ -620,26 +620,30 @@ pub const Cluster = struct {
 
 /// Write-ahead log parameters: the mode and the battery geometry.
 ///
-/// `dir` is required in both modes and `device` only in `pmem`; `buffers`,
-/// `hosts` and `lba` are omittable and take the documented defaults.
+/// `dir` is required in both modes, `shm` only in `shmem` and `device` only in
+/// `pmem`; `buffers`, `hosts` and `lba` are omittable and take the documented
+/// defaults.
 ///
 /// ```text
-/// wal = plain { dir = "wal" buffers = 32 hosts = 1 lba = 4KiB }
+/// wal = shmem { dir = "wal" shm = "/dev/shm/mpy6a.battery" buffers = 32 hosts = 1 lba = 4KiB }
 /// wal = pmem  { dir = "wal" device = "/dev/dax0.0" }
 /// ```
 ///
 /// `hosts` is the size of the index's replication group, which bounds the
 /// `host_idx: u8` of the WAL API; `lba` is the buffer size and the flush
 /// granularity; `buffers` is the ring depth inside one pair's battery area.
+/// `shm` is the battery file on tmpfs; it must be absolute, so its sidecar
+/// lands beside it whatever the process's working directory is.
 pub const Wal = union(enum) {
-    /// Ordinary memory battery: the un-flushed tail is lost on a crash.
-    plain: struct {
+    /// Tmpfs battery: the un-flushed tail survives a process crash.
+    shmem: struct {
         dir: []const u8,
+        shm: []const u8 = "",
         buffers: u32 = 32,
         hosts: u32 = 1,
         lba: Kib = kib(4),
     },
-    /// NVDIMM battery: the un-flushed tail survives a crash.
+    /// NVDIMM battery: the un-flushed tail survives a process crash.
     pmem: struct {
         dir: []const u8,
         device: []const u8,
@@ -651,15 +655,23 @@ pub const Wal = union(enum) {
     /// The directory WAL files live in, shared by both modes.
     pub fn dir(self: Wal) []const u8 {
         return switch (self) {
-            .plain => |p| p.dir,
+            .shmem => |p| p.dir,
             .pmem => |p| p.dir,
+        };
+    }
+
+    /// The battery file of the `shmem` mode, empty in `pmem`.
+    pub fn shm(self: Wal) []const u8 {
+        return switch (self) {
+            .shmem => |p| p.shm,
+            .pmem => "",
         };
     }
 
     /// Ring depth inside one pair's battery area.
     pub fn buffers(self: Wal) u32 {
         return switch (self) {
-            .plain => |p| p.buffers,
+            .shmem => |p| p.buffers,
             .pmem => |p| p.buffers,
         };
     }
@@ -667,7 +679,7 @@ pub const Wal = union(enum) {
     /// Size of the index's replication group.
     pub fn hosts(self: Wal) u32 {
         return switch (self) {
-            .plain => |p| p.hosts,
+            .shmem => |p| p.hosts,
             .pmem => |p| p.hosts,
         };
     }
@@ -676,16 +688,11 @@ pub const Wal = union(enum) {
     /// fit in `u32` collapse to zero, so validation rejects them.
     pub fn lba(self: Wal) u32 {
         const value = switch (self) {
-            .plain => |p| p.lba,
+            .shmem => |p| p.lba,
             .pmem => |p| p.lba,
         };
         const widened = value.value64() catch return 0;
         return std.math.cast(u32, widened) orelse 0;
-    }
-
-    /// Whether the battery is a mapped NVDIMM instead of ordinary memory.
-    pub fn isPmem(self: Wal) bool {
-        return self == .pmem;
     }
 };
 
@@ -894,6 +901,7 @@ pub const ParseError = error{
     InvalidHosts,
     InvalidHostIndex,
     InvalidWalDir,
+    InvalidWalShm,
     InvalidWalDevice,
     InvalidSnapshotInterval,
     InvalidSizeBarrier,
@@ -939,7 +947,13 @@ pub const check_cpu_cores: u16 = 8;
 /// or stringify: this literal spells the defaults plus the WAL block the dev
 /// document carries. A broken value here still fails the build.
 pub const canonical = Config{
-    .wal = .{ .plain = .{ .dir = "wal", .buffers = 32, .hosts = 1, .lba = kib(4) } },
+    .wal = .{ .shmem = .{
+        .dir = "wal",
+        .shm = "/dev/shm/mpy6a.battery",
+        .buffers = 32,
+        .hosts = 1,
+        .lba = kib(4),
+    } },
 };
 
 /// CPU count the tests validate against.
@@ -1250,7 +1264,9 @@ fn validBand(yellow: f32, red: f32) bool {
 /// comptime check and the runtime `fromText`.
 fn validateWal(wal: Wal, host_index: u16) ParseError!void {
     const lba = wal.lba();
-    if (lba < 1024 or lba > wal_block or !std.math.isPowerOfTwo(lba) or wal_block % lba != 0) {
+    // A power of two of at least a page: the WAL leaf is read directly, and a
+    // buffer narrower than a page cannot make every tail read page-aligned.
+    if (lba < 4096 or lba > wal_block or !std.math.isPowerOfTwo(lba) or wal_block % lba != 0) {
         return error.InvalidLba;
     }
     if (wal.buffers() < 4) return error.InvalidBuffers;
@@ -1265,7 +1281,18 @@ fn validateWal(wal: Wal, host_index: u16) ParseError!void {
         return error.InvalidWalDir;
     }
     switch (wal) {
-        .plain => {},
+        .shmem => |shmem| {
+            // The sidecar lives beside the battery, so the path cannot depend on
+            // the process's working directory.
+            if (shmem.shm.len == 0 or !std.fs.path.isAbsolute(shmem.shm)) {
+                return error.InvalidWalShm;
+            }
+            if (std.mem.indexOfScalar(u8, shmem.shm, '"') != null or
+                std.mem.indexOfScalar(u8, shmem.shm, '\\') != null)
+            {
+                return error.InvalidWalShm;
+            }
+        },
         .pmem => |pmem| if (pmem.device.len == 0) return error.InvalidWalDevice,
     }
 }
@@ -1416,10 +1443,10 @@ fn testManager() ManagerType {
 
 /// `wal` is a required key, so every test document carries it; prepending the
 /// block keeps the text of each test focused on the rule it exercises.
-const wal_doc = "wal = plain { dir = \"wal\" }\n";
+const wal_doc = "wal = shmem { dir = \"wal\" shm = \"/dev/shm/mpy6a.cfg\" }\n";
 
 /// The three-host group of the §6 example, dialing from host 0.
-const cluster_doc = "wal = plain { dir = \"wal\" hosts = 3 }\nhost_index = 0\n";
+const cluster_doc = "wal = shmem { dir = \"wal\" shm = \"/dev/shm/mpy6a.cfg\" hosts = 3 }\nhost_index = 0\n";
 
 test "core masks accept blocks of cores and ranges" {
     var manager = testManager();
@@ -1652,7 +1679,7 @@ test "the wal block is a required key" {
     try testing.expectError(error.MissingField, manager.fromText("port = 7000"));
     try testing.expectError(
         error.MissingField,
-        manager.fromText("port = 7000\nwal = plain { buffers = 8 }"),
+        manager.fromText("port = 7000\nwal = shmem { buffers = 8 }"),
     );
     try testing.expectError(
         error.MissingField,
@@ -1680,12 +1707,12 @@ test "the dev document parses" {
         \\pending_handoffs = 256
         \\sqpoll_threads = 1
         \\ring_slots_capacity = 4096
-        \\wal = plain { dir = "wal" buffers = 32 hosts = 1 lba = 4KiB }
+        \\wal = shmem { dir = "wal" shm = "/dev/shm/mpy6a.cfg" buffers = 32 hosts = 1 lba = 4KiB }
         \\snapshots = { interval = 60s size_barrier = 256MiB slots = 8 registry_keep = 8 }
     ;
     const config = try manager.fromText(dev);
 
-    try testing.expect(config.wal == .plain);
+    try testing.expect(config.wal == .shmem);
     try testing.expectEqualStrings("wal", config.wal.dir());
     try testing.expectEqual(@as(u32, 32), config.wal.buffers());
     try testing.expectEqual(@as(u32, 1), config.wal.hosts());
@@ -1703,83 +1730,107 @@ test "wal geometry defaults to the documented values" {
     var manager = testManager();
     defer manager.deinit();
 
-    const plain = try manager.fromText("wal = plain { dir = \"wal\" }");
-    try testing.expect(plain.wal == .plain);
-    try testing.expectEqual(@as(u32, 32), plain.wal.buffers());
-    try testing.expectEqual(@as(u32, 1), plain.wal.hosts());
-    try testing.expectEqual(@as(u32, 4096), plain.wal.lba());
+    const shmem = try manager.fromText("wal = shmem { dir = \"wal\" shm = \"/dev/shm/mpy6a.cfg\" }");
+    try testing.expect(shmem.wal == .shmem);
+    try testing.expectEqual(@as(u32, 32), shmem.wal.buffers());
+    try testing.expectEqual(@as(u32, 1), shmem.wal.hosts());
+    try testing.expectEqual(@as(u32, 4096), shmem.wal.lba());
 
-    const pmem = try manager.fromText("wal = pmem { dir = \"wal\" device = \"/dev/dax0.0\" lba = 1KiB }");
-    try testing.expect(pmem.wal.isPmem());
+    const pmem = try manager.fromText("wal = pmem { dir = \"wal\" device = \"/dev/dax0.0\" lba = 4KiB }");
+    try testing.expect(std.meta.activeTag(pmem.wal) == .pmem);
     try testing.expectEqualStrings("/dev/dax0.0", pmem.wal.pmem.device);
     try testing.expectEqual(@as(u32, 32), pmem.wal.buffers());
-    try testing.expectEqual(@as(u32, 1024), pmem.wal.lba());
+    try testing.expectEqual(@as(u32, 4096), pmem.wal.lba());
 }
 
 test "wal rules are enforced" {
     var manager = testManager();
     defer manager.deinit();
 
-    // lba: power of two, inside [1 KiB, 1 MiB], dividing a block exactly.
+    // lba: power of two, inside [4 KiB, 1 MiB], dividing a block exactly.
     try testing.expectError(
         error.InvalidLba,
-        manager.fromText("wal = plain { dir = \"wal\" lba = 0KiB }"),
+        manager.fromText("wal = shmem { dir = \"wal\" lba = 0KiB }"),
     );
     try testing.expectError(
         error.InvalidLba,
-        manager.fromText("wal = plain { dir = \"wal\" lba = 3KiB }"),
+        manager.fromText("wal = shmem { dir = \"wal\" lba = 3KiB }"),
     );
     try testing.expectError(
         error.InvalidLba,
-        manager.fromText("wal = plain { dir = \"wal\" lba = 2048KiB }"),
+        manager.fromText("wal = shmem { dir = \"wal\" lba = 2048KiB }"),
     );
     // A bare count below one KiB is not a whole kibibyte: the parser refuses it.
     try testing.expectError(
         error.ParseSiggy,
-        manager.fromText("wal = plain { dir = \"wal\" lba = 512 }"),
+        manager.fromText("wal = shmem { dir = \"wal\" lba = 512 }"),
     );
 
     // A file's ring keeps at least four buffers: a current one, a free one,
     // and room for the bring-tail's flush-then-append.
     try testing.expectError(
         error.InvalidBuffers,
-        manager.fromText("wal = plain { dir = \"wal\" buffers = 1 }"),
+        manager.fromText("wal = shmem { dir = \"wal\" buffers = 1 }"),
     );
     try testing.expectError(
         error.InvalidBuffers,
-        manager.fromText("wal = plain { dir = \"wal\" buffers = 3 }"),
+        manager.fromText("wal = shmem { dir = \"wal\" buffers = 3 }"),
     );
-    _ = try manager.fromText("wal = plain { dir = \"wal\" buffers = 4 }");
+    _ = try manager.fromText("wal = shmem { dir = \"wal\" shm = \"/dev/shm/mpy6a.cfg\" buffers = 4 }");
 
     // host_idx is a u8, so a group cannot be wider than 256.
     try testing.expectError(
         error.InvalidHosts,
-        manager.fromText("wal = plain { dir = \"wal\" hosts = 257 }"),
+        manager.fromText("wal = shmem { dir = \"wal\" hosts = 257 }"),
     );
     try testing.expectError(
         error.InvalidHosts,
-        manager.fromText("wal = plain { dir = \"wal\" hosts = 0 }"),
+        manager.fromText("wal = shmem { dir = \"wal\" hosts = 0 }"),
     );
 
     // This bounds the own host slot, previously checked ad hoc in index.zig.
     try testing.expectError(
         error.InvalidHostIndex,
-        manager.fromText("wal = plain { dir = \"wal\" hosts = 1 }\nhost_index = 1"),
+        manager.fromText("wal = shmem { dir = \"wal\" hosts = 1 }\nhost_index = 1"),
     );
 
     try testing.expectError(
         error.InvalidWalDir,
-        manager.fromText("wal = plain { dir = \"\" }"),
+        manager.fromText("wal = shmem { dir = \"\" }"),
     );
     // The registry embeds the directory verbatim in JSONL.
     try testing.expectError(
         error.InvalidWalDir,
-        manager.fromText("wal = plain { dir = \"wa\\\"l\" }"),
+        manager.fromText("wal = shmem { dir = \"wa\\\"l\" }"),
     );
     try testing.expectError(
         error.InvalidWalDir,
-        manager.fromText("wal = plain { dir = \"wa\\\\l\" }"),
+        manager.fromText("wal = shmem { dir = \"wa\\\\l\" }"),
     );
+    // A buffer narrower than a page cannot keep every direct read aligned.
+    try testing.expectError(
+        error.InvalidLba,
+        manager.fromText("wal = shmem { dir = \"wal\" shm = \"/dev/shm/x\" lba = 1KiB }"),
+    );
+
+    // The battery path is absolute and JSONL-safe: the sidecar sits beside it.
+    try testing.expectError(
+        error.InvalidWalShm,
+        manager.fromText("wal = shmem { dir = \"wal\" }"),
+    );
+    try testing.expectError(
+        error.InvalidWalShm,
+        manager.fromText("wal = shmem { dir = \"wal\" shm = \"shm\" }"),
+    );
+    try testing.expectError(
+        error.InvalidWalShm,
+        manager.fromText("wal = shmem { dir = \"wal\" shm = \"/dev/shm/wa\\\"l\" }"),
+    );
+    try testing.expectError(
+        error.InvalidWalShm,
+        manager.fromText("wal = shmem { dir = \"wal\" shm = \"/dev/shm/wa\\\\l\" }"),
+    );
+
     try testing.expectError(
         error.InvalidWalDevice,
         manager.fromText("wal = pmem { dir = \"wal\" device = \"\" }"),
@@ -1864,7 +1915,7 @@ test "cluster accepts the three-host example" {
 
     // Any slot may be the own one.
     const peer = try manager.fromText(
-        "wal = plain { dir = \"wal\" hosts = 3 }\nhost_index = 1\n" ++
+        "wal = shmem { dir = \"wal\" shm = \"/dev/shm/mpy6a.cfg\" hosts = 3 }\nhost_index = 1\n" ++
             "cluster = { peer_port = 7001 peers = { \"10.0.0.1\" \"\" \"10.0.0.3\" } }",
     );
     try testing.expectEqualStrings("", peer.cluster.?.peers[1]);
@@ -1977,7 +2028,7 @@ test "cluster rules are enforced" {
     // A multi-host group requires the block, a single-host one forbids it.
     try testing.expectError(
         error.InvalidClusterMode,
-        manager.fromText("wal = plain { dir = \"wal\" hosts = 2 }\nhost_index = 0"),
+        manager.fromText("wal = shmem { dir = \"wal\" shm = \"/dev/shm/mpy6a.cfg\" hosts = 2 }\nhost_index = 0"),
     );
     try testing.expectError(
         error.InvalidClusterMode,
@@ -2399,7 +2450,7 @@ test "the rendered default document re-parses" {
     try testing.expect(std.mem.indexOf(u8, text, "cluster") == null);
 
     const config = try manager.fromText(text);
-    try testing.expect(config.wal == .plain);
+    try testing.expect(config.wal == .shmem);
     try testing.expectEqualStrings("wal", config.wal.dir());
     try testing.expectEqual(@as(u32, 32), config.wal.buffers());
     try testing.expectEqual(@as(u32, 1), config.wal.hosts());

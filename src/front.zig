@@ -1181,7 +1181,7 @@ fn refuseClientHandshake(ctx: *Ctx, entry_idx: u32, code: client_protocol.Code) 
 
     entry.refused = true;
     entry.reply_len = client_protocol.encodeFrame(entry.buf, .handshake_result, .{ .handshake_result = .{
-        .err = .{ .code = @intFromEnum(code), .desc = @tagName(code) },
+        .err = .{ .code = @backingInt(code), .desc = @tagName(code) },
     } }) catch {
         closeClientHandoff(ctx, entry_idx);
         return;
@@ -2588,7 +2588,7 @@ const HandoffFixture = struct {
         self.cfg.queue_depth = 64;
         self.cfg.cross_task_slots = 8;
         self.cfg.sqpoll_threads = 1;
-        self.cfg.wal = .{ .plain = .{ .dir = "wal", .hosts = hosts } };
+        self.cfg.wal = .{ .shmem = .{ .shm = "shm", .dir = "wal", .hosts = hosts } };
         self.cfg.cluster = null;
         self.cfg.snapshots = .{};
         self.cfg.compensators = compensators;
@@ -3096,7 +3096,7 @@ test "a greeting with a wrong version is refused and the socket closed" {
         else => return error.UnexpectedAnswer,
     };
     const refusal = result.err orelse return error.ExpectedRefusal;
-    try std.testing.expectEqual(@intFromEnum(client_protocol.Code.version_mismatch), refusal.code);
+    try std.testing.expectEqual(@backingInt(client_protocol.Code.version_mismatch), refusal.code);
 
     // The front closed the number it had accepted.
     try std.testing.expect(!accepted.isHeld());
@@ -3130,7 +3130,7 @@ test "an unknown name is an unsupported compensator" {
         else => return error.UnexpectedAnswer,
     };
     const refusal = result.err orelse return error.ExpectedRefusal;
-    try std.testing.expectEqual(@intFromEnum(client_protocol.Code.unsupported_compensator), refusal.code);
+    try std.testing.expectEqual(@backingInt(client_protocol.Code.unsupported_compensator), refusal.code);
 }
 
 test "the ping and pulse predicates are strict" {
@@ -3158,7 +3158,7 @@ test "the ping and pulse predicates are strict" {
         else => return error.UnexpectedAnswer,
     };
     const refusal = result.err orelse return error.ExpectedRefusal;
-    try std.testing.expectEqual(@intFromEnum(client_protocol.Code.ping_timeout_mismatch), refusal.code);
+    try std.testing.expectEqual(@backingInt(client_protocol.Code.ping_timeout_mismatch), refusal.code);
 }
 
 test "the first frame must be a handshake" {
@@ -3187,7 +3187,7 @@ test "the first frame must be a handshake" {
         else => return error.UnexpectedAnswer,
     };
     const refusal = result.err orelse return error.ExpectedRefusal;
-    try std.testing.expectEqual(@intFromEnum(client_protocol.Code.bad_greet), refusal.code);
+    try std.testing.expectEqual(@backingInt(client_protocol.Code.bad_greet), refusal.code);
     var byte: [1]u8 = undefined;
     try std.testing.expectEqual(@as(usize, 0), try posix.read(fx.peerEnd(0).fd, &byte));
 }
@@ -3246,7 +3246,7 @@ test "a pulse interval that breaks the predicate is refused" {
         else => return error.UnexpectedAnswer,
     };
     const refusal = result.err orelse return error.ExpectedRefusal;
-    try std.testing.expectEqual(@intFromEnum(client_protocol.Code.pulse_timeout_mismatch), refusal.code);
+    try std.testing.expectEqual(@backingInt(client_protocol.Code.pulse_timeout_mismatch), refusal.code);
 }
 
 // The compensator dial's own harness: a loopback listener stands in for one

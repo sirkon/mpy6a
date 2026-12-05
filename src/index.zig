@@ -3814,7 +3814,7 @@ const Replay = struct {
 /// Creation itself is elephant-side (`designs/wal-impl.md` §1.1), so the test
 /// stands in for it.
 fn createWalFile(path: [:0]const u8) !posix.fd_t {
-    const fd_raw = std.os.linux.open(path, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, 0o644);
+    const fd_raw = std.os.linux.open(path, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .DIRECT = true }, 0o644);
     const errno = std.os.linux.errno(fd_raw);
     if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
     return @intCast(fd_raw);
@@ -3839,7 +3839,7 @@ test "plain-mode records replay into a fresh data set after a reopen" {
         .cross_task_slots = 8,
         .sqpoll_threads = 1,
         .ring_slots_capacity = 4096,
-        .wal = .{ .plain = .{ .dir = dir, .buffers = 32, .lba = config.kib(1) } },
+        .wal = .{ .shmem = .{ .shm = resources.testShmFor(dir) orelse return error.SkipZigTest, .dir = dir, .buffers = 32, .lba = config.kib(1) } },
         .logging = .{
             .method = .{ .json = {} },
             .pool_capacity = 64,
@@ -3935,7 +3935,8 @@ test "plain-mode records replay into a fresh data set after a reopen" {
 
 /// The config every Stage E test starts from: one front, one index, a plain
 /// battery, and an explicit elephant count and snapshot block.
-fn testConfig(dir: []const u8, hosts: u32, elephants: u16, snapshots: config.Snapshots) config.Config {
+fn testConfig(dir: []const u8, hosts: u32, elephants: u16, snapshots: config.Snapshots) !config.Config {
+    const shm = resources.testShmFor(dir) orelse return error.SkipZigTest;
     return .{
         .indexes = 1,
         .elephants = elephants,
@@ -3943,7 +3944,7 @@ fn testConfig(dir: []const u8, hosts: u32, elephants: u16, snapshots: config.Sna
         .cross_task_slots = 8,
         .sqpoll_threads = 1,
         .ring_slots_capacity = 4096,
-        .wal = .{ .plain = .{ .dir = dir, .buffers = 8, .lba = config.kib(1), .hosts = hosts } },
+        .wal = .{ .shmem = .{ .shm = shm, .dir = dir, .buffers = 8, .lba = config.kib(1), .hosts = hosts } },
         .snapshots = snapshots,
         .logging = .{
             .method = .{ .json = {} },
@@ -3962,8 +3963,8 @@ fn testConfig(dir: []const u8, hosts: u32, elephants: u16, snapshots: config.Sna
 
 /// The fixture's config with an acknowledgement deadline far beyond any test:
 /// only the tests that force a deadline themselves should ever see a resend.
-fn testConfigLongAck(dir: []const u8) config.Config {
-    var cfg = testConfig(dir, 1, 0, .{});
+fn testConfigLongAck(dir: []const u8) !config.Config {
+    var cfg = try testConfig(dir, 1, 0, .{});
     cfg.compensation_ack_timeout = config.milliseconds(60_000);
     return cfg;
 }
@@ -4036,7 +4037,7 @@ test "the index loop drains the CQ through a batch window" {
     const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     defer testing.allocator.free(dir);
 
-    var cfg = testConfig(dir, 1, 0, .{});
+    var cfg = try testConfig(dir, 1, 0, .{});
     // Enough room for more than one window in flight.
     cfg.queue_depth = 256;
     var ctrl: resources.Controller = undefined;
@@ -4080,7 +4081,7 @@ test "an empty pass parks only when no push is pending" {
     const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     defer testing.allocator.free(dir);
 
-    var cfg = testConfig(dir, 1, 0, .{});
+    var cfg = try testConfig(dir, 1, 0, .{});
     var ctrl: resources.Controller = undefined;
     try ctrl.init(testing.allocator, &cfg);
     defer ctrl.deinit();
@@ -4122,7 +4123,7 @@ test "the cross-task arm releases the slot it read" {
     const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     defer testing.allocator.free(dir);
 
-    var cfg = testConfig(dir, 1, 0, .{});
+    var cfg = try testConfig(dir, 1, 0, .{});
     var ctrl: resources.Controller = undefined;
     try ctrl.init(testing.allocator, &cfg);
     defer ctrl.deinit();
@@ -4194,7 +4195,7 @@ const ClientFixture = struct {
     peers_len: usize = 0,
 
     fn init(self: *ClientFixture, dir: []const u8) !void {
-        try self.initWith(testConfig(dir, 1, 0, .{}));
+        try self.initWith(try testConfig(dir, 1, 0, .{}));
     }
 
     fn initWith(self: *ClientFixture, cfg: config.Config) !void {
@@ -4681,7 +4682,7 @@ test "a client link with a foreign index is closed" {
     const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     defer testing.allocator.free(dir);
 
-    var cfg = testConfig(dir, 1, 0, .{});
+    var cfg = try testConfig(dir, 1, 0, .{});
     var ctrl: resources.Controller = undefined;
     try ctrl.init(testing.allocator, &cfg);
     defer ctrl.deinit();
@@ -4713,7 +4714,7 @@ test "a client link is closed while the WAL is not serving" {
     const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     defer testing.allocator.free(dir);
 
-    var cfg = testConfig(dir, 1, 0, .{});
+    var cfg = try testConfig(dir, 1, 0, .{});
     var ctrl: resources.Controller = undefined;
     try ctrl.init(testing.allocator, &cfg);
     defer ctrl.deinit();
@@ -4749,7 +4750,7 @@ test "a client link is closed while the index drains" {
     const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     defer testing.allocator.free(dir);
 
-    var cfg = testConfig(dir, 1, 0, .{});
+    var cfg = try testConfig(dir, 1, 0, .{});
     var ctrl: resources.Controller = undefined;
     try ctrl.init(testing.allocator, &cfg);
     defer ctrl.deinit();
@@ -4786,7 +4787,7 @@ test "a client link is closed when the gate is closed" {
     const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     defer testing.allocator.free(dir);
 
-    var cfg = testConfig(dir, 1, 0, .{});
+    var cfg = try testConfig(dir, 1, 0, .{});
     var ctrl: resources.Controller = undefined;
     try ctrl.init(testing.allocator, &cfg);
     defer ctrl.deinit();
@@ -4821,7 +4822,7 @@ const DemandFixture = struct {
     frame: Frame = undefined,
 
     fn init(self: *DemandFixture, dir: []const u8) !void {
-        self.cfg = testConfig(dir, 1, 0, .{});
+        self.cfg = try testConfig(dir, 1, 0, .{});
         try self.ctrl.init(std.testing.allocator, &self.cfg);
         try self.ctrl.initRing(0, 1);
         try self.ctrl.initRing(1, 1);
@@ -5036,7 +5037,7 @@ test "the drain routes the snapshot tick to the tick pass" {
     const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     defer testing.allocator.free(dir);
 
-    var cfg = testConfig(dir, 1, 0, .{});
+    var cfg = try testConfig(dir, 1, 0, .{});
     var ctrl: resources.Controller = undefined;
     try ctrl.init(testing.allocator, &cfg);
     defer ctrl.deinit();
@@ -5176,7 +5177,7 @@ test "the bounded drain waits for both writers' in-flight flushes" {
     const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     defer testing.allocator.free(dir);
 
-    var cfg = testConfig(dir, 1, 1, .{ .slots = 2 });
+    var cfg = try testConfig(dir, 1, 1, .{ .slots = 2 });
     var ctrl: resources.Controller = undefined;
     try ctrl.init(testing.allocator, &cfg);
     defer ctrl.deinit();
@@ -5229,7 +5230,7 @@ test "the completion pass drains, copies, rewires, clears, revives and closes" {
     const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     defer testing.allocator.free(dir);
 
-    var cfg = testConfig(dir, 1, 1, .{ .slots = 2 });
+    var cfg = try testConfig(dir, 1, 1, .{ .slots = 2 });
     var ctrl: resources.Controller = undefined;
     try ctrl.init(testing.allocator, &cfg);
     defer ctrl.deinit();
@@ -5360,9 +5361,10 @@ const ParkOnceSink = struct {
         if (calls == 2) return error.NoFreeSlots;
     }
 
-    fn submit(ctx: ?*anyopaque, writer: *wal.WalWriteFile, ordinal: u64) void {
+    fn submit(ctx: ?*anyopaque, writer: *wal.WalWriteFile, ordinal: u64, count: u32) void {
         _ = ctx;
-        writer.flushComplete(ordinal);
+        _ = ordinal;
+        writer.flushComplete(count);
     }
 
     fn install(writer: *wal.WalWriteFile) void {
@@ -5378,7 +5380,7 @@ test "the drain retries a flush backpressure parked" {
     const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     defer testing.allocator.free(dir);
 
-    var cfg = testConfig(dir, 1, 1, .{ .slots = 2 });
+    var cfg = try testConfig(dir, 1, 1, .{ .slots = 2 });
     var ctrl: resources.Controller = undefined;
     try ctrl.init(testing.allocator, &cfg);
     defer ctrl.deinit();
@@ -5424,6 +5426,63 @@ test "the drain retries a flush backpressure parked" {
     try testing.expect(frame.snap.window.?.quiet());
 }
 
+test "a coalesced flush takes one ring slot for the whole run" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = try testConfig(dir, 1, 1, .{});
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+    try ctrl.initRing(1, 1);
+    defer ctrl.rings[1].deinit();
+
+    // The writer flushes through the real ring, so the run is a real SQE.
+    const pair = try openPairWriter(&ctrl, 0, 0, 0x200);
+    pair.attachStream(&ctrl.rings[1].sqstream, &ctrl.rings[1].slots);
+
+    // A record framing to exactly two buffers fills both in one write, so the
+    // queue offers them as one run.
+    const op = try testing.allocator.alloc(u8, 2 * @as(usize, pair.lba) - 18);
+    defer testing.allocator.free(op);
+    @memset(op, 0x77);
+
+    try pair.write(0x201, 0x200, op);
+    try testing.expect(pair.flush_in_flight);
+    try testing.expect(!pair.flush_pending);
+    try testing.expectEqual(@as(u32, 2), pair.ring_sink.inflight_count);
+
+    // One slot holds the whole run: the queue carries one flush entry, not one
+    // per buffer.
+    var live: usize = 0;
+    for (ctrl.rings[1].slots.slots.slots) |element| {
+        if (!element.exists) continue;
+        if (std.meta.activeTag(element.value) == .wal_flush) live += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), live);
+
+    while (pair.flush_in_flight) {
+        const cqe = ctrl.rings[1].ring.popCQE() orelse {
+            ctrl.rings[1].ring.park();
+            continue;
+        };
+        pair.flushResult(cqe);
+    }
+
+    // One completion retired both buffers, and the slot with them.
+    try testing.expectEqual(@as(u64, 2), pair.flushed_upto);
+    var after: usize = 0;
+    for (ctrl.rings[1].slots.slots.slots) |element| {
+        if (!element.exists) continue;
+        if (std.meta.activeTag(element.value) == .wal_flush) after += 1;
+    }
+    try testing.expectEqual(@as(usize, 0), after);
+}
+
 test "a reply-triggered drain waits for the committed batch cursor" {
     const testing = std.testing;
 
@@ -5432,7 +5491,7 @@ test "a reply-triggered drain waits for the committed batch cursor" {
     const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     defer testing.allocator.free(dir);
 
-    var cfg = testConfig(dir, 1, 1, .{ .slots = 2 });
+    var cfg = try testConfig(dir, 1, 1, .{ .slots = 2 });
     var ctrl: resources.Controller = undefined;
     try ctrl.init(testing.allocator, &cfg);
     defer ctrl.deinit();
@@ -5581,7 +5640,7 @@ const StartupPmem = struct {
         self.device = try std.fmt.allocPrint(allocator, "{s}/pmem0", .{self.dir});
         errdefer allocator.free(self.device);
 
-        self.cfg = testConfig(self.dir, hosts, 1, .{ .registry_keep = 2 });
+        self.cfg = try testConfig(self.dir, hosts, 1, .{ .registry_keep = 2 });
         self.cfg.wal = .{ .pmem = .{
             .dir = self.dir,
             .device = self.device,
@@ -5681,8 +5740,8 @@ test "the end-to-end plain-mode procedure commits, swaps and replays" {
 
     // The barrier is 1 MiB, so the two large records below fire the tick; the
     // interval is irrelevant because the test calls `tickPass` directly.
-    var cfg = testConfig(dir, 1, 1, .{ .size_barrier = config.mib(1), .interval = config.seconds(3600), .slots = 2, .registry_keep = 8 });
-    cfg.wal = .{ .plain = .{ .dir = dir, .buffers = 2048, .hosts = 1, .lba = config.kib(1) } };
+    var cfg = try testConfig(dir, 1, 1, .{ .size_barrier = config.mib(1), .interval = config.seconds(3600), .slots = 2, .registry_keep = 8 });
+    cfg.wal = .{ .shmem = .{ .shm = resources.testShmFor(dir) orelse return error.SkipZigTest, .dir = dir, .buffers = 2048, .hosts = 1, .lba = config.kib(1) } };
     const states = [_]u128{ 0x101, 0x102, 0x103, 0x104, 0x105 };
     const old_tag: u128 = 0x100;
     const elephant_ring: u16 = 1 + cfg.indexes;
@@ -5903,9 +5962,9 @@ const J2FileSink = struct {
         _ = writer;
     }
 
-    fn submit(ctx: ?*anyopaque, writer: *wal.WalWriteFile, ordinal: u64) void {
+    fn submit(ctx: ?*anyopaque, writer: *wal.WalWriteFile, ordinal: u64, count: u32) void {
         _ = ctx;
-        const data = writer.bufferData(ordinal);
+        const data = writer.runData(ordinal, count);
         const base: posix.off_t = @intCast(ordinal * @as(u64, writer.lba));
         var done: usize = 0;
         while (done < data.len) {
@@ -5917,7 +5976,7 @@ const J2FileSink = struct {
             }
             done += res;
         }
-        writer.flushComplete(ordinal);
+        writer.flushComplete(count);
     }
 
     fn install(writer: *wal.WalWriteFile) void {
@@ -6225,7 +6284,7 @@ test "the freeze ladder drains the window, revives at the swap and stops on rela
     const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     defer testing.allocator.free(dir);
 
-    var cfg = testConfig(dir, 1, 1, .{ .slots = 2 });
+    var cfg = try testConfig(dir, 1, 1, .{ .slots = 2 });
     var ctrl: resources.Controller = undefined;
     try ctrl.init(testing.allocator, &cfg);
     defer ctrl.deinit();
@@ -6306,7 +6365,7 @@ test "a stop mid-window completes the procedure on the control plane" {
     const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     defer testing.allocator.free(dir);
 
-    var cfg = testConfig(dir, 1, 1, .{ .slots = 2 });
+    var cfg = try testConfig(dir, 1, 1, .{ .slots = 2 });
     var ctrl: resources.Controller = undefined;
     try ctrl.init(testing.allocator, &cfg);
     defer ctrl.deinit();
@@ -6377,8 +6436,8 @@ test "a failed registry rename leaves the old line winning and recovery-correct"
     const dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     defer allocator.free(dir);
 
-    var cfg = testConfig(dir, 1, 1, .{ .size_barrier = config.mib(1), .interval = config.seconds(3600), .slots = 2, .registry_keep = 8 });
-    cfg.wal = .{ .plain = .{ .dir = dir, .buffers = 2048, .hosts = 1, .lba = config.kib(1) } };
+    var cfg = try testConfig(dir, 1, 1, .{ .size_barrier = config.mib(1), .interval = config.seconds(3600), .slots = 2, .registry_keep = 8 });
+    cfg.wal = .{ .shmem = .{ .shm = resources.testShmFor(dir) orelse return error.SkipZigTest, .dir = dir, .buffers = 2048, .hosts = 1, .lba = config.kib(1) } };
     const old_tag: u128 = 0x100;
     const states = [_]u128{ 0x101, 0x102, 0x103, 0x104 };
     const elephant_ring: u16 = 1 + cfg.indexes;
@@ -6542,8 +6601,8 @@ test "a failed registry rename leaves the old line winning and recovery-correct"
 
 /// A two-host cluster config: the transport is live and the own peer slot is
 /// empty.
-fn clusterTestConfig(dir: []const u8) config.Config {
-    var cfg = testConfig(dir, 2, 0, .{});
+fn clusterTestConfig(dir: []const u8) !config.Config {
+    var cfg = try testConfig(dir, 2, 0, .{});
     cfg.cluster = .{
         .peer_port = 7001,
         .peers = &[_][]const u8{ "", "127.0.0.1" },
@@ -6564,7 +6623,7 @@ const LinkFixture = struct {
     }
 
     fn initOnPort(self: *LinkFixture, dir: []const u8, peer_port: u16) !void {
-        self.cfg = clusterTestConfig(dir);
+        self.cfg = try clusterTestConfig(dir);
         self.cfg.cluster.?.peer_port = peer_port;
         try self.ctrl.init(std.testing.allocator, &self.cfg);
         try self.ctrl.initRing(1, 1);
@@ -7572,7 +7631,7 @@ const ReplicaFixture = struct {
             ".zig-cache/tmp/{s}",
             .{self.tmp.sub_path[0..]},
         );
-        self.cfg = clusterTestConfig(self.dir);
+        self.cfg = try clusterTestConfig(self.dir);
         self.cfg.host_index = own;
         if (own != 0) self.cfg.cluster.?.peers = &mirror_peers;
 
@@ -8378,7 +8437,7 @@ test "an ack of zero confirms the head" {
     defer std.testing.allocator.free(dir);
 
     var fx: ClientFixture = undefined;
-    try fx.initWith(testConfigLongAck(dir));
+    try fx.initWith(try testConfigLongAck(dir));
     defer fx.deinit();
     const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
 
@@ -8415,7 +8474,7 @@ test "acks are cumulative and a stale ack is ignored" {
     defer std.testing.allocator.free(dir);
 
     var fx: ClientFixture = undefined;
-    try fx.initWith(testConfigLongAck(dir));
+    try fx.initWith(try testConfigLongAck(dir));
     defer fx.deinit();
     const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
 
@@ -8456,7 +8515,7 @@ test "a lost frame is resent from the last confirmed sequence" {
     defer std.testing.allocator.free(dir);
 
     var fx: ClientFixture = undefined;
-    try fx.initWith(testConfigLongAck(dir));
+    try fx.initWith(try testConfigLongAck(dir));
     defer fx.deinit();
     const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
 
@@ -8533,7 +8592,7 @@ test "the attempt limit closes the session terminally" {
     const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
     defer std.testing.allocator.free(dir);
 
-    var cfg = testConfig(dir, 1, 0, .{});
+    var cfg = try testConfig(dir, 1, 0, .{});
     cfg.compensation_max_attempts = 1;
 
     var fx: ClientFixture = undefined;
@@ -8577,7 +8636,7 @@ test "respect_red parks without delivering, ignore_red delivers to a red link" {
         .yellow = .{ .cpu = 0.5, .io = 0.5, .mem = 0.5 },
         .red = .{ .cpu = 0.7, .io = 0.7, .mem = 0.7 },
     };
-    var cfg = testConfig(dir, 1, 0, .{});
+    var cfg = try testConfig(dir, 1, 0, .{});
     cfg.compensators = .{ .entries = &.{
         .{
             .name = "loose",
@@ -8631,7 +8690,7 @@ test "two deliveries on one connection interleave and stay separate" {
     defer std.testing.allocator.free(dir);
 
     var fx: ClientFixture = undefined;
-    try fx.initWith(testConfigLongAck(dir));
+    try fx.initWith(try testConfigLongAck(dir));
     defer fx.deinit();
     const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
 

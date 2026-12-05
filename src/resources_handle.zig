@@ -118,3 +118,81 @@ pub fn fileSize(fd: posix.fd_t) !u64 {
     if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
     return stx.size;
 }
+
+/// The direct-I/O granularity a filesystem declares: user buffers on one side,
+/// file offsets and lengths on the other. Zero means the kernel names no
+/// constraint, which is what the filesystems this code runs on report.
+pub const DioAlign = struct {
+    mem: u32 = 0,
+    off: u32 = 0,
+};
+
+/// Probes the direct-I/O alignment of the filesystem behind `fd` — the
+/// directory a leaf will live in, usually. `STATX_DIOALIGN` is a field the
+/// kernel fills only when the filesystem has an opinion; `AT.EMPTY_PATH`
+/// targets the descriptor itself, like `fileSize`.
+pub fn dioAlign(fd: posix.fd_t) !DioAlign {
+    var stx: std.os.linux.Statx = undefined;
+    const res = std.os.linux.statx(fd, "", std.os.linux.AT.EMPTY_PATH, .{ .DIOALIGN = true }, &stx);
+    const errno = std.os.linux.errno(res);
+    if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
+    return .{ .mem = stx.dio_mem_align, .off = stx.dio_offset_align };
+}
+
+/// `O_DIRECT` as `F_GETFL` reports it. `std` models open flags as booleans and
+/// offers no mask, so the kernel's value is spelled here; it is the same on
+/// every Linux ABI this code runs on.
+pub const O_DIRECT: i32 = 0o40000;
+
+/// The file-status flags behind `fd` — what the open actually asked for. A test
+/// uses this to prove a leaf is direct instead of trusting the call site.
+pub fn openFlags(fd: posix.fd_t) !i32 {
+    const res = std.os.linux.fcntl(fd, std.os.linux.F.GETFL, 0);
+    const errno = std.os.linux.errno(res);
+    if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
+    return @intCast(res);
+}
+
+/// Takes an exclusive, non-blocking lock on `fd`. The lock lives exactly as long
+/// as the descriptor, so closing the battery hands it to the next process;
+/// `false` means someone else holds it. The constants have no `std` names.
+pub fn tryLockExclusive(fd: posix.fd_t) !bool {
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    const errno = std.os.linux.errno(std.os.linux.flock(fd, LOCK_EX | LOCK_NB));
+    return switch (errno) {
+        .SUCCESS => true,
+        .AGAIN => false,
+        else => std.posix.unexpectedErrno(errno),
+    };
+}
+
+/// The filesystem type behind `fd` (`f_type` of `statfs`). The syscall has no
+/// wrapper in `std` — only its number — so the buffer is raw and the type is
+/// its first eight bytes, which is where the kernel writes it on every ABI this
+/// code runs on.
+pub fn fileSystemType(fd: posix.fd_t) !i64 {
+    var buf = std.mem.zeroes([120]u8);
+    const res = std.os.linux.syscall2(.fstatfs, @as(usize, @intCast(fd)), @intFromPtr(&buf));
+    const errno = std.os.linux.errno(res);
+    if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
+    return std.mem.bytesToValue(i64, buf[0..8]);
+}
+
+/// Sets the size of `fd`'s file, zero-extending it.
+pub fn truncateFile(fd: posix.fd_t, length: u64) !void {
+    const errno = std.os.linux.errno(std.os.linux.ftruncate(fd, @intCast(length)));
+    if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
+}
+
+/// Reserves `length` bytes for `fd`'s file, so a battery too large for its
+/// tmpfs is refused at the start rather than on the first publish. `NoSpaceLeft`
+/// is kept apart from the rest: it is the one refusal the battery contract
+/// names.
+pub fn allocateFile(fd: posix.fd_t, length: u64) !void {
+    const errno = std.os.linux.errno(std.os.linux.fallocate(fd, 0, 0, @intCast(length)));
+    if (errno != .SUCCESS) return switch (errno) {
+        .NOSPC => error.NoSpaceLeft,
+        else => std.posix.unexpectedErrno(errno),
+    };
+}
