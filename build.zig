@@ -195,8 +195,13 @@ pub fn build(b: *std.Build) void {
     // but a new file that nothing imports yet (e.g. a fresh `src/foo.zig`)
     // would otherwise not compile at all and its `@import("blog")` would look
     // broken. Walking `src` here keeps every file in the build graph, so
-    // dependency imports and `test` blocks work anywhere under `src/`,
-    // including subfolders.
+    // dependency imports work anywhere under `src/`, including subfolders.
+    //
+    // Tests do not live in these files. Each `file.zig` includes its paired
+    // `file_test.zig` from a `comptime` hook when it is compiled as a test, so
+    // building a module for the file also builds and runs its tests. The
+    // `*_test.zig` files are therefore skipped below: a test file is never a
+    // root of its own, it rides along with the file it tests.
     const check_step = b.step("check", "Compile every file under src/, including ones nothing imports yet");
 
     var src_dir = std.Io.Dir.cwd().openDir(b.graph.io, "src", .{ .iterate = true }) catch |err| {
@@ -215,6 +220,10 @@ pub fn build(b: *std.Build) void {
         if (entry.kind != .file) continue;
         const file_path = b.dupe(entry.path);
         if (!std.mem.endsWith(u8, file_path, ".zig")) continue;
+        // A `*_test.zig` file is never a root of its own: the file it tests
+        // imports it from its include hook, so its tests are already compiled
+        // and run as part of that file's test binary.
+        if (std.mem.endsWith(u8, file_path, "_test.zig")) continue;
 
         const file_mod = b.createModule(.{
             .root_source_file = b.path(b.pathJoin(&.{ "src", file_path })),
@@ -235,8 +244,9 @@ pub fn build(b: *std.Build) void {
         const file_check = b.addTest(.{ .root_module = file_mod });
         const run_file_check = b.addRunArtifact(file_check);
         check_step.dependOn(&run_file_check.step);
-        // Also run from `zig build test` so a file's `test` blocks are reached
-        // even when nothing imports it yet.
+        // Also run from `zig build test`: the file's own `test` blocks are in
+        // its paired `*_test.zig` now, and the include hook pulls them in even
+        // when nothing imports the file yet.
         test_step.dependOn(&run_file_check.step);
     }
 

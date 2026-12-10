@@ -282,7 +282,7 @@ const max_threads = config.max_threads;
 /// Blocks on the init ring until every worker reports `INITIALIZED`. A timeout
 /// applies; on expiry the roles that did not report are named and the process
 /// exits fatally.
-fn waitForInitialized(ctrl: *resources.Controller, total: u16, reported: *[max_threads]bool) !void {
+pub fn waitForInitialized(ctrl: *resources.Controller, total: u16, reported: *[max_threads]bool) !void {
     // A one-shot multishot timer is the portable deadline: `pushTimeout` with
     // a zero `len` is rejected by the kernel in this zigring version.
     ctrl.init_deadline_spec = .{
@@ -369,37 +369,10 @@ fn broadcastStartWork(ctrl: *resources.Controller, total: u16, listen_fd: posix.
 /// Marks one `ShutdownDoneIdx` report. Returns `false` when the report names a
 /// ring outside the shard or one that already reported, so a duplicate never
 /// counts towards `expected` twice.
-fn markStopped(stopped: *[max_threads]bool, total: u16, sender_ring_idx: u16) bool {
+pub fn markStopped(stopped: *[max_threads]bool, total: u16, sender_ring_idx: u16) bool {
     if (sender_ring_idx >= total or stopped[sender_ring_idx]) return false;
     stopped[sender_ring_idx] = true;
     return true;
-}
-
-test "a shard shutdown completes with expected == total" {
-    // One front and one index: the count is satisfied only when both reported,
-    // so an index that kept quiet would hold the process in its soft window.
-    const total: u16 = 1 + 1 + 0;
-    var stopped: [max_threads]bool = @splat(false);
-
-    try std.testing.expect(markStopped(&stopped, total, 1));
-    try std.testing.expect(markStopped(&stopped, total, 0));
-    var done: u16 = 0;
-    for (stopped[0..total]) |reported| {
-        if (reported) done += 1;
-    }
-    try std.testing.expectEqual(total, done);
-}
-
-test "a duplicate report does not count twice" {
-    const total: u16 = 2;
-    var stopped: [max_threads]bool = @splat(false);
-
-    try std.testing.expect(markStopped(&stopped, total, 1));
-    // The same ring reporting again moves nothing ...
-    try std.testing.expect(!markStopped(&stopped, total, 1));
-    // ... and neither does a ring the shard does not have.
-    try std.testing.expect(!markStopped(&stopped, total, total));
-    try std.testing.expect(!stopped[total]);
 }
 
 /// How often the process polices the shutdown windows.
@@ -407,8 +380,8 @@ const tick_ns: u64 = 500 * std.time.ns_per_ms;
 
 /// The process-side escalation clock: one soft window, one hard broadcast, a
 /// second window, then a timeout.
-const Escalation = struct {
-    const Step = enum { wait, broadcast_hard, timeout };
+pub const Escalation = struct {
+    pub const Step = enum { wait, broadcast_hard, timeout };
 
     ticks: u32 = 0,
     escalated: bool = false,
@@ -416,7 +389,7 @@ const Escalation = struct {
     /// Counts one tick and says what the shutdown loop does with it. The
     /// counter restarts after the hard broadcast, so both windows are measured
     /// in the same ticks.
-    fn onTick(self: *Escalation, window_ticks: u32) Step {
+    pub fn onTick(self: *Escalation, window_ticks: u32) Step {
         self.ticks += 1;
         if (self.ticks < window_ticks) return .wait;
         self.ticks = 0;
@@ -426,49 +399,11 @@ const Escalation = struct {
     }
 };
 
-test "the process escalates once after the soft window" {
-    var escalation: Escalation = .{};
-    const window_ticks: u32 = 5;
-
-    // Nothing happens before the soft window closes ...
-    for (0..window_ticks - 1) |_| {
-        try std.testing.expectEqual(Escalation.Step.wait, escalation.onTick(window_ticks));
-    }
-    // ... the closing tick broadcasts the hard demand exactly once ...
-    try std.testing.expectEqual(Escalation.Step.broadcast_hard, escalation.onTick(window_ticks));
-    for (0..window_ticks - 1) |_| {
-        try std.testing.expectEqual(Escalation.Step.wait, escalation.onTick(window_ticks));
-    }
-    // ... and the second window closes on the timeout.
-    try std.testing.expectEqual(Escalation.Step.timeout, escalation.onTick(window_ticks));
-    try std.testing.expect(escalation.escalated);
-}
-
-test "a second window turns into ShutdownTimeout" {
-    var escalation: Escalation = .{};
-
-    // A one-tick window: the first tick broadcasts, the second expires.
-    try std.testing.expectEqual(Escalation.Step.broadcast_hard, escalation.onTick(1));
-    try std.testing.expectEqual(Escalation.Step.timeout, escalation.onTick(1));
-}
-
 /// Whether a demand of this kind is addressed to `ring_idx`. The soft demand
 /// reaches every ring, reported or not; the hard one skips the rings that
 /// already reported, so a stopped worker is never woken again.
-fn demandAddressed(res: u32, stopped: *const [max_threads]bool, ring_idx: u16) bool {
+pub fn demandAddressed(res: u32, stopped: *const [max_threads]bool, ring_idx: u16) bool {
     return res == messages.SoftShutdownMsgResult or !stopped[ring_idx];
-}
-
-test "a hard demand does not wake a stopped ring" {
-    var stopped: [max_threads]bool = @splat(false);
-    _ = markStopped(&stopped, 3, 1);
-
-    try std.testing.expect(!demandAddressed(messages.HardShutdownMsgResult, &stopped, 1));
-    try std.testing.expect(demandAddressed(messages.HardShutdownMsgResult, &stopped, 0));
-    try std.testing.expect(demandAddressed(messages.HardShutdownMsgResult, &stopped, 2));
-
-    // The soft demand goes out to everyone, a reported ring included.
-    try std.testing.expect(demandAddressed(messages.SoftShutdownMsgResult, &stopped, 1));
 }
 
 /// Sends one kind of demand into every addressed ring.
@@ -489,7 +424,7 @@ fn broadcastDemand(ctrl: *resources.Controller, total: u16, stopped: *const [max
 /// that have not reported, a second window, then a report of what is still
 /// running and an error. Every thread of the shard reports to the init ring on
 /// its own account, indexes included.
-fn shutdown(ctrl: *resources.Controller, total: u16) !void {
+pub fn shutdown(ctrl: *resources.Controller, total: u16) !void {
     // Every worker gets the demand, indexes included: an index stops on its own
     // schedule instead of waiting for its front to relay the signal. Both kinds
     // travel as the demand's `res`.
@@ -534,7 +469,7 @@ fn shutdown(ctrl: *resources.Controller, total: u16) !void {
 }
 
 /// Fills `buf` with the rings that have not reported, in ring order.
-fn missingRings(total: u16, stopped: *const [max_threads]bool, buf: []u16) []u16 {
+pub fn missingRings(total: u16, stopped: *const [max_threads]bool, buf: []u16) []u16 {
     var len: usize = 0;
     var ring_idx: u16 = 0;
     while (ring_idx < total and len < buf.len) : (ring_idx += 1) {
@@ -543,20 +478,6 @@ fn missingRings(total: u16, stopped: *const [max_threads]bool, buf: []u16) []u16
         len += 1;
     }
     return buf[0..len];
-}
-
-test "reportNotStopped names the missing rings" {
-    var stopped: [max_threads]bool = @splat(false);
-    _ = markStopped(&stopped, 4, 0);
-    _ = markStopped(&stopped, 4, 2);
-
-    var buf: [max_threads]u16 = undefined;
-    const missing = missingRings(4, &stopped, &buf);
-    try std.testing.expectEqualSlices(u16, &.{ 1, 3 }, missing);
-
-    // The tail beyond `total` is never part of the report.
-    var all_stopped: [max_threads]bool = @splat(true);
-    try std.testing.expectEqualSlices(u16, &.{}, missingRings(2, &all_stopped, &buf));
 }
 
 fn reportNotStopped(ctrl: *resources.Controller, total: u16, stopped: *const [max_threads]bool) void {
@@ -579,11 +500,11 @@ fn waitOne(ring: *zigring.Ring) zigring.CQE {
 const state = @import("state.zig");
 const cluster_transport = @import("cluster_transport.zig");
 
-const StopFixture = struct {
+pub const StopFixture = struct {
     cfg: config.Config = undefined,
     ctrl: resources.Controller = undefined,
 
-    fn init(self: *StopFixture) !void {
+    pub fn init(self: *StopFixture) !void {
         self.cfg = .{
             .indexes = 1,
             .elephants = 1,
@@ -601,105 +522,10 @@ const StopFixture = struct {
         try self.ctrl.init(std.testing.allocator, &self.cfg);
     }
 
-    fn deinit(self: *StopFixture) void {
+    pub fn deinit(self: *StopFixture) void {
         self.ctrl.deinit();
     }
 };
-
-test "awaitStopCause reports a process-stop request with its sender" {
-    var f: StopFixture = undefined;
-    try f.init();
-    defer f.deinit();
-
-    var guard = try f.ctrl.openStopGuard();
-    defer f.ctrl.closeStopGuard(&guard);
-
-    try f.ctrl.init_ring.ring.pushMsgRingFd(
-        f.ctrl.init_ring.ring.fd,
-        messages.ProcessStopRequestIdx,
-        2,
-        .{},
-    );
-
-    const cause = try f.ctrl.awaitStopCause(&guard, &f.ctrl.init_ring);
-    try std.testing.expect(std.meta.activeTag(cause) == .process_stop);
-    try std.testing.expectEqual(@as(u16, 2), cause.process_stop);
-}
-
-test "awaitStopCause reports a blocked stop signal" {
-    var f: StopFixture = undefined;
-    try f.init();
-    defer f.deinit();
-
-    // Ignoring TERM keeps a failed read from terminating the whole test run
-    // when `closeStopGuard` restores the mask.
-    const ignore: posix.Sigaction = .{
-        .handler = .{ .handler = posix.SIG.IGN },
-        .mask = posix.sigemptyset(),
-        .flags = 0,
-    };
-    var previous_action: posix.Sigaction = undefined;
-    posix.sigaction(posix.SIG.TERM, &ignore, &previous_action);
-    defer posix.sigaction(posix.SIG.TERM, &previous_action, null);
-
-    // The guard itself blocks the stop signals and holds the descriptor.
-    var guard = try f.ctrl.openStopGuard();
-    defer f.ctrl.closeStopGuard(&guard);
-
-    try posix.raise(posix.SIG.TERM);
-
-    const cause = try f.ctrl.awaitStopCause(&guard, &f.ctrl.init_ring);
-    try std.testing.expect(std.meta.activeTag(cause) == .signal);
-    try std.testing.expectEqual(@as(u32, @backingInt(posix.SIG.TERM)), cause.signal);
-}
-
-test "awaitStopCause drops a foreign init-ring completion" {
-    var f: StopFixture = undefined;
-    try f.init();
-    defer f.deinit();
-
-    var guard = try f.ctrl.openStopGuard();
-    defer f.ctrl.closeStopGuard(&guard);
-
-    try f.ctrl.init_ring.ring.pushMsgRingFd(
-        f.ctrl.init_ring.ring.fd,
-        messages.InitializedIdx,
-        0,
-        .{},
-    );
-    try f.ctrl.init_ring.ring.pushMsgRingFd(
-        f.ctrl.init_ring.ring.fd,
-        messages.ProcessStopRequestIdx,
-        1,
-        .{},
-    );
-
-    const cause = try f.ctrl.awaitStopCause(&guard, &f.ctrl.init_ring);
-    try std.testing.expect(std.meta.activeTag(cause) == .process_stop);
-    try std.testing.expectEqual(@as(u16, 1), cause.process_stop);
-    try std.testing.expect(f.ctrl.init_ring.ring.popCQE() == null);
-}
-
-test "u128 high-bits collision" {
-    var sessions: [3]state.Session = undefined;
-    var t = state.SessionsMap.init(std.testing.allocator);
-    defer t.deinit();
-
-    // Keys differing ONLY in the high 64 bits. The vendored AutoHashFn would
-    // panic on these; the session map hashes the index slice and keeps
-    // full-width equality.
-    const first: u128 = 0x0000_0000_0000_0001_0000_0000_0000_0001;
-    const second: u128 = 0x0000_0000_0000_0001_0000_0000_0000_0002;
-    const third: u128 = 0x0000_0000_0000_0002_0000_0000_0000_0001;
-
-    try t.put(first, &sessions[0]);
-    try t.put(second, &sessions[1]);
-    try t.put(third, &sessions[2]);
-
-    try std.testing.expectEqual(&sessions[0], t.get(first).?);
-    try std.testing.expectEqual(&sessions[1], t.get(second).?);
-    try std.testing.expectEqual(&sessions[2], t.get(third).?);
-}
 
 // ============================================================================
 // Stage K: the end-to-end transport harness and its scenarios
@@ -715,7 +541,7 @@ test "u128 high-bits collision" {
 // write them; that is exactly the "waits on the in-process link tables" shape
 // §K1 names.
 
-const ClusterOptions = struct {
+pub const ClusterOptions = struct {
     keepalive_interval: config.Seconds = config.seconds(5),
     pulse_timeout: config.Seconds = config.seconds(1),
     handshake_timeout: config.Seconds = config.seconds(5),
@@ -723,7 +549,7 @@ const ClusterOptions = struct {
     shutdown_timeout: config.Seconds = config.seconds(5),
 };
 
-fn sleepNs(ns: u64) void {
+pub fn sleepNs(ns: u64) void {
     const spec = std.os.linux.timespec{
         .sec = @intCast(ns / std.time.ns_per_s),
         .nsec = @intCast(ns % std.time.ns_per_s),
@@ -731,33 +557,11 @@ fn sleepNs(ns: u64) void {
     _ = std.os.linux.nanosleep(&spec, null);
 }
 
-/// Binds an ephemeral loopback port, learns its number and releases it. The
-/// controllers then bind their own listeners on the returned ports.
-fn pickLoopbackPort() !u16 {
-    const raw = std.os.linux.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
-    if (std.os.linux.errno(raw) != .SUCCESS) return error.SocketFailed;
-    const fd: posix.fd_t = @intCast(raw);
-    defer _ = std.os.linux.close(fd);
-
-    var addr = posix.sockaddr.in{
-        .family = posix.AF.INET,
-        .port = 0,
-        .addr = @bitCast(std.Io.net.Ip4Address.loopback(0).bytes),
-    };
-    const bind_res = std.os.linux.bind(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.in));
-    if (std.os.linux.errno(bind_res) != .SUCCESS) return error.BindFailed;
-
-    var len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
-    const name_res = std.os.linux.getsockname(fd, @ptrCast(&addr), &len);
-    if (std.os.linux.errno(name_res) != .SUCCESS) return error.GetSockNameFailed;
-    return std.mem.nativeToBig(u16, addr.port);
-}
-
 /// One controller of the harness: a complete shard with its own threads and
 /// listeners. `peer_port` is the group's single peer port (§6): the two shards
 /// share it and are separated by their loopback addresses, because the config
 /// has one `peer_port` for the whole replication group.
-const HarnessNode = struct {
+pub const HarnessNode = struct {
     cfg: config.Config = undefined,
     ctrl: resources.Controller = undefined,
     peers: [2][]const u8 = .{ "", "" },
@@ -771,7 +575,7 @@ const HarnessNode = struct {
     total: u16 = 2,
     peer_port: u16 = 0,
 
-    fn init(
+    pub fn init(
         self: *HarnessNode,
         own: u16,
         bind: []const u8,
@@ -821,7 +625,7 @@ const HarnessNode = struct {
 
     /// The `runShard` startup, minus the signal park: threads, the barrier,
     /// both listeners, the peer hand-over before `START_WORK`.
-    fn start(self: *HarnessNode) !void {
+    pub fn start(self: *HarnessNode) !void {
         try self.ctrl.spawnThreads();
         self.started = true;
 
@@ -834,7 +638,7 @@ const HarnessNode = struct {
         try broadcastStartWork(&self.ctrl, self.total, self.ctrl.borrowSocket(&self.listen_sock));
     }
 
-    fn stopSoft(self: *HarnessNode) !void {
+    pub fn stopSoft(self: *HarnessNode) !void {
         if (!self.started or self.stopped) return;
         try shutdown(&self.ctrl, self.total);
         self.stopped = true;
@@ -844,7 +648,7 @@ const HarnessNode = struct {
     /// thread, and returns once every one of them arrived. Used by the
     /// hard-drain scenario, which sends a hard demand instead of the soft
     /// broadcast.
-    fn waitDone(self: *HarnessNode, timeout_ns: u64) !void {
+    pub fn waitDone(self: *HarnessNode, timeout_ns: u64) !void {
         const deadline = zigring.monotonicNs() + timeout_ns;
         var stopped: [max_threads]bool = @splat(false);
         var done: u16 = 0;
@@ -866,13 +670,13 @@ const HarnessNode = struct {
         return error.ShutdownDoneTimeout;
     }
 
-    fn join(self: *HarnessNode) void {
+    pub fn join(self: *HarnessNode) void {
         if (!self.started) return;
         self.ctrl.joinThreads();
         self.started = false;
     }
 
-    fn deinit(self: *HarnessNode) void {
+    pub fn deinit(self: *HarnessNode) void {
         if (self.inited) {
             if (self.started) {
                 // A failed test must not leave the shard running: the demand
@@ -893,89 +697,30 @@ const HarnessNode = struct {
     }
 };
 
-/// The two-shard group: host 0 dials host 1, so the first link travels the
-/// full front-accept / greet / verdict path on both sides.
-const ClusterPair = struct {
-    node0: HarnessNode = .{},
-    node1: HarnessNode = .{},
-
-    fn init(self: *ClusterPair, tmp: *const std.testing.TmpDir, opts: ClusterOptions) !void {
-        const dir0 = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/h0", .{tmp.sub_path[0..]});
-        const dir1 = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/h1", .{tmp.sub_path[0..]});
-
-        // §6 pins one peer port for the whole group, so the two shards share it
-        // and are separated by loopback addresses instead.
-        const peer_port = try pickLoopbackPort();
-
-        // The nodes own their directory strings; a failure inside `init`
-        // releases them through `HarnessNode.deinit`, which is safe before the
-        // controller exists (only the directory is owned by then).
-        errdefer self.node0.deinit();
-        try self.node0.init(0, "127.0.0.1", "127.0.0.2", peer_port, dir0, opts);
-        errdefer self.node1.deinit();
-        try self.node1.init(1, "127.0.0.2", "127.0.0.1", peer_port, dir1, opts);
-    }
-
-    fn start(self: *ClusterPair) !void {
-        try self.node0.start();
-        try self.node1.start();
-    }
-
-    fn deinit(self: *ClusterPair) void {
-        self.node1.deinit();
-        self.node0.deinit();
-    }
-};
-
-fn volatileLoad(comptime T: type, ptr: *T) T {
+pub fn volatileLoad(comptime T: type, ptr: *T) T {
     return @as(*volatile T, @ptrCast(ptr)).*;
 }
 
-fn nodeEntry(node: *HarnessNode, peer_host: u8) ?*cluster_transport.LinkEntry {
+pub fn nodeEntry(node: *HarnessNode, peer_host: u8) ?*cluster_transport.LinkEntry {
     if (node.ctrl.link_tables.len == 0) return null;
     const table = &node.ctrl.link_tables[0];
     if (peer_host >= table.entries.len) return null;
     return volatileLoad(?*cluster_transport.LinkEntry, &table.entries[peer_host]);
 }
 
-fn entryState(entry: *cluster_transport.LinkEntry) cluster_transport.LinkState {
+pub fn entryState(entry: *cluster_transport.LinkEntry) cluster_transport.LinkState {
     return volatileLoad(cluster_transport.LinkState, &entry.state);
 }
 
-fn entryEpoch(entry: *cluster_transport.LinkEntry) u32 {
+pub fn entryEpoch(entry: *cluster_transport.LinkEntry) u32 {
     return volatileLoad(u32, &entry.epoch);
 }
 
-fn entrySeq(entry: *cluster_transport.LinkEntry) u64 {
+pub fn entrySeq(entry: *cluster_transport.LinkEntry) u64 {
     return volatileLoad(u64, &entry.seq_abs);
 }
 
-fn waitBothUp(pair: *ClusterPair, timeout_ns: u64) !void {
-    const deadline = zigring.monotonicNs() + timeout_ns;
-    while (zigring.monotonicNs() < deadline) {
-        const e0 = nodeEntry(&pair.node0, 1);
-        const e1 = nodeEntry(&pair.node1, 0);
-        if (e0 != null and e1 != null and
-            entryState(e0.?) == .up and entryState(e1.?) == .up) return;
-        sleepNs(500 * std.time.ns_per_us);
-    }
-    return error.LinkUpTimeout;
-}
-
-fn waitBothNotUp(pair: *ClusterPair, timeout_ns: u64) !void {
-    const deadline = zigring.monotonicNs() + timeout_ns;
-    while (zigring.monotonicNs() < deadline) {
-        const e0 = nodeEntry(&pair.node0, 1);
-        const e1 = nodeEntry(&pair.node1, 0);
-        const dead0 = e0 == null or entryState(e0.?) != .up;
-        const dead1 = e1 == null or entryState(e1.?) != .up;
-        if (dead0 and dead1) return;
-        sleepNs(500 * std.time.ns_per_us);
-    }
-    return error.LinkStillUp;
-}
-
-fn waitEntryUp(node: *HarnessNode, peer_host: u8, timeout_ns: u64) !*cluster_transport.LinkEntry {
+pub fn waitEntryUp(node: *HarnessNode, peer_host: u8, timeout_ns: u64) !*cluster_transport.LinkEntry {
     const deadline = zigring.monotonicNs() + timeout_ns;
     while (zigring.monotonicNs() < deadline) {
         if (nodeEntry(node, peer_host)) |entry| {
@@ -986,7 +731,7 @@ fn waitEntryUp(node: *HarnessNode, peer_host: u8, timeout_ns: u64) !*cluster_tra
     return error.LinkUpTimeout;
 }
 
-fn waitCandidateParked(node: *HarnessNode, peer_host: u8, timeout_ns: u64) !void {
+pub fn waitCandidateParked(node: *HarnessNode, peer_host: u8, timeout_ns: u64) !void {
     const deadline = zigring.monotonicNs() + timeout_ns;
     while (zigring.monotonicNs() < deadline) {
         if (nodeEntry(node, peer_host)) |entry| {
@@ -995,33 +740,6 @@ fn waitCandidateParked(node: *HarnessNode, peer_host: u8, timeout_ns: u64) !void
         sleepNs(200 * std.time.ns_per_us);
     }
     return error.CandidateNotParked;
-}
-
-fn connectTcp(host_text: []const u8, port: u16) !posix.fd_t {
-    const raw = std.os.linux.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.NONBLOCK, 0);
-    if (std.os.linux.errno(raw) != .SUCCESS) return error.SocketFailed;
-    const fd: posix.fd_t = @intCast(raw);
-    errdefer _ = std.os.linux.close(fd);
-
-    const ip = if (std.mem.eql(u8, host_text, "localhost"))
-        std.Io.net.Ip4Address.loopback(port)
-    else
-        try std.Io.net.Ip4Address.parse(host_text, port);
-    var addr = posix.sockaddr.in{
-        .family = posix.AF.INET,
-        .port = std.mem.nativeToBig(u16, port),
-        .addr = @bitCast(ip.bytes),
-    };
-    const res = std.os.linux.connect(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.in));
-    const err = std.os.linux.errno(res);
-    if (err == .SUCCESS) return fd;
-    if (err != .INPROGRESS) return error.ConnectFailed;
-
-    var fds = [1]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
-    const n = posix.poll(&fds, 5000) catch return error.ConnectTimedOut;
-    if (n == 0) return error.ConnectTimedOut;
-    if (fds[0].revents & (posix.POLL.ERR | posix.POLL.HUP | posix.POLL.NVAL) != 0) return error.ConnectFailed;
-    return fd;
 }
 
 fn waitFd(fd: posix.fd_t, events: i16, timeout_ms: i32) !void {
@@ -1066,7 +784,7 @@ fn readAll(fd: posix.fd_t, dst: []u8, timeout_ms: i32) !void {
     }
 }
 
-fn sendGreet(
+pub fn sendGreet(
     fd: posix.fd_t,
     host_idx: u8,
     index_idx: u16,
@@ -1084,347 +802,14 @@ fn sendGreet(
     try writeAll(fd, &bytes, 5000);
 }
 
-fn readReply(fd: posix.fd_t) !cluster_transport.Reply {
+pub fn readReply(fd: posix.fd_t) !cluster_transport.Reply {
     var bytes: [cluster_transport.REPLY_LEN]u8 = undefined;
     try readAll(fd, &bytes, 5000);
     return cluster_transport.decodeReply(&bytes) catch error.BadReply;
 }
 
-test "the gate opens before INITIALIZED" {
-    const testing = std.testing;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
-    defer testing.allocator.free(dir);
-
-    var cfg: config.Config = .{
-        .bind = "127.0.0.1",
-        .port = 0,
-        .indexes = 1,
-        .index_cores = .{ .cores = &.{0} },
-        .elephants = 0,
-        .queue_depth = 64,
-        .cross_task_slots = 64,
-        .sqpoll_threads = 1,
-        .ring_slots_capacity = 4096,
-        .wal = .{ .shmem = .{ .shm = resources.testShmFor(dir) orelse return error.SkipZigTest, .dir = dir } },
-        .snapshots = .{},
-        .logging = .{
-            .method = .{ .json = {} },
-            .pool_capacity = 64,
-            .pool_frame_size = config.bytes(1024),
-        },
-    };
-
-    var ctrl: resources.Controller = undefined;
-    try ctrl.init(testing.allocator, &cfg);
-    defer ctrl.deinit();
-
-    try ctrl.spawnThreads();
-
-    const total: u16 = 1 + cfg.indexes + cfg.elephants;
-    var reported: [max_threads]bool = @splat(false);
-    try waitForInitialized(&ctrl, total, &reported);
-
-    // The barrier is over, so the index has already reported. It opened its
-    // gate before that report, which is why the front can route to it from the
-    // moment it sees `INITIALIZED` and never earlier.
-    try testing.expect(ctrl.accepts(0));
-
-    try shutdown(&ctrl, total);
-    ctrl.joinThreads();
-}
-
-test "stage K: the greet establishes the link on both shards" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var pair: ClusterPair = .{};
-    try pair.init(&tmp, .{});
-    defer pair.deinit();
-
-    const started_at = zigring.monotonicNs();
-    try pair.start();
-    try waitBothUp(&pair, 10 * std.time.ns_per_s);
-
-    // §K1: the first dial lands without a retry, inside the handshake bound.
-    const less_than_backoff_bound = zigring.monotonicNs() - started_at < cluster_transport.RETRY_MAX;
-    try std.testing.expect(less_than_backoff_bound);
-
-    const e0 = nodeEntry(&pair.node0, 1).?;
-    const e1 = nodeEntry(&pair.node1, 0).?;
-    try std.testing.expectEqual(cluster_transport.LinkState.up, entryState(e0));
-    try std.testing.expectEqual(cluster_transport.LinkState.up, entryState(e1));
-    try std.testing.expect(e0.fd.isHeld() and e1.fd.isHeld());
-    try std.testing.expect(volatileLoad(?u64, &e0.connect_task) == null);
-    try std.testing.expect(volatileLoad(?u64, &e0.verdict_task) == null);
-    try std.testing.expect(volatileLoad(?u64, &e0.retry_task) == null);
-    try std.testing.expect(volatileLoad(?u64, &e1.keepalive_task) != null);
-    try std.testing.expect(volatileLoad(?u64, &e0.keepalive_task) != null);
-    try std.testing.expectEqual(cluster_transport.RETRY_MIN, e0.retry_backoff);
-
-    try pair.node0.stopSoft();
-    try pair.node1.stopSoft();
-    try std.testing.expectEqual(cluster_transport.LinkState.none, entryState(e0));
-    try std.testing.expectEqual(cluster_transport.LinkState.none, entryState(e1));
-    try std.testing.expect(!e0.fd.isHeld() and !e1.fd.isHeld());
-}
-
-test "stage K: the keepalive pulses round trip and both links stay up" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var pair: ClusterPair = .{};
-    try pair.init(&tmp, .{ .keepalive_interval = config.seconds(1) });
-    defer pair.deinit();
-
-    try pair.start();
-    try waitBothUp(&pair, 10 * std.time.ns_per_s);
-
-    const e0 = nodeEntry(&pair.node0, 1).?;
-    const e1 = nodeEntry(&pair.node1, 0).?;
-    const epoch0 = entryEpoch(e0);
-    const epoch1 = entryEpoch(e1);
-    const sent0 = entrySeq(e0);
-    const sent1 = entrySeq(e1);
-
-    // Three keepalive periods: each tick sends one pulse (and the peer one
-    // acknowledgement), and a tick that finds no acknowledgement kills the
-    // link. Staying up across three periods is the round trip.
-    sleepNs(3200 * std.time.ns_per_ms);
-
-    try std.testing.expectEqual(cluster_transport.LinkState.up, entryState(e0));
-    try std.testing.expectEqual(cluster_transport.LinkState.up, entryState(e1));
-    try std.testing.expectEqual(epoch0, entryEpoch(e0));
-    try std.testing.expectEqual(epoch1, entryEpoch(e1));
-    try std.testing.expect(entrySeq(e0) >= sent0 + 2);
-    try std.testing.expect(entrySeq(e1) >= sent1 + 2);
-
-    try pair.node0.stopSoft();
-    try pair.node1.stopSoft();
-}
-
-test "stage K: a duplicate greet while the link is up is answered host_index_squatting" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var pair: ClusterPair = .{};
-    try pair.init(&tmp, .{});
-    defer pair.deinit();
-
-    try pair.start();
-    try waitBothUp(&pair, 10 * std.time.ns_per_s);
-
-    const e0 = nodeEntry(&pair.node0, 1).?;
-    const e1 = nodeEntry(&pair.node1, 0).?;
-    const epoch0 = entryEpoch(e0);
-    const epoch1 = entryEpoch(e1);
-    const fd0 = res_handle.borrow(&e0.fd);
-    const fd1 = res_handle.borrow(&e1.fd);
-
-    const intruder = try connectTcp(pair.node1.bind, pair.node1.peer_port);
-    defer _ = std.os.linux.close(intruder);
-    try sendGreet(intruder, 0, 0, config.canonical.ring_ops_exponent, pair.node1.ctrl.compensators_digest);
-
-    const reply = try readReply(intruder);
-    try std.testing.expectEqual(cluster_transport.Verdict.host_index_squatting, reply.verdict);
-    try std.testing.expectEqual(@as(u16, 0), reply.index_idx);
-
-    // The established link is untouched: same epoch, same descriptor, up.
-    try std.testing.expectEqual(cluster_transport.LinkState.up, entryState(e0));
-    try std.testing.expectEqual(cluster_transport.LinkState.up, entryState(e1));
-    try std.testing.expectEqual(epoch0, entryEpoch(e0));
-    try std.testing.expectEqual(epoch1, entryEpoch(e1));
-    try std.testing.expectEqual(fd0, res_handle.borrow(&e0.fd));
-    try std.testing.expectEqual(fd1, res_handle.borrow(&e1.fd));
-    try std.testing.expect(volatileLoad(cluster_transport.LinkState, &e1.candidate_state) == .none);
-
-    try pair.node0.stopSoft();
-    try pair.node1.stopSoft();
-}
-
-test "stage K: a timed-out probe promotes the candidate at absolute zero" {
-    // The acceptor is the higher host, so it never dials. The test itself is
-    // the lower host: it dials with a raw socket, completes a greet, then lets
-    // the probe for the second greet time out by never acknowledging it. That
-    // is the §3.4 replacement with a dialer the test can silence.
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/acceptor", .{tmp.sub_path[0..]});
-    const port = try pickLoopbackPort();
-
-    var node: HarnessNode = .{};
-    try node.init(1, "127.0.0.2", "127.0.0.1", port, dir, .{ .keepalive_interval = config.seconds(30) });
-    defer node.deinit();
-    try node.start();
-
-    const live = try connectTcp(node.bind, node.peer_port);
-    defer _ = std.os.linux.close(live);
-    try sendGreet(live, 0, 0, config.canonical.ring_ops_exponent, node.ctrl.compensators_digest);
-    const first = try readReply(live);
-    try std.testing.expectEqual(cluster_transport.Verdict.ok, first.verdict);
-
-    const entry = try waitEntryUp(&node, 0, 5 * std.time.ns_per_s);
-    const epoch_before = entryEpoch(entry);
-
-    const candidate = try connectTcp(node.bind, node.peer_port);
-    defer _ = std.os.linux.close(candidate);
-    try sendGreet(candidate, 0, 0, config.canonical.ring_ops_exponent, node.ctrl.compensators_digest);
-
-    // The dialer's side stops reading: `SHUT_RD` acknowledges nothing to the
-    // peer and sends no FIN, so the parked candidate has no receive arm and
-    // the probe on the live link goes unanswered. It must time out.
-    try waitCandidateParked(&node, 0, 5 * std.time.ns_per_s);
-    _ = std.os.linux.shutdown(live, @intCast(posix.SHUT.RD));
-    const reply = try readReply(candidate);
-    try std.testing.expectEqual(cluster_transport.Verdict.ok, reply.verdict);
-
-    // The `ok` bytes leave before their send completion moves the link to
-    // `up`; the completion is what installs it.
-    const promoted = try waitEntryUp(&node, 0, 5 * std.time.ns_per_s);
-    try std.testing.expectEqual(entry, promoted);
-
-    // §3.4: the replacement bumps the epoch twice (the death and the up), and
-    // the stream restarts at absolute zero with nothing replayed.
-    try std.testing.expectEqual(cluster_transport.LinkState.up, entryState(entry));
-    try std.testing.expect(entryEpoch(entry) >= epoch_before + 2);
-    try std.testing.expectEqual(@as(u64, 0), entrySeq(entry));
-    try std.testing.expectEqual(@as(u64, 0), volatileLoad(u64, &entry.pushed_absolute));
-    try std.testing.expectEqual(@as(u64, 0), volatileLoad(u64, &entry.delivered));
-    try std.testing.expect(volatileLoad(cluster_transport.LinkState, &entry.candidate_state) == .none);
-
-    try node.stopSoft();
-}
-
-test "stage K: a dead link closes the higher side and the lower host redials at zero" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var pair: ClusterPair = .{};
-    try pair.init(&tmp, .{ .keepalive_interval = config.seconds(30) });
-    defer pair.deinit();
-
-    try pair.start();
-    try waitBothUp(&pair, 10 * std.time.ns_per_s);
-
-    const e0 = nodeEntry(&pair.node0, 1).?;
-    const e1 = nodeEntry(&pair.node1, 0).?;
-    const epoch0 = entryEpoch(e0);
-    const epoch1 = entryEpoch(e1);
-
-    // Kill the higher host's side. It closes and waits; only the lower host
-    // has a retry timer, so the re-established pair is its own dial. (The
-    // keepalive-miss arm of the same death is unit-tested in `src/index.zig`:
-    // over loopback a one-sided shutdown is the only silent death available.)
-    const higher_fd = res_handle.borrow(&e1.fd);
-    try std.testing.expect(higher_fd >= 0);
-    _ = std.os.linux.shutdown(higher_fd, @intCast(posix.SHUT.RD));
-
-    try waitBothNotUp(&pair, 5 * std.time.ns_per_s);
-    try waitBothUp(&pair, 10 * std.time.ns_per_s);
-
-    const e0_again = nodeEntry(&pair.node0, 1).?;
-    const e1_again = nodeEntry(&pair.node1, 0).?;
-    try std.testing.expect(entryEpoch(e0_again) > epoch0);
-    try std.testing.expect(entryEpoch(e1_again) > epoch1);
-
-    // §3.4: the replacement restarts the stream at absolute zero.
-    try std.testing.expectEqual(@as(u64, 0), entrySeq(e0_again));
-    try std.testing.expectEqual(@as(u64, 0), volatileLoad(u64, &e0_again.pushed_absolute));
-    try std.testing.expectEqual(@as(u64, 0), volatileLoad(u64, &e0_again.delivered));
-    try std.testing.expectEqual(@as(u64, 0), entrySeq(e1_again));
-    try std.testing.expectEqual(@as(u64, 0), volatileLoad(u64, &e1_again.pushed_absolute));
-    try std.testing.expectEqual(@as(u64, 0), volatileLoad(u64, &e1_again.delivered));
-
-    // The lower host's backoff was reset by the successful redial; the higher
-    // host never held a dial arm or a retry at all.
-    try std.testing.expectEqual(cluster_transport.RETRY_MIN, e0_again.retry_backoff);
-    try std.testing.expect(volatileLoad(?u64, &e0_again.connect_task) == null);
-    try std.testing.expect(volatileLoad(?u64, &e0_again.retry_task) == null);
-    try std.testing.expect(volatileLoad(?u64, &e1_again.connect_task) == null);
-    try std.testing.expect(volatileLoad(?u64, &e1_again.retry_task) == null);
-
-    try pair.node0.stopSoft();
-    try pair.node1.stopSoft();
-}
-
-test "stage K: soft teardown closes the links before the drain report" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var pair: ClusterPair = .{};
-    try pair.init(&tmp, .{});
-    defer pair.deinit();
-
-    try pair.start();
-    try waitBothUp(&pair, 10 * std.time.ns_per_s);
-
-    const e0 = nodeEntry(&pair.node0, 1).?;
-    const e1 = nodeEntry(&pair.node1, 0).?;
-
-    // `shutdown` counts one report per thread of the shard, so it returns only
-    // because the front and the index both reported, not because of a timer.
-    try std.testing.expectEqual(@as(u16, 1 + 1), pair.node0.total);
-
-    try pair.node0.stopSoft();
-    try pair.node1.stopSoft();
-
-    // Every thread reports on its own account: the index closes every link
-    // before its report (§3.7), and the front neither waits for the index nor
-    // relays its stop.
-    try std.testing.expectEqual(cluster_transport.LinkState.none, entryState(e0));
-    try std.testing.expectEqual(cluster_transport.LinkState.none, entryState(e1));
-    try std.testing.expect(!e0.fd.isHeld() and !e1.fd.isHeld());
-    try std.testing.expect(volatileLoad(?u64, &e0.keepalive_task) == null);
-    try std.testing.expect(volatileLoad(?u64, &e0.recv_task) == null);
-    try std.testing.expect(volatileLoad(?u64, &e1.keepalive_task) == null);
-    try std.testing.expect(volatileLoad(?u64, &e1.recv_task) == null);
-}
-
-test "stage K: hard teardown closes the links immediately and both shards exit" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var pair: ClusterPair = .{};
-    try pair.init(&tmp, .{});
-    defer pair.deinit();
-
-    try pair.start();
-    try waitBothUp(&pair, 10 * std.time.ns_per_s);
-
-    const e0 = nodeEntry(&pair.node0, 1).?;
-    const e1 = nodeEntry(&pair.node1, 0).?;
-
-    // A direct hard demand on every ring of each shard: the real trigger is
-    // the process' escalation, but a session-free skeleton cannot keep a soft
-    // drain open, so the hard branch is driven here exactly as the escalation
-    // drives it, one `MSG_RING` per ring. The front gets its own demand: it
-    // does not wait for its index any more, it reports alongside it.
-    const drain_started = zigring.monotonicNs();
-    for ([_]*HarnessNode{ &pair.node0, &pair.node1 }) |node| {
-        var ring_idx: u16 = 0;
-        while (ring_idx < node.total) : (ring_idx += 1) {
-            try node.ctrl.init_ring.ring.pushMsgRingFd(
-                node.ctrl.rings[ring_idx].ring.fd,
-                messages.ShutdownDemandIdx,
-                messages.HardShutdownMsgResult,
-                .{},
-            );
-        }
+comptime {
+    if (@import("builtin").is_test) {
+        @import("main_test.zig").run(@This());
     }
-
-    // One report per thread of the shard: the front and the index both count.
-    try pair.node0.waitDone(10 * std.time.ns_per_s);
-    try pair.node1.waitDone(10 * std.time.ns_per_s);
-    // "Immediately": one pass, not the soft drain's session wait.
-    try std.testing.expect(zigring.monotonicNs() - drain_started < 2 * std.time.ns_per_s);
-
-    try std.testing.expectEqual(cluster_transport.LinkState.none, entryState(e0));
-    try std.testing.expectEqual(cluster_transport.LinkState.none, entryState(e1));
-    try std.testing.expect(!e0.fd.isHeld() and !e1.fd.isHeld());
-
-    pair.node0.join();
-    pair.node1.join();
 }

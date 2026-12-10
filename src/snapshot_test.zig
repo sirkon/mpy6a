@@ -1,0 +1,1757 @@
+//! Tests for `snapshot.zig`.
+//!
+//! The file under test pulls these in through its include hook, so
+//! `zig build test` reaches them without this file being a test root of its own.
+
+const std = @import("std");
+const zigring = @import("zigring");
+const config = @import("config.zig");
+const resources = @import("resources.zig");
+const res_handle = @import("resources_handle.zig");
+const logging = @import("logging.zig");
+const messages = @import("messages.zig");
+const state = @import("state.zig");
+const wal = @import("wal.zig");
+const cross_task = @import("cross_task.zig");
+
+const file = @import("snapshot.zig");
+const posix = std.posix;
+
+/// Pulls every test in this file into the binary that compiles the file
+/// under test. The argument is that file's container, which is what makes
+/// the coupling explicit on both sides.
+pub fn run(comptime root: type) void {
+    _ = root;
+}
+
+/// Creates (or empties) the WAL file a snapshot would have handed over.
+/// Creation itself is elephant-side (`designs/wal-impl.md` §1.1), so the test
+/// stands in for it.
+pub fn createWalFile(path: [:0]const u8) !posix.fd_t {
+    const fd_raw = std.os.linux.open(path, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .DIRECT = true }, 0o644);
+    const errno = std.os.linux.errno(fd_raw);
+    if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
+    return @intCast(fd_raw);
+}
+
+/// Opens the pair at `host` with the given tag and writes `records` one after
+/// another, creating the WAL file the elephant normally creates.
+pub fn testWriter(
+    ctrl: *resources.Controller,
+    host: u8,
+    tag: u128,
+    records: u32,
+    record_len: usize,
+) !void {
+    const dir = try ctrl.indexDirPath(0);
+    defer ctrl.allocator.free(dir);
+    const path = try wal.walPath(ctrl.allocator, dir, host, 0, tag);
+    defer ctrl.allocator.free(path);
+
+    const created = try createWalFile(path);
+    _ = std.os.linux.close(created);
+
+    const writer = try ctrl.walOpenWrite(host, 0, tag);
+    const data = try ctrl.allocator.alloc(u8, record_len);
+    defer ctrl.allocator.free(data);
+    @memset(data, 0x5a);
+
+    var i: u32 = 0;
+    while (i < records) : (i += 1) {
+        try writer.write(tag + 1 + i, tag + i, data);
+    }
+}
+
+/// Creates the WAL file the elephant would have created and opens its writer:
+/// the window's old side, registered on its pair.
+pub fn openPairWriter(ctrl: *resources.Controller, host: u8, index: u16, tag: u128) !*wal.WalWriteFile {
+    try ctrl.ensureIndexDir(index);
+    const dir = try ctrl.indexDirPath(index);
+    defer ctrl.allocator.free(dir);
+    const path = try wal.walPath(ctrl.allocator, dir, host, index, tag);
+    defer ctrl.allocator.free(path);
+    const fd = try createWalFile(path);
+    _ = std.os.linux.close(fd);
+    return ctrl.walOpenWrite(host, index, tag);
+}
+
+/// The window's new side: the file created the elephant's way, then adopted on
+/// temp ring `k`, chained from the clone state.
+pub fn adoptWindowWriter(
+    ctrl: *resources.Controller,
+    host: u8,
+    index: u16,
+    k: u32,
+    tag: u128,
+    clone_state: u128,
+) !*wal.WalWriteFile {
+    try ctrl.ensureIndexDir(index);
+    const dir = try ctrl.indexDirPath(index);
+    defer ctrl.allocator.free(dir);
+    const path = try wal.walPath(ctrl.allocator, dir, host, index, tag);
+    defer ctrl.allocator.free(path);
+    const fd = try createWalFile(path);
+    return ctrl.walAdoptWrite(host, index, k, clone_state, fd);
+}
+
+/// The bytes of one file, read back whole.
+pub fn readFileBytes(allocator: std.mem.Allocator, path: [:0]const u8) ![]u8 {
+    const fd_raw = std.os.linux.open(path, .{ .ACCMODE = .RDONLY }, 0);
+    const errno = std.os.linux.errno(fd_raw);
+    if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
+    const fd: posix.fd_t = @intCast(fd_raw);
+    defer _ = std.os.linux.close(fd);
+
+    const size = try res_handle.fileSize(fd);
+    const bytes = try allocator.alloc(u8, @intCast(size));
+    errdefer allocator.free(bytes);
+
+    var got: usize = 0;
+    while (got < bytes.len) {
+        const res = std.os.linux.pread(fd, bytes[got..].ptr, bytes.len - got, @intCast(got));
+        const read_errno = std.os.linux.errno(res);
+        if (read_errno != .SUCCESS) return std.posix.unexpectedErrno(read_errno);
+        if (res == 0) break;
+        got += res;
+    }
+    return bytes[0..got];
+}
+
+pub fn writeFileBytes(path: []const u8, bytes: []const u8) !void {
+    const path_z = try std.testing.allocator.dupeSentinel(u8, path, 0);
+    defer std.testing.allocator.free(path_z);
+
+    const fd_raw = std.os.linux.open(path_z, .{
+        .ACCMODE = .RDWR,
+        .CREAT = true,
+        .TRUNC = true,
+    }, 0o644);
+    const errno = std.os.linux.errno(fd_raw);
+    if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
+    const fd: posix.fd_t = @intCast(fd_raw);
+    defer _ = std.os.linux.close(fd);
+
+    var done: usize = 0;
+    while (done < bytes.len) {
+        const res = std.os.linux.write(fd, bytes[done..].ptr, bytes.len - done);
+        const write_errno = std.os.linux.errno(res);
+        if (write_errno != .SUCCESS) return std.posix.unexpectedErrno(write_errno);
+        done += res;
+    }
+}
+
+/// A controller over a throwaway WAL root and a plain file standing in for the
+/// NVDIMM, for the PMEM-shape startup tests.
+pub const StartupPmem = struct {
+    tmp: std.testing.TmpDir,
+    dir: []u8,
+    device: []u8,
+    cfg: config.Config,
+    ctrl: resources.Controller,
+    live: bool = false,
+
+    pub fn init(self: *StartupPmem, hosts: u32) !void {
+        const allocator = std.testing.allocator;
+        self.tmp = std.testing.tmpDir(.{});
+        self.dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{self.tmp.sub_path[0..]});
+        errdefer allocator.free(self.dir);
+        self.device = try std.fmt.allocPrint(allocator, "{s}/pmem0", .{self.dir});
+        errdefer allocator.free(self.device);
+
+        self.cfg = try file.testConfig(self.dir, hosts, 1, .{ .registry_keep = 2 });
+        self.cfg.wal = .{ .pmem = .{
+            .dir = self.dir,
+            .device = self.device,
+            .buffers = 8,
+            .lba = config.kib(1),
+            .hosts = hosts,
+        } };
+
+        const pairs = @as(usize, self.cfg.indexes) * self.cfg.wal.hosts();
+        const areas = pairs + self.cfg.snapshots.slots;
+        const stride = wal.areaStride(self.cfg.wal.buffers(), self.cfg.wal.lba(), std.heap.pageSize());
+        const needed = areas * stride;
+
+        const path = try allocator.dupeSentinel(u8, self.device, 0);
+        defer allocator.free(path);
+        const fd_raw = std.os.linux.open(path, .{ .ACCMODE = .RDWR, .CREAT = true }, 0o644);
+        if (std.os.linux.errno(fd_raw) != .SUCCESS) return error.TestUnexpectedResult;
+        const fd: posix.fd_t = @intCast(fd_raw);
+        defer _ = std.os.linux.close(fd);
+        if (std.os.linux.errno(std.os.linux.ftruncate(fd, @intCast(needed))) != .SUCCESS) {
+            return error.TestUnexpectedResult;
+        }
+
+        try self.openCtrl();
+    }
+
+    fn openCtrl(self: *StartupPmem) !void {
+        try self.ctrl.init(std.testing.allocator, &self.cfg);
+        self.live = true;
+    }
+
+    pub fn reopen(self: *StartupPmem) !void {
+        self.ctrl.deinit();
+        self.live = false;
+        try self.openCtrl();
+    }
+
+    pub fn deinit(self: *StartupPmem) void {
+        if (self.live) self.ctrl.deinit();
+        std.testing.allocator.free(self.dir);
+        std.testing.allocator.free(self.device);
+        self.tmp.cleanup();
+    }
+};
+
+pub fn writeRawFile(path: []const u8, bytes: []const u8) !void {
+    const path_z = try std.testing.allocator.dupeSentinel(u8, path, 0);
+    defer std.testing.allocator.free(path_z);
+
+    const fd_raw = std.os.linux.open(path_z, .{
+        .ACCMODE = .RDWR,
+        .CREAT = true,
+        .TRUNC = true,
+    }, 0o644);
+    const errno = std.os.linux.errno(fd_raw);
+    if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
+    const fd: posix.fd_t = @intCast(fd_raw);
+    defer _ = std.os.linux.close(fd);
+    try res_handle.writeAll(fd, bytes);
+}
+
+pub fn readRawFile(path: []const u8) ![]u8 {
+    const path_z = try std.testing.allocator.dupeSentinel(u8, path, 0);
+    defer std.testing.allocator.free(path_z);
+
+    const fd_raw = std.os.linux.open(path_z, .{ .ACCMODE = .RDONLY }, 0);
+    const errno = std.os.linux.errno(fd_raw);
+    if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
+    const fd: posix.fd_t = @intCast(fd_raw);
+    defer _ = std.os.linux.close(fd);
+
+    const size = try res_handle.fileSize(fd);
+    const bytes = try std.testing.allocator.alloc(u8, @intCast(size));
+    errdefer std.testing.allocator.free(bytes);
+
+    var got: usize = 0;
+    while (got < bytes.len) {
+        const at: posix.off_t = @intCast(got);
+        const res = std.os.linux.pread(fd, bytes[got..].ptr, bytes.len - got, at);
+        const read_errno = std.os.linux.errno(res);
+        if (read_errno != .SUCCESS) return std.posix.unexpectedErrno(read_errno);
+        if (res == 0) return error.EndOfStream;
+        got += res;
+    }
+    return bytes;
+}
+
+pub fn pathExists(path: [:0]const u8) bool {
+    const fd_raw = std.os.linux.open(path, .{ .ACCMODE = .RDONLY }, 0);
+    const errno = std.os.linux.errno(fd_raw);
+    if (errno != .SUCCESS) return false;
+    _ = std.os.linux.close(@intCast(fd_raw));
+    return true;
+}
+
+pub fn openRaw(path: [:0]const u8, flags: std.os.linux.O) !posix.fd_t {
+    const fd_raw = std.os.linux.open(path, flags, 0);
+    const errno = std.os.linux.errno(fd_raw);
+    if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
+    return @intCast(fd_raw);
+}
+
+test "the tick pass ends on each skip guard" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = try file.testConfig(dir, 1, 0, .{ .size_barrier = config.mib(1), .interval = config.seconds(1), .slots = 2, .registry_keep = 8 });
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+    try ctrl.initRing(1, 1);
+    defer ctrl.rings[1].deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer file.dropTestLogger(&ctrl, logger);
+
+    try ctrl.ensureIndexDir(0);
+    try testWriter(&ctrl, 0, 0x300, 1, 100);
+
+    var sets = [_]state.IndexState{undefined};
+    try ctrl.initIndexState(&sets[0]);
+    defer ctrl.deinitIndexState(&sets[0]);
+    sets[0].state = 0x301;
+
+    const host = file.testHost(&ctrl, 1, logger, &sets);
+    var st: file.State = .{};
+    const slots_full = ctrl.snapshot_slots.freeCount();
+
+    // A stopped thread's files do not grow.
+    st.serve = .stopped;
+    st.tickPass(host);
+    try testing.expectEqual(@as(u32, 1), st.ticks);
+    try testing.expectEqual(slots_full, ctrl.snapshot_slots.freeCount());
+    try testing.expect(st.procedure == null);
+
+    // A frozen window denies the tick just the same.
+    st.serve = .frozen;
+    st.tickPass(host);
+    try testing.expectEqual(@as(u32, 2), st.ticks);
+    try testing.expectEqual(slots_full, ctrl.snapshot_slots.freeCount());
+    try testing.expect(st.procedure == null);
+
+    // One procedure per index: its own flag ends the pass.
+    var job: resources.SnapshotJob = undefined;
+    st.serve = .serving;
+    st.procedure = &job;
+    st.tickPass(host);
+    try testing.expectEqual(@as(u32, 3), st.ticks);
+    try testing.expectEqual(slots_full, ctrl.snapshot_slots.freeCount());
+    try testing.expect(st.procedure == &job);
+
+    // A pending push ends the pass too; the tick never queues.
+    st.procedure = null;
+    st.pending_push = .{ .slot_idx = 0, .target_ring_idx = 2 };
+    st.tickPass(host);
+    try testing.expectEqual(@as(u32, 4), st.ticks);
+    try testing.expectEqual(slots_full, ctrl.snapshot_slots.freeCount());
+    try testing.expect(st.procedure == null);
+    st.pending_push = null;
+}
+
+test "the tick picks the largest pair and dispatches the create" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = try file.testConfig(dir, 2, 1, .{ .size_barrier = config.mib(1), .interval = config.seconds(1), .slots = 2, .registry_keep = 8 });
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+    try ctrl.initRing(1, 1);
+    defer ctrl.rings[1].deinit();
+    // The elephant's ring: the dispatch lands there.
+    try ctrl.initRing(2, 1);
+    defer ctrl.rings[2].deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer file.dropTestLogger(&ctrl, logger);
+
+    try ctrl.ensureIndexDir(0);
+    try testWriter(&ctrl, 0, 0x300, 1, 100);
+    try testWriter(&ctrl, 1, 0x400, 1300, 1000);
+
+    var sets = [_]state.IndexState{ undefined, undefined };
+    for (&sets) |*st| try ctrl.initIndexState(st);
+    defer for (&sets) |*st| ctrl.deinitIndexState(st);
+    sets[0].state = 0x301;
+    sets[1].state = 0x402;
+
+    const host = file.testHost(&ctrl, 1, logger, &sets);
+    var st: file.State = .{};
+    st.tickPass(host);
+
+    const job = st.procedure orelse return error.SnapshotNotStarted;
+    defer {
+        ctrl.snapshot_slots.at(job.k).* = .{ .status = .idle, .job = 0 };
+        ctrl.snapshot_slots.release(job.k);
+        ctrl.releaseSnapshotJob(job);
+        st.procedure = null;
+    }
+
+    // Host 1 wrote more, so it wins; the tag is its state at the tick.
+    try testing.expectEqual(@as(u8, 1), job.host_idx);
+    try testing.expectEqual(@as(u128, 0x402), job.tag);
+    try testing.expectEqual(@as(u32, 0), job.k);
+    try testing.expectEqual(@as(u16, 1), job.ring_idx);
+
+    // The create request rides an ordinary cross-task slot into the elephant's
+    // ring, carrying the job handle.
+    const cqe = file.cqeBefore(&ctrl.rings[2].ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
+        return error.SnapshotDispatchTimeout;
+    try testing.expectEqual(messages.CrossTaskMessageIdx, cqe.taskIdx());
+    const slot_idx: u32 = @intCast(cqe.res);
+    try testing.expectEqual(@intFromPtr(job), ctrl.cross_slots.at(slot_idx).SnapshotCreate.job);
+    ctrl.cross_slots.release(slot_idx);
+}
+
+test "an exhausted snapshot pool ends the tick quietly" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = try file.testConfig(dir, 1, 0, .{ .size_barrier = config.mib(1), .interval = config.seconds(1), .slots = 1, .registry_keep = 8 });
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+    try ctrl.initRing(1, 1);
+    defer ctrl.rings[1].deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer file.dropTestLogger(&ctrl, logger);
+
+    try ctrl.ensureIndexDir(0);
+    try testWriter(&ctrl, 0, 0x300, 1300, 1000);
+
+    var sets = [_]state.IndexState{undefined};
+    try ctrl.initIndexState(&sets[0]);
+    defer ctrl.deinitIndexState(&sets[0]);
+    sets[0].state = 0x301;
+
+    const host = file.testHost(&ctrl, 1, logger, &sets);
+    var st: file.State = .{};
+
+    // Rung 0: the process-wide limit is the design working, not a failure.
+    const held = try ctrl.snapshot_slots.acquire();
+    defer ctrl.snapshot_slots.release(held);
+
+    st.tickPass(host);
+
+    try testing.expectEqual(@as(usize, 0), ctrl.snapshot_slots.freeCount());
+    try testing.expect(st.procedure == null);
+}
+
+test "a refused dispatch parks in the pending op and the retry lands it" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = try file.testConfig(dir, 1, 1, .{});
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+    try ctrl.initRing(1, 1);
+    defer ctrl.rings[1].deinit();
+    try ctrl.initRing(2, 1);
+    defer ctrl.rings[2].deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer file.dropTestLogger(&ctrl, logger);
+
+    const host = file.testHost(&ctrl, 1, logger, &.{});
+    var st: file.State = .{};
+    const cross_full = ctrl.cross_slots.freeCount();
+    const fake_job: usize = 0x5a5a;
+
+    // A refused push is a race with the kernel's SQPOLL thread: the producer
+    // outruns it in a tight run, but the poller may drain an entry before the
+    // dispatch. Retry the run until the dispatch observes the full queue, and
+    // consume the messages of the attempts that won the race.
+    const spec = std.os.linux.kernel_timespec{ .sec = 0, .nsec = 0 };
+    var parked = false;
+    var attempt: u32 = 0;
+    while (!parked and attempt < 2048) : (attempt += 1) {
+        const base: u32 = @truncate(attempt *% cfg.queue_depth);
+        var i: u32 = 0;
+        var sq_full = false;
+        while (i < 4 * cfg.queue_depth) : (i += 1) {
+            ctrl.rings[1].ring.pushTimeout(base +% i, &spec, .{}) catch |err| {
+                if (err != error.RingFull) return err;
+                sq_full = true;
+                break;
+            };
+        }
+        try testing.expect(sq_full);
+
+        st.dispatch(host, .{ .SnapshotCreate = .{ .job = fake_job } }, 2);
+        if (st.pending_push != null) {
+            parked = true;
+            break;
+        }
+
+        // The push won: consume its message and slot before trying again.
+        const sent = file.cqeBefore(&ctrl.rings[2].ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
+            return error.SnapshotDispatchTimeout;
+        try testing.expectEqual(messages.CrossTaskMessageIdx, sent.taskIdx());
+        ctrl.cross_slots.release(@intCast(sent.res));
+        while (ctrl.rings[1].ring.popCQE()) |_| {}
+    }
+    try testing.expect(parked);
+
+    // The push was refused: the slot stayed acquired with its payload written,
+    // and the op waits for the next pass.
+    try testing.expectEqual(cross_full - 1, ctrl.cross_slots.freeCount());
+
+    // The loop is not parked: draining the completed timeouts frees the SQ and
+    // the next pass retries the same slot.
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    while (st.pending_push != null) {
+        if (zigring.monotonicNs() >= deadline) return error.PendingPushTimeout;
+        while (ctrl.rings[1].ring.popCQE()) |_| {}
+        st.retryPending(host);
+        std.atomic.spinLoopHint();
+    }
+    try testing.expectEqual(cross_full - 1, ctrl.cross_slots.freeCount());
+
+    const cqe = file.cqeBefore(&ctrl.rings[2].ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
+        return error.SnapshotDispatchTimeout;
+    try testing.expectEqual(messages.CrossTaskMessageIdx, cqe.taskIdx());
+    const slot_idx: u32 = @intCast(cqe.res);
+    try testing.expectEqual(fake_job, ctrl.cross_slots.at(slot_idx).SnapshotCreate.job);
+    ctrl.cross_slots.release(slot_idx);
+}
+
+test "unwind A clears a published mark, rolls the slot back and dispatches cleanup" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = try file.testConfig(dir, 1, 1, .{ .slots = 2 });
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+    try ctrl.initRing(1, 1);
+    defer ctrl.rings[1].deinit();
+    try ctrl.initRing(2, 1);
+    defer ctrl.rings[2].deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer file.dropTestLogger(&ctrl, logger);
+
+    var sets = [_]state.IndexState{undefined};
+    try ctrl.initIndexState(&sets[0]);
+    defer ctrl.deinitIndexState(&sets[0]);
+
+    _ = try openPairWriter(&ctrl, 0, 0, 0x100);
+
+    const k = try ctrl.snapshot_slots.acquire();
+    const job = try ctrl.mintSnapshotJob(0, 0, 0x100, k, 1);
+    defer file.dropTestJob(&ctrl, job);
+    ctrl.snapshot_slots.at(k).* = .{ .status = .in_flight, .job = @intFromPtr(job) };
+
+    const host = file.testHost(&ctrl, 1, logger, &sets);
+    var st: file.State = .{};
+    st.procedure = job;
+
+    try ctrl.publishAdoptionMark(0, 0, k, 0x100);
+    try testing.expectEqual(@as(u8, 1), file.pairControlLine(&ctrl).snapshot_in_progress);
+
+    st.unwindA(host, job, .{ .mark_published = true, .writer_built = null });
+
+    // The line is clear again: the old pair is the one serving.
+    const line = file.pairControlLine(&ctrl);
+    try testing.expectEqual(@as(u8, 0), line.snapshot_in_progress);
+    try testing.expectEqual(@as(u16, 0), line.new_wal_buffer_idx);
+    try testing.expectEqual(@as(u128, 0), line.target_state);
+
+    // The slot rolls back and the procedure's phase names its dispatch.
+    try testing.expectEqual(cross_task.SnapshotSlotStatus.rollback, ctrl.snapshot_slots.at(job.k).status);
+    try testing.expectEqual(resources.SnapshotPhase.cleanup_sent, job.phase);
+
+    // The flag stays until the terminal `SnapshotDone` (§4).
+    try testing.expectEqual(job, st.procedure.?);
+
+    const cqe = file.cqeBefore(&ctrl.rings[2].ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
+        return error.SnapshotDispatchTimeout;
+    try testing.expectEqual(messages.CrossTaskMessageIdx, cqe.taskIdx());
+    const slot_idx: u32 = @intCast(cqe.res);
+    try testing.expectEqual(@intFromPtr(job), ctrl.cross_slots.at(slot_idx).SnapshotCleanup.job);
+    ctrl.cross_slots.release(slot_idx);
+}
+
+test "the handler pass marks, clones, adopts, composites and re-dispatches the dump" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = try file.testConfig(dir, 1, 1, .{ .slots = 2, .size_barrier = config.mib(1), .interval = config.seconds(1), .registry_keep = 8 });
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+    try ctrl.initRing(1, 1);
+    defer ctrl.rings[1].deinit();
+    try ctrl.initRing(2, 1);
+    defer ctrl.rings[2].deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer file.dropTestLogger(&ctrl, logger);
+
+    var sets = [_]state.IndexState{undefined};
+    try ctrl.initIndexState(&sets[0]);
+    defer ctrl.deinitIndexState(&sets[0]);
+
+    // The pair has history: its writer chains from the file's tag, with records
+    // that end on a buffer boundary so the window's own flush is the one that
+    // reaches the file.
+    try ctrl.ensureIndexDir(0);
+    try testWriter(&ctrl, 0, 0x100, 1100, 1006);
+    sets[0].state = 0x101;
+
+    const host = file.testHost(&ctrl, 1, logger, &sets);
+    var st: file.State = .{};
+    st.onTick(host);
+
+    const job = st.procedure orelse return error.SnapshotNotStarted;
+    defer {
+        if (st.window != null) file.dropWindow(&ctrl, &st);
+        file.dropTestJob(&ctrl, job);
+        st.procedure = null;
+    }
+    try testing.expectEqual(@as(u128, 0x101), job.tag);
+
+    // The elephant's create task, and F1's stand-in: create the file and hand
+    // its descriptor back.
+    const create_cqe = file.cqeBefore(&ctrl.rings[2].ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
+        return error.SnapshotDispatchTimeout;
+    const create_slot: u32 = @intCast(create_cqe.res);
+    try testing.expectEqual(@intFromPtr(job), ctrl.cross_slots.at(create_slot).SnapshotCreate.job);
+    ctrl.cross_slots.release(create_slot);
+    const fd = try createWalFile(job.wal_path);
+
+    // The pair kept serving between the tick and the reply: Y is ahead of X.
+    sets[0].state = 0x102;
+    _ = try ctrl.applyIndexOp(&sets[0], .{ .create = .{ .compensator = "marker", .payload = "served" } });
+    try testing.expectEqual(@as(u128, 0x102), sets[0].state);
+
+    st.onReply(host, .{ .SnapshotFd = .{ .fd = fd } });
+
+    // The mark carries (1, k, X) on the pair's control line.
+    const line = file.pairControlLine(&ctrl);
+    try testing.expectEqual(@as(u8, 1), line.snapshot_in_progress);
+    try testing.expectEqual(@as(u16, @intCast(job.k)), line.new_wal_buffer_idx);
+    try testing.expectEqual(@as(u128, 0x101), line.target_state);
+
+    // The clone is a deep copy taken at the pair's state; the adopt chained the
+    // new writer from Y and put it on temp ring k.
+    try testing.expectEqual(@as(u128, 0x102), job.clone.state);
+    try testing.expectEqual(@as(u128, 0x102), job.clone.sessions.get(0x102).?.id);
+    try testing.expect(!job.fd.isHeld());
+
+    const window = &st.window.?;
+    try testing.expectEqual(@as(u128, 0x102), window.new.head);
+    try testing.expectEqual(ctrl.wal_writers[0].?, window.old);
+    // Both sides flush through the thread's ring, so the assertion below reads
+    // what the composite's flushes actually committed.
+    window.old.attachStream(&ctrl.rings[1].sqstream, &ctrl.rings[1].slots);
+    const temp_start = wal.tempAreaIdx(job.k, ctrl.wal_pairs) * ctrl.wal_area_stride;
+    const temp = wal.Area.init(
+        ctrl.wal_battery.?[temp_start..][0..ctrl.wal_area_stride],
+        cfg.wal.buffers(),
+        cfg.wal.lba(),
+    );
+    try testing.expectEqual(@intFromPtr(temp.data.ptr), @intFromPtr(window.new.data.ptr));
+    try testing.expectEqual(@intFromPtr(temp.headers.ptr), @intFromPtr(window.new.headers.ptr));
+
+    // A write through the composite lands on both sides, new first.
+    var op: [1006]u8 = undefined;
+    for (&op, 0..) |*byte, i| byte.* = @truncate(i *% 17 +% 3);
+    try window.write(0x103, &op);
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    while (!window.quiet()) {
+        if (zigring.monotonicNs() >= deadline) return error.SnapshotFlushTimeout;
+        if (ctrl.rings[1].ring.popCQE()) |cqe| {
+            file.stepWindowCQE(&ctrl, host, &st, cqe);
+        } else {
+            std.atomic.spinLoopHint();
+        }
+    }
+    try testing.expectEqual(@as(u128, 0x103), window.new.head);
+    try testing.expectEqual(@as(u128, 0x103), window.old.head);
+
+    const old_dir = try ctrl.indexDirPath(0);
+    defer testing.allocator.free(old_dir);
+    const old_path = try wal.walPath(testing.allocator, old_dir, 0, 0, 0x100);
+    defer testing.allocator.free(old_path);
+    const old_bytes = try readFileBytes(testing.allocator, old_path);
+    defer testing.allocator.free(old_bytes);
+    const new_bytes = try readFileBytes(testing.allocator, job.wal_path);
+    defer testing.allocator.free(new_bytes);
+    try testing.expect(std.mem.indexOf(u8, old_bytes, &op) != null);
+    try testing.expect(std.mem.indexOf(u8, new_bytes, &op) != null);
+
+    // The dump is re-dispatched, cursor pick 2.
+    try testing.expectEqual(resources.SnapshotPhase.dump_sent, job.phase);
+    const dump_cqe = file.cqeBefore(&ctrl.rings[2].ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
+        return error.SnapshotDispatchTimeout;
+    const dump_slot: u32 = @intCast(dump_cqe.res);
+    try testing.expectEqual(@intFromPtr(job), ctrl.cross_slots.at(dump_slot).SnapshotDump.job);
+    ctrl.cross_slots.release(dump_slot);
+}
+
+test "a clone allocation failure unwinds A, clears the mark and dispatches cleanup" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = try file.testConfig(dir, 1, 1, .{ .slots = 2, .size_barrier = config.mib(1), .interval = config.seconds(1), .registry_keep = 8 });
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+    try ctrl.initRing(1, 1);
+    defer ctrl.rings[1].deinit();
+    try ctrl.initRing(2, 1);
+    defer ctrl.rings[2].deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer file.dropTestLogger(&ctrl, logger);
+
+    var sets = [_]state.IndexState{undefined};
+    try ctrl.initIndexState(&sets[0]);
+    defer ctrl.deinitIndexState(&sets[0]);
+
+    try ctrl.ensureIndexDir(0);
+    try testWriter(&ctrl, 0, 0x100, 1300, 1000);
+    sets[0].state = 0x101;
+
+    const host = file.testHost(&ctrl, 1, logger, &sets);
+    var st: file.State = .{};
+    st.onTick(host);
+
+    const job = st.procedure orelse return error.SnapshotNotStarted;
+    defer {
+        if (st.window != null) file.dropWindow(&ctrl, &st);
+        file.dropTestJob(&ctrl, job);
+        st.procedure = null;
+    }
+
+    const create_cqe = file.cqeBefore(&ctrl.rings[2].ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
+        return error.SnapshotDispatchTimeout;
+    ctrl.cross_slots.release(@intCast(create_cqe.res));
+    const fd = try createWalFile(job.wal_path);
+
+    // A served session makes the clone allocate; the poisoned arena refuses it.
+    sets[0].state = 0x102;
+    _ = try ctrl.applyIndexOp(&sets[0], .{ .create = .{ .compensator = "marker", .payload = "served" } });
+    job.arena.deinit();
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    job.arena = std.heap.ArenaAllocator.init(failing.allocator());
+
+    st.onReply(host, .{ .SnapshotFd = .{ .fd = fd } });
+
+    // Rung 3: the mark was published and is cleared again, the descriptor
+    // stays with the job for the cleanup elephant, and no window opens.
+    const line = file.pairControlLine(&ctrl);
+    try testing.expectEqual(@as(u8, 0), line.snapshot_in_progress);
+    try testing.expect(st.window == null);
+    try testing.expectEqual(fd, res_handle.borrow(&job.fd));
+    try testing.expectEqual(cross_task.SnapshotSlotStatus.rollback, ctrl.snapshot_slots.at(job.k).status);
+    try testing.expectEqual(resources.SnapshotPhase.cleanup_sent, job.phase);
+
+    const cleanup_cqe = file.cqeBefore(&ctrl.rings[2].ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
+        return error.SnapshotDispatchTimeout;
+    const cleanup_slot: u32 = @intCast(cleanup_cqe.res);
+    try testing.expectEqual(@intFromPtr(job), ctrl.cross_slots.at(cleanup_slot).SnapshotCleanup.job);
+    ctrl.cross_slots.release(cleanup_slot);
+}
+
+test "an adopt allocation failure unwinds A and the descriptor is already closed" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    // The controller's own allocator is the poisoned one: the adopt's writer
+    // object is its next allocation.
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{});
+    var cfg = try file.testConfig(dir, 1, 1, .{ .slots = 2, .size_barrier = config.mib(1), .interval = config.seconds(1), .registry_keep = 8 });
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(failing.allocator(), &cfg);
+    defer ctrl.deinit();
+    try ctrl.initRing(1, 1);
+    defer ctrl.rings[1].deinit();
+    try ctrl.initRing(2, 1);
+    defer ctrl.rings[2].deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer file.dropTestLogger(&ctrl, logger);
+
+    var sets = [_]state.IndexState{undefined};
+    try ctrl.initIndexState(&sets[0]);
+    defer ctrl.deinitIndexState(&sets[0]);
+
+    try ctrl.ensureIndexDir(0);
+    try testWriter(&ctrl, 0, 0x100, 1100, 1006);
+    sets[0].state = 0x101;
+
+    const host = file.testHost(&ctrl, 1, logger, &sets);
+    var st: file.State = .{};
+    st.onTick(host);
+
+    const job = st.procedure orelse return error.SnapshotNotStarted;
+    defer {
+        if (st.window != null) file.dropWindow(&ctrl, &st);
+        file.dropTestJob(&ctrl, job);
+        st.procedure = null;
+    }
+
+    const create_cqe = file.cqeBefore(&ctrl.rings[2].ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
+        return error.SnapshotDispatchTimeout;
+    ctrl.cross_slots.release(@intCast(create_cqe.res));
+    const fd = try createWalFile(job.wal_path);
+
+    // The clone of an empty data set allocates nothing; the adopt's writer
+    // object is the next allocation and the one refused.
+    failing.fail_index = failing.alloc_index;
+    st.onReply(host, .{ .SnapshotFd = .{ .fd = fd } });
+    failing.fail_index = std.math.maxInt(usize);
+
+    // Rung 4: no window opened, the mark is cleared, and the descriptor the
+    // adopt closed is not left in the job for a second close.
+    try testing.expect(st.window == null);
+    try testing.expect(!job.fd.isHeld());
+    try testing.expectEqual(std.os.linux.E.BADF, std.os.linux.errno(
+        std.os.linux.fcntl(fd, std.os.linux.F.GETFD, 0),
+    ));
+    try testing.expectEqual(@as(u8, 0), file.pairControlLine(&ctrl).snapshot_in_progress);
+    try testing.expectEqual(cross_task.SnapshotSlotStatus.rollback, ctrl.snapshot_slots.at(job.k).status);
+    try testing.expectEqual(resources.SnapshotPhase.cleanup_sent, job.phase);
+
+    const cleanup_cqe = file.cqeBefore(&ctrl.rings[2].ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
+        return error.SnapshotDispatchTimeout;
+    const cleanup_slot: u32 = @intCast(cleanup_cqe.res);
+    try testing.expectEqual(@intFromPtr(job), ctrl.cross_slots.at(cleanup_slot).SnapshotCleanup.job);
+    ctrl.cross_slots.release(cleanup_slot);
+}
+
+test "a composite event completes only when both sides' flushes cover it" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = try file.testConfig(dir, 1, 1, .{});
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+
+    // The pair has history: the old writer chains from the file's tag.
+    const old = try openPairWriter(&ctrl, 0, 0, 0x100);
+
+    // The window's writer runs on temp ring 0, chained from the clone state Y.
+    const k = try ctrl.snapshot_slots.acquire();
+    const new = try adoptWindowWriter(&ctrl, 0, 0, k, 0x101, 0x100);
+    defer {
+        ctrl.closeWalWrite(null, new);
+        ctrl.snapshot_slots.release(k);
+    }
+
+    file.HoldFlush.install(old);
+    file.HoldFlush.install(new);
+
+    var composite = file.CompositeWriter{
+        .new = new,
+        .old = old,
+        .allocator = std.testing.allocator,
+    };
+    defer composite.pending.deinit(std.testing.allocator);
+
+    // 1006 op bytes frame to exactly one 1 KiB buffer on both sides.
+    var op: [1006]u8 = undefined;
+    for (&op, 0..) |*byte, i| byte.* = @truncate(i *% 31 +% 1);
+
+    try composite.write(0x101, &op);
+    try testing.expectEqual(@as(usize, 1), composite.pending.items.len);
+    try testing.expect(old.flush_in_flight and new.flush_in_flight);
+    try testing.expect(!composite.quiet());
+
+    // Old-side coverage alone completes nothing: the event must be durable in
+    // both files or either crash outcome loses it.
+    old.flushResult(.{ .user_data = 0, .res = 1024, .flags = 0 });
+    const old_only = composite.noteFlush(old);
+    try testing.expectEqual(@as(usize, 0), old_only.count);
+    try testing.expect(old_only.last_end == null);
+    try testing.expectEqual(@as(usize, 1), composite.pending.items.len);
+
+    // The new side's flush lands on the same buffer: now it is complete.
+    new.flushResult(.{ .user_data = 0, .res = 1024, .flags = 0 });
+    const both = composite.noteFlush(new);
+    try testing.expectEqual(@as(usize, 1), both.count);
+    try testing.expectEqual(@as(u64, 1024), both.last_end.?);
+    try testing.expectEqual(@as(usize, 0), composite.pending.items.len);
+    try testing.expect(composite.quiet());
+
+    // A mid-buffer tail event has no flush of its own; it completes when the
+    // buffer it ends in fills and both sides flush it.
+    var tail: [100]u8 = undefined;
+    @memset(&tail, 0x5a);
+    try composite.write(0x102, &tail);
+    try testing.expectEqual(@as(usize, 1), composite.pending.items.len);
+    try testing.expect(composite.quiet());
+
+    // 889 op bytes frame to 907: 117 + 907 fills the open buffer exactly.
+    var filler: [889]u8 = undefined;
+    @memset(&filler, 0xa5);
+    try composite.write(0x103, &filler);
+    try testing.expectEqual(@as(usize, 2), composite.pending.items.len);
+    try testing.expect(old.flush_in_flight and new.flush_in_flight);
+
+    // New-side coverage alone still completes nothing.
+    new.flushResult(.{ .user_data = 0, .res = 1024, .flags = 0 });
+    const new_only = composite.noteFlush(new);
+    try testing.expectEqual(@as(usize, 0), new_only.count);
+
+    // The old side's covering flush completes both, in write order; the last
+    // completed event's pair-side end is the filler's.
+    old.flushResult(.{ .user_data = 0, .res = 1024, .flags = 0 });
+    const rest = composite.noteFlush(old);
+    try testing.expectEqual(@as(usize, 2), rest.count);
+    try testing.expectEqual(@as(u64, 2048), rest.last_end.?);
+    try testing.expectEqual(@as(usize, 0), composite.pending.items.len);
+    try testing.expect(composite.quiet());
+}
+
+test "unwind B reverts to the old writer, closes the new one and dispatches cleanup" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = try file.testConfig(dir, 1, 1, .{ .slots = 2 });
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+    try ctrl.initRing(1, 1);
+    defer ctrl.rings[1].deinit();
+    try ctrl.initRing(2, 1);
+    defer ctrl.rings[2].deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer file.dropTestLogger(&ctrl, logger);
+
+    var sets = [_]state.IndexState{undefined};
+    try ctrl.initIndexState(&sets[0]);
+    defer ctrl.deinitIndexState(&sets[0]);
+
+    const old = try openPairWriter(&ctrl, 0, 0, 0x100);
+    const k = try ctrl.snapshot_slots.acquire();
+    const new = try adoptWindowWriter(&ctrl, 0, 0, k, 0x100, 0x100);
+    const new_fd = res_handle.borrow(&new.fd);
+
+    const job = try ctrl.mintSnapshotJob(0, 0, 0x100, k, 1);
+    defer file.dropTestJob(&ctrl, job);
+    ctrl.snapshot_slots.at(k).* = .{ .status = .in_flight, .job = @intFromPtr(job) };
+
+    const host = file.testHost(&ctrl, 1, logger, &sets);
+    var st: file.State = .{};
+    st.procedure = job;
+    st.window = .{ .new = new, .old = old, .allocator = ctrl.allocator };
+    try ctrl.publishAdoptionMark(0, 0, k, 0x100);
+
+    st.onReply(host, .{ .SnapshotDumpFailed = .{} });
+    file.drainToQuiet(&ctrl, host, &st);
+
+    // The pair serves through the old writer again: no window, and a write
+    // lands on the old side only.
+    try testing.expect(st.window == null);
+    try testing.expectEqual(old, ctrl.wal_writers[0].?);
+    var op: [494]u8 = undefined;
+    @memset(&op, 0x11);
+    try old.write(0x101, 0x100, &op);
+    try testing.expectEqual(@as(u128, 0x101), old.head);
+
+    // The new writer is closed and gone; its descriptor went back through the
+    // sentinel, so the job holds nothing.
+    try testing.expectEqual(std.os.linux.E.BADF, std.os.linux.errno(
+        std.os.linux.fcntl(new_fd, std.os.linux.F.GETFD, 0),
+    ));
+    try testing.expect(!job.fd.isHeld());
+
+    const line = file.pairControlLine(&ctrl);
+    try testing.expectEqual(@as(u8, 0), line.snapshot_in_progress);
+    try testing.expectEqual(cross_task.SnapshotSlotStatus.rollback, ctrl.snapshot_slots.at(k).status);
+    try testing.expectEqual(resources.SnapshotPhase.cleanup_sent, job.phase);
+
+    const cqe = file.cqeBefore(&ctrl.rings[2].ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
+        return error.SnapshotDispatchTimeout;
+    try testing.expectEqual(messages.CrossTaskMessageIdx, cqe.taskIdx());
+    const slot_idx: u32 = @intCast(cqe.res);
+    try testing.expectEqual(@intFromPtr(job), ctrl.cross_slots.at(slot_idx).SnapshotCleanup.job);
+    ctrl.cross_slots.release(slot_idx);
+}
+
+test "an old-side flush fault freezes the front and a new-side fault stops it" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = try file.testConfig(dir, 1, 1, .{ .slots = 2 });
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+    try ctrl.initRing(1, 1);
+    defer ctrl.rings[1].deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer file.dropTestLogger(&ctrl, logger);
+
+    var sets = [_]state.IndexState{undefined};
+    try ctrl.initIndexState(&sets[0]);
+    defer ctrl.deinitIndexState(&sets[0]);
+
+    const old = try openPairWriter(&ctrl, 0, 0, 0x100);
+    const k = try ctrl.snapshot_slots.acquire();
+    const new = try adoptWindowWriter(&ctrl, 0, 0, k, 0x100, 0x100);
+
+    const host = file.testHost(&ctrl, 1, logger, &sets);
+    var st: file.State = .{};
+    st.window = .{ .new = new, .old = old, .allocator = ctrl.allocator };
+    defer {
+        file.dropWindow(&ctrl, &st);
+        ctrl.snapshot_slots.release(k);
+    }
+
+    // Rung: an old-side flush fault mid-window freezes; the front guard is the
+    // state itself, and the control plane keeps flowing regardless (§5).
+    old.faulted = true;
+    st.onWriterFault(host, old);
+    try testing.expectEqual(file.Serve.frozen, st.serve);
+    try testing.expect(st.serve != .serving);
+
+    // A new-side fault is the ordinary terminal stop.
+    new.faulted = true;
+    st.onWriterFault(host, new);
+    try testing.expectEqual(file.Serve.stopped, st.serve);
+}
+
+test "the gate drops when the WAL stops" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = try file.testConfig(dir, 1, 1, .{ .slots = 2 });
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+    try ctrl.initRing(1, 1);
+    defer ctrl.rings[1].deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer file.dropTestLogger(&ctrl, logger);
+
+    var sets = [_]state.IndexState{undefined};
+    try ctrl.initIndexState(&sets[0]);
+    defer ctrl.deinitIndexState(&sets[0]);
+
+    const host = file.testHost(&ctrl, 1, logger, &sets);
+
+    // The read fault: the index stops, and the front stops routing here.
+    ctrl.setAccepting(0, true);
+    var st: file.State = .{};
+    st.onReadFault(host);
+    try testing.expectEqual(file.Serve.stopped, st.serve);
+    try testing.expect(!ctrl.accepts(0));
+
+    // The flush fault outside a window: the same terminal stop, the same
+    // closed gate.
+    ctrl.setAccepting(0, true);
+    st = .{};
+    const writer = try openPairWriter(&ctrl, 0, 0, 0x100);
+    writer.faulted = true;
+    st.onWriterFault(host, writer);
+    try testing.expectEqual(file.Serve.stopped, st.serve);
+    try testing.expect(!ctrl.accepts(0));
+}
+
+test "the gate stays closed after revival" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = try file.testConfig(dir, 1, 1, .{ .slots = 2 });
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+    try ctrl.initRing(1, 1);
+    defer ctrl.rings[1].deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer file.dropTestLogger(&ctrl, logger);
+
+    var sets = [_]state.IndexState{undefined};
+    try ctrl.initIndexState(&sets[0]);
+    defer ctrl.deinitIndexState(&sets[0]);
+
+    const old = try openPairWriter(&ctrl, 0, 0, 0x100);
+    const k = try ctrl.snapshot_slots.acquire();
+    const new = try adoptWindowWriter(&ctrl, 0, 0, k, 0x100, 0x100);
+
+    const host = file.testHost(&ctrl, 1, logger, &sets);
+    var st: file.State = .{};
+    st.window = .{ .new = new, .old = old, .allocator = ctrl.allocator };
+    defer {
+        file.dropWindow(&ctrl, &st);
+        ctrl.snapshot_slots.release(k);
+    }
+
+    // The old side freezes the front, and the gate drops with it.
+    ctrl.setAccepting(0, true);
+    old.faulted = true;
+    st.onWriterFault(host, old);
+    try testing.expectEqual(file.Serve.frozen, st.serve);
+    try testing.expect(!ctrl.accepts(0));
+
+    // The swap retires the faulted old side, so the pair serves again. The
+    // gate does not reopen: a revived index drains the sessions it has and
+    // takes no new connection until the restart (§6).
+    st.revive(host);
+    try testing.expectEqual(file.Serve.serving, st.serve);
+    try testing.expect(!ctrl.accepts(0));
+}
+
+test "the window's old side hitting capacity freezes the front" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = try file.testConfig(dir, 1, 1, .{ .slots = 2 });
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+    try ctrl.initRing(1, 1);
+    defer ctrl.rings[1].deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer file.dropTestLogger(&ctrl, logger);
+
+    var sets = [_]state.IndexState{undefined};
+    try ctrl.initIndexState(&sets[0]);
+    defer ctrl.deinitIndexState(&sets[0]);
+
+    // Fill the old pair up to its one-free-buffer floor: held completions keep
+    // the ring the file's.
+    const old = try openPairWriter(&ctrl, 0, 0, 0x100);
+    file.HoldFlush.install(old);
+    var op: [1006]u8 = undefined;
+    @memset(&op, 0x33);
+    var pair_state: u128 = 0x100;
+    var written: u32 = 0;
+    while (written < cfg.wal.buffers() - 1) : (written += 1) {
+        try old.write(pair_state + 1, pair_state, &op);
+        pair_state += 1;
+    }
+    try testing.expectError(error.WalFull, old.write(pair_state + 1, pair_state, &op));
+
+    // The new side is empty, so the same event is accepted there first and
+    // refused by the old side: exactly "cannot serve into the fallback".
+    const k = try ctrl.snapshot_slots.acquire();
+    const new = try adoptWindowWriter(&ctrl, 0, 0, k, 0x200, pair_state);
+
+    const host = file.testHost(&ctrl, 1, logger, &sets);
+    var st: file.State = .{};
+    st.window = .{ .new = new, .old = old, .allocator = ctrl.allocator };
+    defer {
+        file.dropWindow(&ctrl, &st);
+        ctrl.snapshot_slots.release(k);
+    }
+
+    try testing.expectError(error.WalFull, st.window.?.write(pair_state + 1, &op));
+    try testing.expectEqual(file.CompositeWriter.Side.old, st.window.?.failed_side.?);
+    try testing.expectEqual(pair_state + 1, st.window.?.new.head);
+    try testing.expectEqual(pair_state, st.window.?.old.head);
+
+    st.onWriteError(host, error.WalFull);
+    try testing.expectEqual(file.Serve.frozen, st.serve);
+
+    // A protocol answer is never a trigger, and outside a window a fault stops.
+    st.serve = .serving;
+    st.onWriteError(host, error.RecordTooLarge);
+    try testing.expectEqual(file.Serve.serving, st.serve);
+    st.onWriteError(host, error.WalGap);
+    try testing.expectEqual(file.Serve.serving, st.serve);
+}
+
+test "a failed procedure while frozen leaves the stop standing" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = try file.testConfig(dir, 1, 1, .{ .slots = 2 });
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+    try ctrl.initRing(1, 1);
+    defer ctrl.rings[1].deinit();
+    try ctrl.initRing(2, 1);
+    defer ctrl.rings[2].deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer file.dropTestLogger(&ctrl, logger);
+
+    var sets = [_]state.IndexState{undefined};
+    try ctrl.initIndexState(&sets[0]);
+    defer ctrl.deinitIndexState(&sets[0]);
+
+    const old = try openPairWriter(&ctrl, 0, 0, 0x100);
+    const k = try ctrl.snapshot_slots.acquire();
+    const new = try adoptWindowWriter(&ctrl, 0, 0, k, 0x100, 0x100);
+
+    const job = try ctrl.mintSnapshotJob(0, 0, 0x100, k, 1);
+    defer file.dropTestJob(&ctrl, job);
+    ctrl.snapshot_slots.at(k).* = .{ .status = .in_flight, .job = @intFromPtr(job) };
+
+    const host = file.testHost(&ctrl, 1, logger, &sets);
+    var st: file.State = .{};
+    st.procedure = job;
+    st.window = .{ .new = new, .old = old, .allocator = ctrl.allocator };
+    try ctrl.publishAdoptionMark(0, 0, k, 0x100);
+
+    // The old side froze the front; the dump then failed. No swap is coming,
+    // so the freeze stands (§8 rung 10).
+    old.faulted = true;
+    st.serve = .frozen;
+    st.onReply(host, .{ .SnapshotDumpFailed = .{} });
+    file.drainToQuiet(&ctrl, host, &st);
+
+    try testing.expectEqual(file.Serve.frozen, st.serve);
+    try testing.expect(st.window == null);
+    try testing.expectEqual(resources.SnapshotPhase.cleanup_sent, job.phase);
+    try testing.expectEqual(cross_task.SnapshotSlotStatus.rollback, ctrl.snapshot_slots.at(k).status);
+
+    const cleanup_cqe = file.cqeBefore(&ctrl.rings[2].ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
+        return error.SnapshotDispatchTimeout;
+    const cleanup_slot: u32 = @intCast(cleanup_cqe.res);
+    try testing.expectEqual(@intFromPtr(job), ctrl.cross_slots.at(cleanup_slot).SnapshotCleanup.job);
+    ctrl.cross_slots.release(cleanup_slot);
+}
+
+test "startup recovers a snapshotted pair: snapshot, walked head and replay" {
+    const allocator = std.testing.allocator;
+
+    var f: StartupPmem = undefined;
+    try f.init(1);
+    defer f.deinit();
+
+    const host: u8 = 0;
+    const index: u16 = 0;
+    const x: u128 = 0x10;
+    const y: u128 = 0x12;
+
+    // The clone at the handler pass: two pre-snapshot sessions, state Y.
+    var live: state.IndexState = undefined;
+    try f.ctrl.initIndexState(&live);
+    defer f.ctrl.deinitIndexState(&live);
+    live.state = 0x10;
+    _ = try f.ctrl.applyIndexOp(&live, .{ .create = .{ .compensator = "marker", .payload = "pre-a" } });
+    live.state = 0x11;
+    _ = try f.ctrl.applyIndexOp(&live, .{ .create = .{ .compensator = "marker", .payload = "pre-b" } });
+    live.state = y;
+
+    try f.ctrl.ensureIndexDir(index);
+    const dir = try f.ctrl.indexDirPath(index);
+    defer allocator.free(dir);
+
+    // The elephant's snapshot file, named with the minted tag X.
+    const snapshot_path = try wal.snapshotPath(allocator, dir, host, index, x);
+    defer allocator.free(snapshot_path);
+    var dump: std.ArrayList(u8) = .empty;
+    defer dump.deinit(allocator);
+    try f.ctrl.dumpIndexState(&live, &.{}, &dump);
+    try writeFileBytes(snapshot_path, dump.items);
+
+    // The window's new writer: temp ring `k` over the new WAL file, named X
+    // and chained from Y. Two post-snapshot records land there, and the mark
+    // still stands at the crash — the crash table's adoption row.
+    const wal_path = try wal.walPath(allocator, dir, host, index, x);
+    defer allocator.free(wal_path);
+    const created = try createWalFile(wal_path);
+    _ = std.os.linux.close(created);
+    const writer = try f.ctrl.walAdoptWrite(host, index, 0, y, try createWalFile(wal_path));
+    var op_a = file.postOp(0x41);
+    var op_b = file.postOp(0x42);
+    try writer.write(y + 1, y, &op_a);
+    try writer.write(y + 2, y + 1, &op_b);
+    try f.ctrl.publishAdoptionMark(host, index, 0, x);
+    f.ctrl.closeWalWrite(null, writer);
+
+    // The registry: two compacted predecessors and the winning line. With
+    // `registry_keep = 2` the file holds keep + 1 lines, last one wins.
+    const snap_prev = try wal.snapshotPath(allocator, dir, host, index, 0x1);
+    defer allocator.free(snap_prev);
+    const wal_prev = try wal.walPath(allocator, dir, host, index, 0x1);
+    defer allocator.free(wal_prev);
+    try f.ctrl.rewriteRegistry(index, .{
+        .host_idx = host,
+        .snapshot_path = snap_prev,
+        .wal_path = wal_prev,
+        .state = 1,
+    });
+    try f.ctrl.rewriteRegistry(index, .{
+        .host_idx = host,
+        .snapshot_path = snap_prev,
+        .wal_path = wal_prev,
+        .state = 2,
+    });
+    try f.ctrl.rewriteRegistry(index, .{
+        .host_idx = host,
+        .snapshot_path = snapshot_path,
+        .wal_path = wal_path,
+        .state = y,
+    });
+
+    const registry_path = try f.ctrl.registryPath(index);
+    defer allocator.free(registry_path);
+    const before_registry = try f.ctrl.readWholeFile(registry_path);
+    defer allocator.free(before_registry);
+
+    // The crash-and-restart.
+    try f.reopen();
+
+    const ring_idx: u16 = 1;
+    try f.ctrl.initRing(ring_idx, 1);
+    defer f.ctrl.rings[ring_idx].deinit();
+    const logger = try f.ctrl.getLogger(ring_idx);
+    defer f.ctrl.releaseLogger(logger);
+
+    var st: state.IndexState = undefined;
+    try f.ctrl.initIndexState(&st);
+    defer f.ctrl.deinitIndexState(&st);
+
+    try file.recoverPair(&f.ctrl, &f.ctrl.rings[ring_idx], &logger.logger, index, host, &st);
+
+    // The walked head is the pair's state, and both post-snapshot records
+    // were replayed over the snapshot.
+    try std.testing.expectEqual(@as(u128, y + 2), st.state);
+    try std.testing.expectEqual(@as(usize, 4), st.sessions.count());
+    try std.testing.expect(st.sessions.get(0x10) != null);
+    try std.testing.expect(st.sessions.get(0x11) != null);
+    try std.testing.expect(st.sessions.get(y + 1) != null);
+    try std.testing.expect(st.sessions.get(y + 2) != null);
+
+    // The adoption on restart finished the migration: the pair area is the
+    // temp ring's chain and the mark is gone.
+    const pair = wal.areaIndex(host, index, f.cfg.wal.hosts());
+    try std.testing.expectEqual(@as(u128, y + 2), f.ctrl.wal_writers[pair].?.head);
+    const stride = f.ctrl.wal_area_stride;
+    const pair_bytes = f.ctrl.wal_battery.?[pair * stride ..][0..stride];
+    const temp_bytes = f.ctrl.wal_battery.?[wal.tempAreaIdx(0, f.ctrl.wal_pairs) * stride ..][0..stride];
+    try std.testing.expectEqualSlices(u8, temp_bytes, pair_bytes);
+    try std.testing.expectEqual(
+        @as(u8, 0),
+        wal.controlLineOf(pair_bytes, f.cfg.wal.buffers(), f.cfg.wal.lba()).snapshot_in_progress,
+    );
+
+    // The registry's compaction holds and recovery leaves it whole.
+    const entries = (try f.ctrl.loadRegistry(index)).?;
+    defer f.ctrl.freeRegistry(entries);
+    try std.testing.expectEqual(@as(usize, 3), entries.len);
+    try std.testing.expectEqual(y, resources.Controller.lastLineFor(entries, host).?.state);
+
+    const after_registry = try f.ctrl.readWholeFile(registry_path);
+    defer allocator.free(after_registry);
+    try std.testing.expectEqualSlices(u8, before_registry, after_registry);
+}
+
+test "startup recovery re-captures the stream window after the landing handshake" {
+    var f: file.StartupPlain = undefined;
+    try f.init();
+    defer f.deinit();
+
+    const ring_idx: u16 = 1;
+    try f.ctrl.initRing(ring_idx, 1);
+    defer f.ctrl.rings[ring_idx].deinit();
+    const ring = &f.ctrl.rings[ring_idx];
+
+    try std.testing.expectEqual(ring.ring.sq_tail.*, ring.sqstream.tail);
+
+    // The INITIALIZED report: a direct submission that moves the ring's tail
+    // past the window captured at ring creation.
+    try ring.ring.pushMsgRingFd(ring.ring.fd, messages.StartWorkIdx, 0, .{});
+    try std.testing.expect(ring.sqstream.tail != ring.ring.sq_tail.*);
+
+    var st: state.IndexState = undefined;
+    try f.ctrl.initIndexState(&st);
+    defer f.ctrl.deinitIndexState(&st);
+
+    const logger = try f.ctrl.getLogger(ring_idx);
+    defer f.ctrl.releaseLogger(logger);
+
+    // No registry: the pair starts empty, and the recovery's first act is the
+    // re-capture the later replay and the loop's flushes rely on.
+    try file.recoverPair(&f.ctrl, ring, &logger.logger, 0, 0, &st);
+
+    try std.testing.expectEqual(ring.ring.sq_tail.*, ring.sqstream.tail);
+}
+
+test "startup with an absent registry starts the pair empty" {
+    var f: file.StartupPlain = undefined;
+    try f.init();
+    defer f.deinit();
+
+    var st: state.IndexState = undefined;
+    try f.ctrl.initIndexState(&st);
+    defer f.ctrl.deinitIndexState(&st);
+    st.state = 0x55;
+
+    const ring_idx: u16 = 1;
+    try f.ctrl.initRing(ring_idx, 1);
+    defer f.ctrl.rings[ring_idx].deinit();
+    const logger = try f.ctrl.getLogger(ring_idx);
+    defer f.ctrl.releaseLogger(logger);
+
+    try file.recoverPair(&f.ctrl, &f.ctrl.rings[ring_idx], &logger.logger, 0, 0, &st);
+
+    // State 0, no writer: startup does not scan (§7.3).
+    try std.testing.expectEqual(@as(u128, 0), st.state);
+    try std.testing.expectEqual(@as(usize, 0), st.sessions.count());
+    try std.testing.expect(f.ctrl.wal_writers[0] == null);
+}
+
+test "startup's corrupt registry line is a returned fatality" {
+    var f: file.StartupPlain = undefined;
+    try f.init();
+    defer f.deinit();
+
+    try f.ctrl.ensureIndexDir(0);
+    const registry_path = try f.ctrl.registryPath(0);
+    defer std.testing.allocator.free(registry_path);
+    try writeFileBytes(registry_path, "not json at all\n");
+
+    var st: state.IndexState = undefined;
+    try f.ctrl.initIndexState(&st);
+    defer f.ctrl.deinitIndexState(&st);
+
+    const ring_idx: u16 = 1;
+    try f.ctrl.initRing(ring_idx, 1);
+    defer f.ctrl.rings[ring_idx].deinit();
+    const logger = try f.ctrl.getLogger(ring_idx);
+    defer f.ctrl.releaseLogger(logger);
+
+    try std.testing.expectError(
+        error.RegistryCorrupt,
+        file.recoverPair(&f.ctrl, &f.ctrl.rings[ring_idx], &logger.logger, 0, 0, &st),
+    );
+}
+
+test "startup surfaces a missing WAL file raw" {
+    var f: file.StartupPlain = undefined;
+    try f.init();
+    defer f.deinit();
+
+    const host: u8 = 0;
+    const index: u16 = 0;
+    try f.ctrl.ensureIndexDir(index);
+    const dir = try f.ctrl.indexDirPath(index);
+    defer std.testing.allocator.free(dir);
+
+    var empty: state.IndexState = undefined;
+    try f.ctrl.initIndexState(&empty);
+    defer f.ctrl.deinitIndexState(&empty);
+    var dump: std.ArrayList(u8) = .empty;
+    defer dump.deinit(std.testing.allocator);
+    try f.ctrl.dumpIndexState(&empty, &.{}, &dump);
+
+    const snapshot_path = try wal.snapshotPath(std.testing.allocator, dir, host, index, 0x10);
+    defer std.testing.allocator.free(snapshot_path);
+    try writeFileBytes(snapshot_path, dump.items);
+
+    // The line names a WAL that was never created: the raw open error is the
+    // startup fatality, never a repair.
+    const wal_path = try wal.walPath(std.testing.allocator, dir, host, index, 0x10);
+    defer std.testing.allocator.free(wal_path);
+    try f.ctrl.rewriteRegistry(index, .{
+        .host_idx = host,
+        .snapshot_path = snapshot_path,
+        .wal_path = wal_path,
+        .state = 0x20,
+    });
+
+    var st: state.IndexState = undefined;
+    try f.ctrl.initIndexState(&st);
+    defer f.ctrl.deinitIndexState(&st);
+
+    const ring_idx: u16 = 1;
+    try f.ctrl.initRing(ring_idx, 1);
+    defer f.ctrl.rings[ring_idx].deinit();
+    const logger = try f.ctrl.getLogger(ring_idx);
+    defer f.ctrl.releaseLogger(logger);
+
+    try std.testing.expectError(
+        error.FileNotFound,
+        file.recoverPair(&f.ctrl, &f.ctrl.rings[ring_idx], &logger.logger, index, host, &st),
+    );
+}
+
+test "create truncates a stale prefix and replies the descriptor" {
+    var f: file.ElephantFixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    const job = try file.mintJob(&f, 0x2a);
+    defer f.ctrl.releaseSnapshotJob(job);
+
+    try f.ctrl.ensureIndexDir(0);
+    try writeRawFile(job.wal_path, "garbage prefix that must not survive");
+
+    var el = f.elephant();
+    el.createSnapshot(job);
+
+    const reply = try file.recvReply(&f.ctrl, file.replyDeadline());
+    const fd = switch (reply) {
+        .SnapshotFd => |r| r.fd,
+        else => return error.UnexpectedReply,
+    };
+    try std.testing.expect(!job.fd.isHeld());
+    try std.testing.expectEqual(@as(u64, 0), try res_handle.fileSize(fd));
+
+    const on_disk = try readRawFile(job.wal_path);
+    defer std.testing.allocator.free(on_disk);
+    try std.testing.expectEqual(@as(usize, 0), on_disk.len);
+
+    _ = std.os.linux.close(fd);
+}
+
+test "create failure replies SnapshotCreateFailed and holds no descriptor" {
+    var f: file.ElephantFixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    const job = try file.mintJob(&f, 0x2b);
+    defer f.ctrl.releaseSnapshotJob(job);
+
+    // A directory where the file belongs makes the open fail.
+    try f.ctrl.ensureIndexDir(0);
+    const made = std.os.linux.errno(std.os.linux.mkdir(job.wal_path, 0o755));
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, made);
+
+    var el = f.elephant();
+    el.createSnapshot(job);
+
+    const reply = try file.recvReply(&f.ctrl, file.replyDeadline());
+    try std.testing.expectEqual(cross_task.CrossTask.SnapshotCreateFailed, std.meta.activeTag(reply));
+    try std.testing.expect(!job.fd.isHeld());
+    try std.testing.expectEqual(f.ctrl.snapshot_slots.freeCount(), f.ctrl.snapshot_slots.tasks.len - 1);
+}
+
+test "dump writes the final name, commits the registry line and replies" {
+    var f: file.ElephantFixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    const tag: u128 = 0x2c;
+    const state_y: u128 = tag + 5;
+    const job = try file.mintJob(&f, tag);
+    defer f.ctrl.releaseSnapshotJob(job);
+    try file.makeClone(&f, job, state_y);
+    try f.ctrl.ensureIndexDir(0);
+
+    var el = f.elephant();
+    el.dumpSnapshot(job);
+
+    const reply = try file.recvReply(&f.ctrl, file.replyDeadline());
+    try std.testing.expectEqual(cross_task.CrossTask.SnapshotDumped, std.meta.activeTag(reply));
+
+    const bytes = try readRawFile(job.snapshot_path);
+    defer std.testing.allocator.free(bytes);
+    var loaded = try f.ctrl.loadIndexState(bytes);
+    defer f.ctrl.deinitLoadedIndex(&loaded);
+    try std.testing.expectEqual(@as(usize, 1), loaded.st.sessions.count());
+    try std.testing.expect(loaded.st.sessions.get(state_y) != null);
+
+    const entries = (try f.ctrl.loadRegistry(0)).?;
+    defer f.ctrl.freeRegistry(entries);
+    try std.testing.expectEqual(@as(usize, 1), entries.len);
+    try std.testing.expectEqual(@as(u8, 0), entries[0].host_idx);
+    try std.testing.expectEqual(state_y, entries[0].state);
+    try std.testing.expectEqualStrings(job.snapshot_path, entries[0].snapshot_path);
+    try std.testing.expectEqualStrings(job.wal_path, entries[0].wal_path);
+}
+
+test "a dump compacts a pre-existing multi-line registry" {
+    var f: file.ElephantFixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    var line: usize = 0;
+    while (line < 5) : (line += 1) {
+        try f.ctrl.rewriteRegistry(0, .{
+            .host_idx = 0,
+            .snapshot_path = @constCast("old-snapshot"),
+            .wal_path = @constCast("old-wal"),
+            .state = @intCast(line),
+        });
+    }
+
+    const tag: u128 = 0x2d;
+    const job = try file.mintJob(&f, tag);
+    defer f.ctrl.releaseSnapshotJob(job);
+    try file.makeClone(&f, job, tag);
+
+    var el = f.elephant();
+    el.dumpSnapshot(job);
+    try std.testing.expectEqual(cross_task.CrossTask.SnapshotDumped, std.meta.activeTag(try file.recvReply(&f.ctrl, file.replyDeadline())));
+
+    const entries = (try f.ctrl.loadRegistry(0)).?;
+    defer f.ctrl.freeRegistry(entries);
+    // `registry_keep` retained lines plus the new one.
+    try std.testing.expectEqual(@as(usize, 3), entries.len);
+    try std.testing.expectEqual(tag, entries[entries.len - 1].state);
+}
+
+test "a registry rewrite failure replies SnapshotAbandon and keeps the old file" {
+    var f: file.ElephantFixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    try f.ctrl.rewriteRegistry(0, .{
+        .host_idx = 0,
+        .snapshot_path = @constCast("kept-snapshot"),
+        .wal_path = @constCast("kept-wal"),
+        .state = 7,
+    });
+    const registry = try f.ctrl.registryPath(0);
+    defer std.testing.allocator.free(registry);
+    const before = try readRawFile(registry);
+    defer std.testing.allocator.free(before);
+
+    // The staging leaf occupied by a directory refuses the rewrite's open.
+    const pending = try f.ctrl.registryPendingPath(0);
+    defer std.testing.allocator.free(pending);
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(std.os.linux.mkdir(pending, 0o755)));
+
+    const job = try file.mintJob(&f, 0x2e);
+    defer f.ctrl.releaseSnapshotJob(job);
+    try file.makeClone(&f, job, 0x2e);
+
+    var el = f.elephant();
+    el.dumpSnapshot(job);
+    try std.testing.expectEqual(cross_task.CrossTask.SnapshotAbandon, std.meta.activeTag(try file.recvReply(&f.ctrl, file.replyDeadline())));
+
+    const after = try readRawFile(registry);
+    defer std.testing.allocator.free(after);
+    try std.testing.expectEqualStrings(before, after);
+}
+
+test "a corrupt registry requests a process stop and sends no reply" {
+    var f: file.ElephantFixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    try f.ctrl.ensureIndexDir(0);
+    const registry = try f.ctrl.registryPath(0);
+    defer std.testing.allocator.free(registry);
+    try writeRawFile(registry, "not a registry line\n");
+
+    const job = try file.mintJob(&f, 0x2f);
+    defer f.ctrl.releaseSnapshotJob(job);
+    try file.makeClone(&f, job, 0x2f);
+
+    var el = f.elephant();
+    el.dumpSnapshot(job);
+
+    const cqe = file.cqeWithin(&f.ctrl.init_ring.ring, file.replyDeadline()) orelse return error.MissingStopRequest;
+    try std.testing.expectEqual(messages.ProcessStopRequestIdx, cqe.taskIdx());
+    try std.testing.expectEqual(@as(i32, file.elephant_ring_idx), @as(i32, @intCast(cqe.res)));
+    try std.testing.expect(f.ctrl.rings[file.index_ring_idx].ring.popCQE() == null);
+}
+
+test "a dump failure replies SnapshotDumpFailed and frees the arena" {
+    var f: file.ElephantFixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    const job = try file.mintJob(&f, 0x30);
+    defer f.ctrl.releaseSnapshotJob(job);
+    try file.makeClone(&f, job, 0x30);
+
+    // A directory at the snapshot leaf makes the write fail.
+    try f.ctrl.ensureIndexDir(0);
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(std.os.linux.mkdir(job.snapshot_path, 0o755)));
+
+    var el = f.elephant();
+    el.dumpSnapshot(job);
+    try std.testing.expectEqual(cross_task.CrossTask.SnapshotDumpFailed, std.meta.activeTag(try file.recvReply(&f.ctrl, file.replyDeadline())));
+    try std.testing.expectEqual(
+        @as(?[]resources.Controller.RegistryEntry, null),
+        try f.ctrl.loadRegistry(0),
+    );
+}
+
+test "close is terminal: the old fd dies, the slot returns, the job is gone" {
+    var f: file.ElephantFixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    const job = try file.mintJob(&f, 0x31);
+    const k = job.k;
+    const old_fd = try openRaw("/dev/null", .{ .ACCMODE = .RDONLY });
+    job.old_fd = res_handle.adopt(old_fd);
+    f.ctrl.snapshot_slots.at(k).* = .{ .status = .in_flight, .job = @intFromPtr(job) };
+
+    var el = f.elephant();
+    el.closeSnapshot(job);
+
+    try std.testing.expect(file.fdIsClosed(old_fd));
+    try std.testing.expectEqual(f.ctrl.snapshot_slots.tasks.len, f.ctrl.snapshot_slots.freeCount());
+    try std.testing.expectEqual(cross_task.CrossTask.SnapshotDone, std.meta.activeTag(try file.recvReply(&f.ctrl, file.replyDeadline())));
+}
+
+test "cleanup unlinks both files, closes the live fd and tolerates absences" {
+    var f: file.ElephantFixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    try f.ctrl.ensureIndexDir(0);
+
+    // First: files and descriptors present.
+    const job = try file.mintJob(&f, 0x32);
+    const k = job.k;
+    const wal_path = try std.testing.allocator.dupeSentinel(u8, job.wal_path, 0);
+    defer std.testing.allocator.free(wal_path);
+    const snapshot_path = try std.testing.allocator.dupeSentinel(u8, job.snapshot_path, 0);
+    defer std.testing.allocator.free(snapshot_path);
+    try writeRawFile(wal_path, "wal");
+    try writeRawFile(snapshot_path, "snapshot");
+    const live_fd = try openRaw(wal_path, .{ .ACCMODE = .RDONLY });
+    job.fd = res_handle.adopt(live_fd);
+    f.ctrl.snapshot_slots.at(k).* = .{ .status = .rollback, .job = @intFromPtr(job) };
+
+    var el = f.elephant();
+    el.cleanupSnapshot(job);
+
+    try std.testing.expect(!pathExists(wal_path));
+    try std.testing.expect(!pathExists(snapshot_path));
+    try std.testing.expect(file.fdIsClosed(live_fd));
+    try std.testing.expectEqual(cross_task.CrossTask.SnapshotDone, std.meta.activeTag(try file.recvReply(&f.ctrl, file.replyDeadline())));
+    try std.testing.expectEqual(f.ctrl.snapshot_slots.tasks.len, f.ctrl.snapshot_slots.freeCount());
+
+    // Second: nothing on disk, no descriptors held: still a clean unwind.
+    const bare = try file.mintJob(&f, 0x33);
+    f.ctrl.snapshot_slots.at(bare.k).* = .{ .status = .rollback, .job = @intFromPtr(bare) };
+    el.cleanupSnapshot(bare);
+    try std.testing.expectEqual(cross_task.CrossTask.SnapshotDone, std.meta.activeTag(try file.recvReply(&f.ctrl, file.replyDeadline())));
+    try std.testing.expectEqual(f.ctrl.snapshot_slots.tasks.len, f.ctrl.snapshot_slots.freeCount());
+}

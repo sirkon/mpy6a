@@ -166,13 +166,8 @@ pub const IouringSink = struct {
     }
 };
 
-test "test logging" {
-    var cfg: config.Config = .{ .wal = .{ .shmem = .{ .shm = "shm", .dir = "wal" } } };
-    var lt: resources.Controller = undefined;
-    try lt.init(std.testing.allocator, &cfg);
-    defer lt.deinit();
-    var logger = try lt.getInitLogger();
-    defer lt.releaseLogger(logger);
-
-    logger.logger.warn("hello", .{ .reply = "world" });
+comptime {
+    if (@import("builtin").is_test) {
+        @import("logging_test.zig").run(@This());
+    }
 }

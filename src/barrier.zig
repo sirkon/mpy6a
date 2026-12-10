@@ -19,7 +19,7 @@ const builtin = @import("builtin");
 pub const enabled: bool = builtin.cpu.arch.family() == .x86;
 
 /// The writeback unit: `clwb` and `clflush` address one cache line at a time.
-const line: usize = 64;
+pub const line: usize = 64;
 
 /// The writeback instruction this build carries, in the widest variant both the
 /// CPU and the backend can take.
@@ -53,7 +53,7 @@ pub fn sfence() void {
     if (enabled) fence() else nofence();
 }
 
-fn writeback(addr: *const anyopaque, len: usize) void {
+pub fn writeback(addr: *const anyopaque, len: usize) void {
     if (len == 0) return;
     const end = @intFromPtr(addr) + len;
     var at = std.mem.alignBackward(usize, @intFromPtr(addr), line);
@@ -78,7 +78,7 @@ fn writebackLine(at: usize) void {
     }
 }
 
-fn fence() void {
+pub fn fence() void {
     asm volatile ("sfence"
         :
         :
@@ -86,42 +86,15 @@ fn fence() void {
 }
 
 /// The no-op arm of the seam: a battery of ordinary memory needs no writeback.
-fn noop(addr: *const anyopaque, len: usize) void {
+pub fn noop(addr: *const anyopaque, len: usize) void {
     _ = addr;
     _ = len;
 }
 
-fn nofence() void {}
+pub fn nofence() void {}
 
-test "both arms of the seam compile" {
-    var buf: [line]u8 align(line) = @splat(0);
-
-    // The no-op arm is always available: it is what a disabled flag builds.
-    noop(&buf, buf.len);
-    nofence();
-
-    // The real arm only exists on x86, where it also runs: the target's own CPU
-    // report picks the instruction, so the call cannot fault.
-    if (enabled) {
-        writeback(&buf, buf.len);
-        writeback(&buf, buf.len - 1);
-        fence();
-        clwb(&buf, buf.len);
-        sfence();
+comptime {
+    if (@import("builtin").is_test) {
+        @import("barrier_test.zig").run(@This());
     }
-}
-
-test "the writeback covers every line the range touches" {
-    // Two lines plus one byte: the walk starts at the first line the range
-    // touches and ends at the line holding its last byte, so a misaligned span
-    // never leaves a written byte behind.
-    var buf: [2 * line]u8 align(line) = @splat(0);
-    const zeroed: [2 * line]u8 = @splat(0);
-
-    clwb(&buf, buf.len);
-    clwb(&buf, 0);
-    clwb(buf[line - 1 ..].ptr, 2);
-    sfence();
-
-    try std.testing.expectEqualSlices(u8, &zeroed, &buf);
 }

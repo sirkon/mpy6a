@@ -26,31 +26,8 @@ pub fn add(a: i32, b: i32) i32 {
     return a + b;
 }
 
-test "basic add functionality" {
-    try std.testing.expect(add(3, 7) == 10);
-}
-
-test "dependencies are reachable" {
-    const allocator = std.testing.allocator;
-
-    var pool: blog.BufferPool = undefined;
-    try pool.init(allocator, 64, 16 * 1024);
-    defer pool.deinit();
-
-    var sink: blog.MemorySink = undefined;
-    sink.init(allocator);
-    defer sink.deinit();
-
-    var logger: blog.Logger(blog.BufferPool, blog.MemorySink) = undefined;
-    logger.init(&pool, &sink);
-    defer logger.deinit();
-    logger.info("shard ready", .{ .cores = 8 });
-    try std.testing.expect(sink.bytes.items.len > 0);
-
-    try std.testing.expect(ring.pageSize > 0);
-
-    var sessions = SessionTable(u32).init(allocator);
-    defer sessions.deinit();
-    try sessions.put(0x0100_0000_0000_0001, 7);
-    try std.testing.expectEqual(@as(?u32, 7), sessions.get(0x0100_0000_0000_0001));
+comptime {
+    if (@import("builtin").is_test) {
+        @import("root_test.zig").run(@This());
+    }
 }

@@ -22,9 +22,9 @@
 const std = @import("std");
 
 /// NIL sentinel for packed positions and free-chain links.
-const NIL: i32 = -1;
+pub const NIL: i32 = -1;
 /// Bit offset of the stripe field inside a u64 handle.
-const STRIPE_SHIFT: u6 = 32;
+pub const STRIPE_SHIFT: u6 = 32;
 
 /// Handle fields as decoded from the u64 returned by `add_value`.
 pub const Handle = struct { stripe: u32, block: u32, slot: u32 };
@@ -60,7 +60,7 @@ pub fn TimingWheel(comptime ticks: comptime_int, comptime blockSize: comptime_in
         pub const L = readyBlocks;
 
         /// Bit width of the slot field: exactly enough for `N` distinct indices.
-        const SLOT_BITS: u6 = std.math.log2_int(u32, Self.N);
+        pub const SLOT_BITS: u6 = std.math.log2_int(u32, Self.N);
         /// Bit offset of the block field in packed positions: it sits directly
         /// above the slot field, so packing follows `N` rather than the fixed
         /// width of the u64 handle.
@@ -69,20 +69,20 @@ pub fn TimingWheel(comptime ticks: comptime_int, comptime blockSize: comptime_in
         /// packed positions non-negative and `NIL` unambiguous.
         const BLOCK_BITS: u5 = 31 - SLOT_BITS;
         /// Largest block index a stripe can hold.
-        const MAX_BLOCKS: u32 = @as(u32, 1) << BLOCK_BITS;
+        pub const MAX_BLOCKS: u32 = @as(u32, 1) << BLOCK_BITS;
         const SLOT_MASK: u32 = (@as(u32, 1) << SLOT_BITS) - 1;
 
         /// Bit layout of the u64 handle returned by `add_value`:
         /// bits 63..32 stripe (`cursor & (M - 1)` at insertion), bits
         /// `SLOT_BITS + BLOCK_BITS - 1 .. SLOT_BITS` block index inside the
         /// stripe, bits `SLOT_BITS - 1 .. 0` slot index inside that block.
-        inline fn encode(stripe: u32, block: u32, slot: u32) u64 {
+        pub inline fn encode(stripe: u32, block: u32, slot: u32) u64 {
             return (@as(u64, stripe) << STRIPE_SHIFT) |
                 (@as(u64, block) << BLOCK_SHIFT) |
                 @as(u64, slot);
         }
 
-        inline fn decode(h: u64) Handle {
+        pub inline fn decode(h: u64) Handle {
             return .{
                 .stripe = @truncate(h >> STRIPE_SHIFT),
                 .block = @as(u32, @truncate(h >> BLOCK_SHIFT)) & (MAX_BLOCKS - 1),
@@ -92,11 +92,11 @@ pub fn TimingWheel(comptime ticks: comptime_int, comptime blockSize: comptime_in
 
         /// Pack a (block, slot) pair into an i32 list link. Bit 31 stays clear
         /// so the NIL sentinel never collides with a real position.
-        inline fn pack(block: u32, slot: u32) i32 {
+        pub inline fn pack(block: u32, slot: u32) i32 {
             return @bitCast((block << BLOCK_SHIFT) | slot);
         }
 
-        inline fn unpack(p: i32) Pos {
+        pub inline fn unpack(p: i32) Pos {
             const u: u32 = @bitCast(p);
             return .{ .block = (u >> BLOCK_SHIFT) & (MAX_BLOCKS - 1), .slot = u & SLOT_MASK };
         }
@@ -352,13 +352,13 @@ pub fn TimingWheel(comptime ticks: comptime_int, comptime blockSize: comptime_in
 /// factory really specializes on its parameters instead of ignoring them.
 /// `Wide` exercises a block capacity beyond 2^16, which the slot field must
 /// track rather than assume a fixed 16-bit width.
-const Small = TimingWheel(16, 4, 8);
-const Tiny = TimingWheel(4, 2, 4);
-const Big = TimingWheel(1024, 64, 16);
-const Wide = TimingWheel(4, 1 << 17, 1);
+pub const Small = TimingWheel(16, 4, 8);
+pub const Tiny = TimingWheel(4, 2, 4);
+pub const Big = TimingWheel(1024, 64, 16);
+pub const Wide = TimingWheel(4, 1 << 17, 1);
 
 /// Assert every invariant of Section 2. Test-only helper.
-fn checkInvariants(comptime W: type, w: *W) void {
+pub fn checkInvariants(comptime W: type, w: *W) void {
     const pool = &w.pool;
 
     // P1, P3
@@ -475,12 +475,12 @@ fn checkInvariants(comptime W: type, w: *W) void {
     }
 }
 
-fn freeBacking(a: std.mem.Allocator, b: []u64) void {
+pub fn freeBacking(a: std.mem.Allocator, b: []u64) void {
     if (b.len > 0) a.free(b);
 }
 
 /// Parameterized shared test bodies: one instantiation per wheel shape below.
-fn testWheelShape(comptime W: type) !void {
+pub fn testWheelShape(comptime W: type) !void {
     const a = std.testing.allocator;
 
     {
@@ -530,471 +530,6 @@ fn testWheelShape(comptime W: type) !void {
     }
 }
 
-test "16x4x8 wheel: empty shift, pool depletion, reclaimed frontier" {
-    try testWheelShape(Small);
-}
-
-test "4x2x4 wheel: empty shift, pool depletion, reclaimed frontier" {
-    try testWheelShape(Tiny);
-}
-
-test "1024x64x16 wheel: empty shift, pool depletion, reclaimed frontier" {
-    try testWheelShape(Big);
-}
-
-test "factory re-exports its shape parameters" {
-    try std.testing.expectEqual(16, Small.M);
-    try std.testing.expectEqual(4, Small.N);
-    try std.testing.expectEqual(8, Small.L);
-    try std.testing.expectEqual(4, Tiny.M);
-    try std.testing.expectEqual(2, Tiny.N);
-    try std.testing.expectEqual(4, Tiny.L);
-    try std.testing.expectEqual(1024, Big.M);
-    try std.testing.expectEqual(64, Big.N);
-    try std.testing.expectEqual(16, Big.L);
-}
-
-test "block sizes follow N and pool sizes follow L" {
-    try std.testing.expectEqual(16 * Small.N + 16, @sizeOf(@TypeOf(@as(Small, undefined).pool.blocks[0])));
-    try std.testing.expectEqual(16 * Tiny.N + 16, @sizeOf(@TypeOf(@as(Tiny, undefined).pool.blocks[0])));
-    try std.testing.expectEqual(16 * Big.N + 16, @sizeOf(@TypeOf(@as(Big, undefined).pool.blocks[0])));
-    try std.testing.expectEqual(8 * Small.M, @sizeOf(@TypeOf(@as(Small, undefined).slots)));
-    try std.testing.expectEqual(8 * Tiny.M, @sizeOf(@TypeOf(@as(Tiny, undefined).slots)));
-    try std.testing.expectEqual(8 * Big.M, @sizeOf(@TypeOf(@as(Big, undefined).slots)));
-}
-
-test "packing tracks N instead of a fixed 16-bit slot field" {
-    try std.testing.expectEqual(@as(u6, 2), Small.SLOT_BITS);
-    try std.testing.expectEqual(@as(u6, 17), Wide.SLOT_BITS);
-
-    inline for (.{ Small, Tiny, Big, Wide }) |W| {
-        const slot: u32 = W.N - 1;
-        try std.testing.expectEqual(slot, W.unpack(W.pack(0, slot)).slot);
-        try std.testing.expectEqual(slot, W.unpack(W.pack(W.MAX_BLOCKS - 1, slot)).slot);
-        try std.testing.expectEqual(W.MAX_BLOCKS - 1, W.unpack(W.pack(W.MAX_BLOCKS - 1, slot)).block);
-        try std.testing.expect(W.pack(W.MAX_BLOCKS - 1, slot) >= 0);
-        try std.testing.expectEqual(@as(u32, W.N - 1), W.decode(W.encode(7, 0, slot)).slot);
-    }
-
-    // A slot index past 2^16 must survive a Wide round trip.
-    try std.testing.expectEqual(@as(u32, 0x1_FFFF), Wide.unpack(Wide.pack(3, 0x1_FFFF)).slot);
-}
-
-test "wide block capacity round-trips through add and shift" {
-    const a = std.testing.allocator;
-    const w = try Wide.init(a);
-    defer w.deinit();
-
-    for (0..Wide.N + 1) |i| _ = try w.add_value(@intCast(i));
-    checkInvariants(Wide, w);
-    try std.testing.expectEqual(@as(u32, 2), w.slots[0].len);
-    try std.testing.expectEqual(@as(i32, Wide.N), w.slots[0].blocks[0].?.len);
-
-    var backing: []u64 = &.{};
-    defer freeBacking(a, backing);
-    var i: usize = 0;
-    while (i < Wide.M - 1) : (i += 1) backing = (try w.shift(backing)).backing;
-    const r = try w.shift(backing);
-    backing = r.backing;
-    try std.testing.expectEqual(@as(usize, Wide.N + 1), r.size);
-    checkInvariants(Wide, w);
-}
-
-test "shift on an untouched wheel is quiet" {
-    const a = std.testing.allocator;
-    const w = try Small.init(a);
-    defer w.deinit();
-
-    checkInvariants(Small, w);
-    const r = try w.shift(&.{});
-    try std.testing.expectEqual(@as(usize, 0), r.size);
-    try std.testing.expectEqual(@as(usize, 0), r.backing.len);
-    try std.testing.expectEqual(@as(u32, 1), w.cursor);
-    checkInvariants(Small, w);
-}
-
-test "round trip, delete, and M-shift lifetime" {
-    const a = std.testing.allocator;
-    const w = try Small.init(a);
-    defer w.deinit();
-
-    const h0 = try w.add_value(100);
-    const h1 = try w.add_value(200);
-    try std.testing.expectEqual(@as(u32, 0), Small.decode(h0).stripe);
-    try std.testing.expectEqual(@as(u32, 0), Small.decode(h1).stripe);
-    checkInvariants(Small, w);
-
-    w.delete_by_index(h0);
-    checkInvariants(Small, w);
-
-    var backing: []u64 = &.{};
-    defer freeBacking(a, backing);
-
-    var i: usize = 0;
-    while (i < Small.M - 1) : (i += 1) {
-        const r = try w.shift(backing);
-        backing = r.backing;
-        try std.testing.expectEqual(@as(usize, 0), r.size);
-    }
-
-    const r = try w.shift(backing);
-    backing = r.backing;
-    try std.testing.expectEqual(@as(usize, 1), r.size);
-    try std.testing.expectEqual(@as(u64, 200), r.backing[0]);
-    try std.testing.expectEqual(@as(u32, Small.M), w.cursor);
-    checkInvariants(Small, w);
-}
-
-test "block rollover grows the stripe slice" {
-    const a = std.testing.allocator;
-    const w = try Small.init(a);
-    defer w.deinit();
-
-    for (0..Small.N + 1) |i| {
-        _ = try w.add_value(@intCast(i));
-        checkInvariants(Small, w);
-    }
-    try std.testing.expectEqual(@as(u32, 2), w.slots[0].len);
-    try std.testing.expectEqual(@as(usize, 2), w.slots[0].blocks.len);
-    try std.testing.expectEqual(@as(i32, Small.N), w.slots[0].blocks[0].?.len);
-    try std.testing.expectEqual(@as(i32, 1), w.slots[0].blocks[1].?.len);
-}
-
-test "pool depletion falls back to the heap" {
-    const a = std.testing.allocator;
-    const w = try Small.init(a);
-    defer w.deinit();
-
-    for (0..Small.L * Small.N + 1) |i| {
-        _ = try w.add_value(@intCast(i));
-        checkInvariants(Small, w);
-    }
-    try std.testing.expectEqual(@as(u32, Small.L + 1), w.slots[0].len);
-    try std.testing.expectEqual(NIL, w.pool.free);
-    try std.testing.expectEqual(@as(i32, -1), w.slots[0].blocks[Small.L].?.index);
-    checkInvariants(Small, w);
-}
-
-test "reclaimed frontier block is reused" {
-    const a = std.testing.allocator;
-    const w = try Small.init(a);
-    defer w.deinit();
-
-    var handles: [Small.N + 1]u64 = undefined;
-    for (0..Small.N + 1) |i| handles[i] = try w.add_value(@intCast(i));
-    checkInvariants(Small, w);
-    try std.testing.expectEqual(@as(u32, 2), w.slots[0].len);
-
-    w.delete_by_index(handles[Small.N]);
-    checkInvariants(Small, w);
-    try std.testing.expect(w.slots[0].blocks[1] == null);
-    try std.testing.expectEqual(@as(u32, 2), w.slots[0].len);
-
-    _ = try w.add_value(999);
-    checkInvariants(Small, w);
-    try std.testing.expect(w.slots[0].blocks[1] != null);
-    try std.testing.expectEqual(@as(i32, 1), w.slots[0].blocks[1].?.len);
-}
-
-test "delete head, middle, and tail" {
-    const a = std.testing.allocator;
-    const w = try Small.init(a);
-    defer w.deinit();
-
-    const h0 = try w.add_value(1);
-    const h1 = try w.add_value(2);
-    const h2 = try w.add_value(3);
-    checkInvariants(Small, w);
-
-    w.delete_by_index(h1);
-    checkInvariants(Small, w);
-    w.delete_by_index(h0);
-    checkInvariants(Small, w);
-    w.delete_by_index(h2);
-    checkInvariants(Small, w);
-
-    try std.testing.expectEqual(NIL, w.slots[0].last);
-    try std.testing.expect(w.slots[0].blocks[0] == null);
-    try std.testing.expectEqual(@as(u32, 1), w.slots[0].len);
-}
-
-test "shift retains the first block and preserves buffer capacity" {
-    const a = std.testing.allocator;
-    const w = try Small.init(a);
-    defer w.deinit();
-
-    _ = try w.add_value(11);
-    _ = try w.add_value(22);
-    checkInvariants(Small, w);
-
-    var backing: []u64 = &.{};
-    defer freeBacking(a, backing);
-
-    var i: usize = 0;
-    while (i < Small.M) : (i += 1) {
-        const r = try w.shift(backing);
-        backing = r.backing;
-    }
-    try std.testing.expectEqual(@as(u32, Small.M), w.cursor);
-    checkInvariants(Small, w);
-
-    const s = w.slots[0];
-    try std.testing.expectEqual(@as(u32, 1), s.len);
-    try std.testing.expect(s.blocks[0] != null);
-    try std.testing.expectEqual(@as(i32, 0), s.blocks[0].?.len);
-    try std.testing.expectEqual(@as(i32, 0), s.blocks[0].?.occupied);
-    try std.testing.expectEqual(NIL, s.last);
-}
-
-test "shift grows the buffer and returns the drained set" {
-    const a = std.testing.allocator;
-    const w = try Small.init(a);
-    defer w.deinit();
-
-    for (0..Small.N + 1) |i| _ = try w.add_value(1000 + @as(u64, i));
-
-    var backing: []u64 = &.{};
-    defer freeBacking(a, backing);
-
-    var i: usize = 0;
-    while (i < Small.M - 1) : (i += 1) backing = (try w.shift(backing)).backing;
-    const r = try w.shift(backing);
-    backing = r.backing;
-
-    try std.testing.expectEqual(@as(usize, Small.N + 1), r.size);
-    var seen: [Small.N + 1]bool = @splat(false);
-    for (r.backing[0..r.size]) |v| {
-        try std.testing.expect(v >= 1000 and v < 1000 + Small.N + 1);
-        seen[@intCast(v - 1000)] = true;
-    }
-    for (seen) |s| try std.testing.expect(s);
-    checkInvariants(Small, w);
-}
-
-test "fuzz add/delete/shift against a shadow model" {
-    const a = std.testing.allocator;
-    const w = try Small.init(a);
-    defer w.deinit();
-
-    var prng = std.Random.DefaultPrng.init(0x1234_5678_9ABC_DEF0);
-    const rnd = prng.random();
-
-    const Entry = struct { handle: u64, value: u64, stripe: u32 };
-    var shadow: std.ArrayList(Entry) = .empty;
-    defer shadow.deinit(a);
-    var backing: []u64 = &.{};
-    defer freeBacking(a, backing);
-
-    var op: usize = 0;
-    while (op < 5000) : (op += 1) {
-        const choice = rnd.uintLessThan(u32, 10);
-        if (shadow.items.len == 0 or choice < 4) {
-            const value = rnd.int(u64);
-            const h = try w.add_value(value);
-            const stripe: u32 = w.cursor & (Small.M - 1);
-            try std.testing.expectEqual(@as(u32, @truncate(h >> STRIPE_SHIFT)), stripe);
-            try shadow.append(a, .{ .handle = h, .value = value, .stripe = stripe });
-        } else if (choice < 7) {
-            const idx = rnd.uintLessThan(usize, shadow.items.len);
-            w.delete_by_index(shadow.items[idx].handle);
-            _ = shadow.orderedRemove(idx);
-        } else {
-            const target: u32 = (w.cursor +% 1) & (Small.M - 1);
-            const r = try w.shift(backing);
-            backing = r.backing;
-
-            var expected: std.ArrayList(u64) = .empty;
-            defer expected.deinit(a);
-            for (shadow.items) |e| {
-                if (e.stripe == target) try expected.append(a, e.value);
-            }
-            try std.testing.expectEqual(expected.items.len, r.size);
-
-            // Order is unspecified: match each returned value against the
-            // expected multiset and strike it off.
-            for (r.backing[0..r.size]) |v| {
-                var found = false;
-                for (expected.items, 0..) |ev, ei| {
-                    if (ev == v) {
-                        _ = expected.orderedRemove(ei);
-                        found = true;
-                        break;
-                    }
-                }
-                try std.testing.expect(found);
-            }
-            try std.testing.expectEqual(@as(usize, 0), expected.items.len);
-
-            var j: usize = 0;
-            while (j < shadow.items.len) {
-                if (shadow.items[j].stripe == target) {
-                    _ = shadow.orderedRemove(j);
-                } else j += 1;
-            }
-        }
-        checkInvariants(Small, w);
-    }
-}
-
-test "fuzz on the tiny wheel exercises wrap-around every few ticks" {
-    const a = std.testing.allocator;
-    const w = try Tiny.init(a);
-    defer w.deinit();
-
-    var prng = std.Random.DefaultPrng.init(0x0BAD_C0DE_DEAD_BEEF);
-    const rnd = prng.random();
-
-    const Entry = struct { handle: u64, value: u64, stripe: u32 };
-    var shadow: std.ArrayList(Entry) = .empty;
-    defer shadow.deinit(a);
-    var backing: []u64 = &.{};
-    defer freeBacking(a, backing);
-
-    var op: usize = 0;
-    while (op < 2000) : (op += 1) {
-        const choice = rnd.uintLessThan(u32, 10);
-        if (shadow.items.len == 0 or choice < 4) {
-            const value = rnd.int(u64);
-            const h = try w.add_value(value);
-            const stripe: u32 = w.cursor & (Tiny.M - 1);
-            try std.testing.expectEqual(@as(u32, @truncate(h >> STRIPE_SHIFT)), stripe);
-            try shadow.append(a, .{ .handle = h, .value = value, .stripe = stripe });
-        } else if (choice < 7) {
-            const idx = rnd.uintLessThan(usize, shadow.items.len);
-            w.delete_by_index(shadow.items[idx].handle);
-            _ = shadow.orderedRemove(idx);
-        } else {
-            const target: u32 = (w.cursor +% 1) & (Tiny.M - 1);
-            const r = try w.shift(backing);
-            backing = r.backing;
-
-            var expected: std.ArrayList(u64) = .empty;
-            defer expected.deinit(a);
-            for (shadow.items) |e| {
-                if (e.stripe == target) try expected.append(a, e.value);
-            }
-            try std.testing.expectEqual(expected.items.len, r.size);
-
-            for (r.backing[0..r.size]) |v| {
-                var found = false;
-                for (expected.items, 0..) |ev, ei| {
-                    if (ev == v) {
-                        _ = expected.orderedRemove(ei);
-                        found = true;
-                        break;
-                    }
-                }
-                try std.testing.expect(found);
-            }
-            try std.testing.expectEqual(@as(usize, 0), expected.items.len);
-
-            var j: usize = 0;
-            while (j < shadow.items.len) {
-                if (shadow.items[j].stripe == target) {
-                    _ = shadow.orderedRemove(j);
-                } else j += 1;
-            }
-        }
-        checkInvariants(Tiny, w);
-    }
-}
-
-test "init is leak-free at every allocation failure" {
-    var fail: usize = 0;
-    while (fail < Small.M + 2) : (fail += 1) {
-        var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail });
-        const a = fa.allocator();
-        if (Small.init(a)) |w| {
-            try std.testing.expect(fail > Small.M);
-            w.deinit();
-        } else |err| {
-            try std.testing.expectEqual(error.OutOfMemory, err);
-        }
-    }
-}
-
-test "add OOM on stripe slice growth preserves state" {
-    var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-    const a = fa.allocator();
-    const w = try Small.init(a);
-    defer w.deinit();
-
-    for (0..Small.N) |i| _ = try w.add_value(@intCast(i));
-    checkInvariants(Small, w);
-    const len_before = w.slots[0].len;
-
-    fa.fail_index = fa.alloc_index;
-    fa.resize_fail_index = fa.resize_index;
-    try std.testing.expectError(error.OutOfMemory, w.add_value(7));
-    try std.testing.expectEqual(len_before, w.slots[0].len);
-    checkInvariants(Small, w);
-
-    fa.fail_index = std.math.maxInt(usize);
-    fa.resize_fail_index = std.math.maxInt(usize);
-    _ = try w.add_value(7);
-    checkInvariants(Small, w);
-    try std.testing.expectEqual(len_before + 1, w.slots[0].len);
-}
-
-test "heap fallback OOM preserves state" {
-    var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-    const a = fa.allocator();
-    const w = try Small.init(a);
-    defer w.deinit();
-
-    for (0..Small.L * Small.N) |i| _ = try w.add_value(@intCast(i));
-    try std.testing.expectEqual(NIL, w.pool.free);
-    checkInvariants(Small, w);
-
-    const r = try w.shift(&.{});
-    try std.testing.expectEqual(@as(usize, 0), r.size);
-
-    // Let the fresh stripe's slice allocation succeed, then fail the heap
-    // block allocation on the depleted pool.
-    fa.fail_index = fa.alloc_index + 1;
-    try std.testing.expectError(error.OutOfMemory, w.add_value(42));
-    checkInvariants(Small, w);
-    try std.testing.expectEqual(@as(u32, 0), w.slots[1].len);
-    try std.testing.expectEqual(@as(usize, 1), w.slots[1].blocks.len);
-
-    fa.fail_index = std.math.maxInt(usize);
-    _ = try w.add_value(42);
-    checkInvariants(Small, w);
-    try std.testing.expectEqual(@as(u32, 1), w.slots[1].len);
-}
-
-test "shift OOM leaves the wheel unchanged and is retry-safe" {
-    var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-    const a = fa.allocator();
-    const w = try Small.init(a);
-    defer w.deinit();
-
-    _ = try w.add_value(0xCAFE);
-    checkInvariants(Small, w);
-
-    var backing: []u64 = &.{};
-    defer freeBacking(a, backing);
-    var i: usize = 0;
-    while (i < Small.M - 1) : (i += 1) backing = (try w.shift(backing)).backing;
-    try std.testing.expectEqual(@as(u32, Small.M - 1), w.cursor);
-
-    fa.fail_index = fa.alloc_index;
-    fa.resize_fail_index = fa.resize_index;
-    try std.testing.expectError(error.OutOfMemory, w.shift(backing));
-    try std.testing.expectEqual(@as(u32, Small.M - 1), w.cursor);
-    checkInvariants(Small, w);
-    try std.testing.expectEqual(@as(u32, 1), w.slots[0].len);
-
-    fa.fail_index = std.math.maxInt(usize);
-    fa.resize_fail_index = std.math.maxInt(usize);
-    const r = try w.shift(backing);
-    backing = r.backing;
-    try std.testing.expectEqual(@as(usize, 1), r.size);
-    try std.testing.expectEqual(@as(u64, 0xCAFE), r.backing[0]);
-    try std.testing.expectEqual(@as(u32, Small.M), w.cursor);
-    checkInvariants(Small, w);
-}
-
 // Testing scenario where we:
 //
 //  Slot 0 <- 1, 2, 3.
@@ -1017,73 +552,18 @@ test "shift OOM leaves the wheel unchanged and is retry-safe" {
 //  Shift to 2 with no elements.
 //  Shift to 3 with no elements.
 //  Shift to 0 with no elements and back to once .
-test "finally human usage test" {
-    var w = try TimingWheel(4, 2, 16).init(std.testing.allocator);
-    defer w.deinit();
-
-    const emptyArray = &[_]u64{};
-    var backing = ShiftResult{
-        .backing = emptyArray,
-        .size = 0,
-    };
-
-    // Slot 0
-    _ = try w.add_value(1);
-    const idx12 = try w.add_value(2);
-    _ = try w.add_value(3);
-
-    // Slot 1
-    backing = try w.shift(backing.backing);
-    try expectSet(backing, emptyArray);
-    const idx21 = try w.add_value(4);
-    _ = try w.add_value(5);
-    const idx23 = try w.add_value(6);
-    w.delete_by_index(idx12);
-    w.delete_by_index(idx23);
-
-    // Slot 2
-    backing = try w.shift(backing.backing);
-    try expectSet(backing, emptyArray);
-    w.delete_by_index(idx21);
-    const idx31 = try w.add_value(7);
-    const idx32 = try w.add_value(8);
-    w.delete_by_index(idx32);
-    w.delete_by_index(idx31);
-
-    // Slot 3
-    backing = try w.shift(backing.backing);
-    try expectSet(backing, emptyArray);
-
-    // Slot 0
-    var expectTick4 = [_]u64{ 1, 3 };
-    backing = try w.shift(backing.backing);
-    try expectSet(backing, &expectTick4);
-
-    // Slot 1
-    var expectTick5 = [_]u64{5};
-    backing = try w.shift(backing.backing);
-    try expectSet(backing, &expectTick5);
-
-    // Slot 2
-    backing = try w.shift(backing.backing);
-    try expectSet(backing, emptyArray);
-
-    // Slot 3
-    backing = try w.shift(backing.backing);
-    try expectSet(backing, emptyArray);
-
-    // Slot 0
-    backing = try w.shift(backing.backing);
-    try expectSet(backing, emptyArray);
-
-    std.testing.allocator.free(backing.backing);
-}
 
 // for testing purposes only.
-fn expectSet(values: ShiftResult, expect: []u64) !void {
+pub fn expectSet(values: ShiftResult, expect: []u64) !void {
     const data = values.backing[0..values.size];
 
     std.mem.sort(u64, data, {}, std.sort.asc(u64));
     std.mem.sort(u64, expect, {}, std.sort.asc(u64));
     try std.testing.expectEqualSlices(u64, expect, data);
+}
+
+comptime {
+    if (@import("builtin").is_test) {
+        @import("timing_wheel_test.zig").run(@This());
+    }
 }

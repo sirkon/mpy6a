@@ -184,7 +184,7 @@ pub const ReplayQueue = struct {
     }
 };
 
-fn testBlob(retry_time: u64, session_id: u128) [BLOB_HEAD + 1]u8 {
+pub fn testBlob(retry_time: u64, session_id: u128) [BLOB_HEAD + 1]u8 {
     var blob: [BLOB_HEAD + 1]u8 = undefined;
     std.mem.writeInt(u64, blob[RETRY_TIME_OFF..][0..8], retry_time, .little);
     std.mem.writeInt(u128, blob[SESSION_ID_OFF..][0..16], session_id, .little);
@@ -192,102 +192,9 @@ fn testBlob(retry_time: u64, session_id: u128) [BLOB_HEAD + 1]u8 {
     return blob;
 }
 
-test "blobOrder compares numerically, not byte-lexicographically" {
-    const a = testBlob(0x0102, 0);
-    const b = testBlob(0x0201, 0);
-
-    try std.testing.expectEqual(std.math.Order.lt, blobOrder({}, @constCast(&a), @constCast(&b)));
-    try std.testing.expectEqual(std.math.Order.gt, blobOrder({}, @constCast(&b), @constCast(&a)));
-}
-
-test "blobOrder breaks time ties by the session id" {
-    const a = testBlob(7, 0x0000_0000_0000_0001_0000_0000_0000_0001);
-    const b = testBlob(7, 0x0000_0000_0000_0001_0000_0000_0000_0002);
-
-    try std.testing.expectEqual(std.math.Order.lt, blobOrder({}, @constCast(&a), @constCast(&b)));
-}
-
-test "queue drains in tuple order and keeps ownership one-way" {
-    var queue = ReplayQueue.init(std.testing.allocator);
-    defer queue.deinit();
-
-    const entries = [_]struct { time: u64, id: u128 }{
-        .{ .time = 30, .id = 3 },
-        .{ .time = 10, .id = 2 },
-        .{ .time = 10, .id = 1 },
-        .{ .time = 20, .id = 9 },
-    };
-    for (entries) |entry| {
-        const blob = testBlob(entry.time, entry.id);
-        try queue.push(&blob);
-    }
-
-    try std.testing.expectEqual(@as(usize, 4), queue.count());
-    try std.testing.expectEqual(@as(?u64, 10), try queue.peekRetryTime());
-
-    const expected = [_]struct { time: u64, id: u128 }{
-        .{ .time = 10, .id = 1 },
-        .{ .time = 10, .id = 2 },
-        .{ .time = 20, .id = 9 },
-        .{ .time = 30, .id = 3 },
-    };
-    for (expected) |want| {
-        const blob = (try queue.pop()).?;
-        defer std.testing.allocator.free(blob);
-        try std.testing.expectEqual(want.time, std.mem.readInt(u64, blob[RETRY_TIME_OFF..][0..8], .little));
-        try std.testing.expectEqual(want.id, std.mem.readInt(u128, blob[SESSION_ID_OFF..][0..16], .little));
-    }
-    try std.testing.expectEqual(@as(?[]u8, null), try queue.pop());
-}
-
-test "queue removes by session id without disturbing the rest" {
-    var queue = ReplayQueue.init(std.testing.allocator);
-    defer queue.deinit();
-
-    const first = testBlob(5, 100);
-    const second = testBlob(6, 200);
-    const third = testBlob(7, 300);
-    try queue.push(&first);
-    try queue.push(&second);
-    try queue.push(&third);
-
-    const removed = (try queue.removeSessionId(200)).?;
-    std.testing.allocator.free(removed);
-
-    try std.testing.expectEqual(@as(usize, 2), queue.count());
-    try std.testing.expectEqual(@as(?[]u8, null), try queue.removeSessionId(999));
-
-    const head = (try queue.pop()).?;
-    defer std.testing.allocator.free(head);
-    try std.testing.expectEqual(@as(u128, 100), std.mem.readInt(u128, head[SESSION_ID_OFF..][0..16], .little));
-}
-
-test "peek does not disturb the queue" {
-    var queue = ReplayQueue.init(std.testing.allocator);
-    defer queue.deinit();
-
-    const blob = testBlob(11, 42);
-    try queue.push(&blob);
-
-    try std.testing.expectEqual(@as(usize, 1), queue.count());
-    try std.testing.expectEqual(@as(?u64, 11), try queue.peekRetryTime());
-    try std.testing.expectEqual(@as(usize, 1), queue.count());
-    try std.testing.expectEqual(@as(?u64, 11), try queue.peekRetryTime());
-}
-
-test "push reports OutOfMemory from a failing allocator" {
-    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    var queue = ReplayQueue.init(failing.allocator());
-    defer queue.deinit();
-
-    const blob = testBlob(1, 1);
-    try std.testing.expectError(error.OutOfMemory, queue.push(&blob));
-    try std.testing.expectEqual(@as(usize, 0), queue.count());
-}
-
 /// Builds a blob whose `SessionData` carries `name` and `retry_count`, plus a
 /// one-byte payload chunk.
-fn testSessionBlob(
+pub fn testSessionBlob(
     buffer: []u8,
     retry_time: u64,
     session_id: u128,
@@ -316,77 +223,8 @@ fn testSessionBlob(
     return buffer[0..pos];
 }
 
-test "delay moves the head without touching the session data" {
-    var queue = ReplayQueue.init(std.testing.allocator);
-    defer queue.deinit();
-
-    var storage: [128]u8 = undefined;
-    const blob = testSessionBlob(&storage, 10, 7, "marker", 3);
-    try queue.push(blob);
-
-    try std.testing.expect(try queue.delayHead(50));
-    try std.testing.expectEqual(@as(?u64, 50), try queue.peekRetryTime());
-    try std.testing.expectEqual(@as(?u128, 7), try queue.peekSessionId());
-
-    const head = (try queue.peek()).?;
-    try std.testing.expectEqualStrings("marker", try compensatorOf(head));
-    try std.testing.expectEqual(@as(u32, 3), try retryCountOf(head));
-    // Every byte after the eight of the due time is where it was.
-    try std.testing.expectEqualSlices(u8, blob[8..], head[8..]);
-}
-
-test "delay on an empty queue is a no-op" {
-    var queue = ReplayQueue.init(std.testing.allocator);
-    defer queue.deinit();
-
-    try std.testing.expect(!try queue.delayHead(1));
-    try std.testing.expectEqual(@as(usize, 0), queue.count());
-}
-
-test "delay at or below the head time is corruption" {
-    var queue = ReplayQueue.init(std.testing.allocator);
-    defer queue.deinit();
-
-    var storage: [128]u8 = undefined;
-    const blob = testSessionBlob(&storage, 10, 7, "marker", 0);
-    try queue.push(blob);
-
-    try std.testing.expectError(error.CorruptInput, queue.delayHead(10));
-    try std.testing.expectError(error.CorruptInput, queue.delayHead(9));
-    try std.testing.expectEqual(@as(?u64, 10), try queue.peekRetryTime());
-}
-
-test "compensatorOf and retryCountOf read without decoding" {
-    var storage: [128]u8 = undefined;
-    const blob = testSessionBlob(&storage, 1, 2, "alpha", 9);
-
-    try std.testing.expectEqualStrings("alpha", try compensatorOf(blob));
-    try std.testing.expectEqual(@as(u32, 9), try retryCountOf(blob));
-
-    try std.testing.expectError(error.CorruptInput, compensatorOf(blob[0 .. BLOB_HEAD + 4]));
-    try std.testing.expectError(error.CorruptInput, retryCountOf(&.{}));
-}
-
-test "snapshotHandles borrows blobs and sorts into queue order" {
-    var queue = ReplayQueue.init(std.testing.allocator);
-    defer queue.deinit();
-
-    const late = testBlob(9, 1);
-    const early = testBlob(1, 2);
-    try queue.push(&late);
-    try queue.push(&early);
-
-    const handles = try queue.snapshotHandles();
-    defer std.testing.allocator.free(handles);
-
-    std.mem.sort([]u8, handles, {}, struct {
-        fn less(_: void, a: []u8, b: []u8) bool {
-            return blobOrder({}, a, b) == .lt;
-        }
-    }.less);
-
-    try std.testing.expectEqual(@as(usize, 2), handles.len);
-    try std.testing.expectEqual(@as(u64, 1), std.mem.readInt(u64, handles[0][RETRY_TIME_OFF..][0..8], .little));
-    try std.testing.expectEqual(@as(u64, 9), std.mem.readInt(u64, handles[1][RETRY_TIME_OFF..][0..8], .little));
-    try std.testing.expectEqual(@as(usize, 2), queue.count());
+comptime {
+    if (@import("builtin").is_test) {
+        @import("replay_queue_test.zig").run(@This());
+    }
 }

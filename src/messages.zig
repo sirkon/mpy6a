@@ -164,50 +164,8 @@ pub inline fn isReserved(task_idx: u64) bool {
     return task_idx >= (1 << 63);
 }
 
-test "reserved indices stay distinct" {
-    // The comptime block already proves this; the test keeps the property
-    // visible from `zig build test` as well.
-    for (reserved_task_indices, 0..) |a, i| {
-        try std.testing.expect(a != zigring.fireAndForgetTaskIdx);
-        for (reserved_task_indices[i + 1 ..]) |b| try std.testing.expect(a != b);
-        try std.testing.expect(a >= (1 << 63));
+comptime {
+    if (@import("builtin").is_test) {
+        @import("messages_test.zig").run(@This());
     }
-    try std.testing.expect(max_slot_capacity - 1 < InitTimeoutIdx);
-}
-
-test "the startup and shutdown indices are reserved" {
-    try std.testing.expect(isReserved(InitializedIdx));
-    try std.testing.expect(isReserved(StartWorkIdx));
-    try std.testing.expect(isReserved(ShutdownDemandIdx));
-    try std.testing.expect(isReserved(ShutdownDoneIdx));
-    try std.testing.expect(isReserved(ShutdownTickIdx));
-    try std.testing.expect(isReserved(SnapshotTickIdx));
-    try std.testing.expect(isReserved(WheelTickIdx));
-    try std.testing.expect(isReserved(ProcessStopRequestIdx));
-    // A slotter index never reaches the reserved range.
-    try std.testing.expect(!isReserved(0));
-    try std.testing.expect(!isReserved(max_slot_capacity - 1));
-}
-
-test "the snapshot ticker stays out of the shared space" {
-    // The control indices an index ring can see at once: the ticker's own
-    // timeout, the slot-borne cross-task message and the process' shutdown
-    // demand. The stop report leaves for the init ring, not for a front.
-    try std.testing.expect(SnapshotTickIdx != CrossTaskMessageIdx);
-    try std.testing.expect(SnapshotTickIdx != ShutdownDemandIdx);
-    try std.testing.expect(CrossTaskMessageIdx != ShutdownDemandIdx);
-    try std.testing.expect(CrossTaskMessageIdx != InitializedIdx);
-    try std.testing.expect(CrossTaskMessageIdx != StartWorkIdx);
-    try std.testing.expectEqual(std.math.maxInt(u64) - 2, CrossTaskMessageIdx);
-    try std.testing.expect(ProcessStopRequestIdx != InitializedIdx);
-    try std.testing.expect(ProcessStopRequestIdx != ShutdownTickIdx);
-    try std.testing.expect(max_slot_capacity - 1 < ProcessStopRequestIdx);
-}
-
-test "the wheel ticker is its own reserved index" {
-    try std.testing.expectEqual(std.math.maxInt(u64) - 10, WheelTickIdx);
-    try std.testing.expect(WheelTickIdx != SnapshotTickIdx);
-    try std.testing.expect(WheelTickIdx != InitTimeoutIdx);
-    try std.testing.expect(WheelTickIdx != ProcessStopRequestIdx);
-    try std.testing.expect(isReserved(WheelTickIdx));
 }

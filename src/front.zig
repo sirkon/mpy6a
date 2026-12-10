@@ -20,7 +20,7 @@ const client_protocol = @import("client_protocol.zig");
 const state = @import("state.zig");
 
 /// State a front keeps across its service loop.
-const Ctx = struct {
+pub const Ctx = struct {
     ctrl: *resources.Controller,
     role: resources.Role,
     ring: *resources.RingStuff,
@@ -66,12 +66,12 @@ const Ctx = struct {
 /// until every completion it armed has been consumed: the completion's
 /// `user_data` names the entry, so a reuse before that would misattribute a
 /// late completion to the next connection.
-const PeerHandshake = struct {
+pub const PeerHandshake = struct {
     const Self = @This();
 
     /// `free` is the only state a table slot rests in between connections;
     /// `done` is a connection on its way out, held until its completions land.
-    const State = enum { free, reading, replying, posting, done };
+    pub const State = enum { free, reading, replying, posting, done };
 
     state: State = .free,
     fd: res_handle.SocketHandle = .{},
@@ -105,7 +105,7 @@ const PeerHandshake = struct {
     }
 
     /// Whether the slot may go back to the table.
-    fn settled(self: *const Self) bool {
+    pub fn settled(self: *const Self) bool {
         return self.state == .free or
             (self.state == .done and !self.fd.isHeld() and !self.busy() and self.post_slot == null);
     }
@@ -117,10 +117,10 @@ const PeerHandshake = struct {
 /// connection on its way out whose completions are still outstanding. Only a
 /// `free` entry takes a new connection, so the table is also the front's accept
 /// budget.
-const ClientHandoff = struct {
+pub const ClientHandoff = struct {
     const Self = @This();
 
-    const State = enum { free, greeting, replying, posting, done };
+    pub const State = enum { free, greeting, replying, posting, done };
 
     state: State = .free,
     fd: res_handle.SocketHandle = .{},
@@ -175,14 +175,14 @@ const ClientHandoff = struct {
 /// `CompensationLink` slot or reports `CompensationLinkFailed`. A `free` entry
 /// takes a new request; a `done` one stays reserved until every completion it
 /// armed has landed, because their `user_data` still names the entry.
-const CompDial = struct {
+pub const CompDial = struct {
     const Self = @This();
 
     /// `free` is the only resting state. `connecting`, `greeting`,
     /// `reading_prefix` and `reading_body` are the four steps of one dial;
     /// `posting` owns the slot that reports the outcome; `done` is a dial on its
     /// way out.
-    const State = enum { free, connecting, greeting, reading_prefix, reading_body, posting, done };
+    pub const State = enum { free, connecting, greeting, reading_prefix, reading_body, posting, done };
 
     state: State = .free,
     fd: res_handle.SocketHandle = .{},
@@ -326,7 +326,7 @@ pub fn run(ctrl: *resources.Controller, role: resources.Role, logger: *resources
 }
 
 /// Handles one completion of this front's ring.
-fn handleCqe(ctx: *Ctx, cqe: zigring.CQE) void {
+pub fn handleCqe(ctx: *Ctx, cqe: zigring.CQE) void {
     const task_idx = cqe.taskIdx();
 
     if (task_idx == messages.StartWorkIdx) {
@@ -544,7 +544,7 @@ const GreetRoute = union(enum) {
     },
 };
 
-fn classifyGreet(
+pub fn classifyGreet(
     greet: cluster_transport.Greet,
     hosts: u32,
     own_host: u16,
@@ -719,7 +719,7 @@ fn handleGreetDeadline(ctx: *Ctx, task_idx: u64, entry_idx: u32) void {
 }
 
 /// The ordered §3.2 checks on a complete greet.
-fn onGreetComplete(ctx: *Ctx, entry_idx: u32) void {
+pub fn onGreetComplete(ctx: *Ctx, entry_idx: u32) void {
     const entry = &ctx.handshakes[entry_idx];
     const cfg = ctx.ctrl.cfg;
     const greet = cluster_transport.decodeGreet(&entry.greet);
@@ -795,7 +795,7 @@ fn beginReject(ctx: *Ctx, entry_idx: u32, verdict: cluster_transport.Verdict) vo
     };
 }
 
-fn handleReplySend(ctx: *Ctx, task_idx: u64, entry_idx: u32, cqe: zigring.CQE) void {
+pub fn handleReplySend(ctx: *Ctx, task_idx: u64, entry_idx: u32, cqe: zigring.CQE) void {
     ctx.ring.slots.del(task_idx);
     const entry = handshakeEntry(ctx, entry_idx) orelse return;
     if (entry.reply_idx != task_idx) return;
@@ -907,7 +907,7 @@ fn hasPendingPost(ctx: *const Ctx) bool {
 ///
 /// The deadline is armed before the first read, so a client that never sends a
 /// whole frame cannot hold the entry past `client_handshake_timeout`.
-fn beginClientGreet(ctx: *Ctx, accepted: *res_handle.SocketHandle) void {
+pub fn beginClientGreet(ctx: *Ctx, accepted: *res_handle.SocketHandle) void {
     const entry_idx = findFreeHandoff(ctx.handoffs) orelse {
         ctx.log.warn("client handoff table full, dropping connection", .{
             .ring_idx = ctx.front().ring_idx,
@@ -945,7 +945,7 @@ fn beginClientGreet(ctx: *Ctx, accepted: *res_handle.SocketHandle) void {
     armClientGreetRead(ctx, entry_idx);
 }
 
-fn findFreeHandoff(handoffs: []const ClientHandoff) ?u32 {
+pub fn findFreeHandoff(handoffs: []const ClientHandoff) ?u32 {
     for (handoffs, 0..) |entry, idx| {
         if (entry.state == .free) return @intCast(idx);
     }
@@ -1128,7 +1128,7 @@ const IndexChoice = union(enum) {
 /// `no_index_available`, while an open index whose gate is closed is
 /// `not_accepting` and the client may reconnect. The cursor moves only on a
 /// successful pick.
-fn chooseClientIndex(ctx: *Ctx, excluded: client_protocol.IndexSet) IndexChoice {
+pub fn chooseClientIndex(ctx: *Ctx, excluded: client_protocol.IndexSet) IndexChoice {
     const indexes = ctx.ctrl.cfg.indexes;
     var candidates: u16 = 0;
     var k: u16 = 0;
@@ -1302,7 +1302,7 @@ fn tryHandoff(ctx: *Ctx, entry_idx: u32) void {
 /// Takes a cross-task slot and writes the entry's payload there. Returns
 /// `false` when the pool is empty: the entry stays `posting` with no slot and
 /// the next pass tries again.
-fn claimHandoffSlot(ctrl: *resources.Controller, entry: *ClientHandoff) bool {
+pub fn claimHandoffSlot(ctrl: *resources.Controller, entry: *ClientHandoff) bool {
     const slot_idx = ctrl.cross_slots.acquire() catch |err| switch (err) {
         error.CrossTaskFull => return false,
     };
@@ -1330,7 +1330,7 @@ fn abandonHandoff(ctrl: *resources.Controller, entry: *ClientHandoff) void {
 
 /// The two refusals that defer the post to a later pass: the pool is empty or
 /// the SQ window is closed. Both leave the entry as it was.
-fn postDefers(err: anyerror) bool {
+pub fn postDefers(err: anyerror) bool {
     return err == error.RingFull or err == error.CrossTaskFull;
 }
 
@@ -1462,7 +1462,7 @@ fn closeHandoffForShutdown(ctx: *Ctx, entry_idx: u32) void {
     closeClientHandoff(ctx, entry_idx);
 }
 
-fn closeHandoffsForShutdown(ctx: *Ctx) void {
+pub fn closeHandoffsForShutdown(ctx: *Ctx) void {
     var idx: u32 = 0;
     while (idx < ctx.handoffs.len) : (idx += 1) {
         closeHandoffForShutdown(ctx, idx);
@@ -1477,7 +1477,7 @@ fn closeHandoffsForShutdown(ctx: *Ctx) void {
 /// name does not have is dropped with a log line and no descriptor: the index
 /// asked for something this front cannot resolve, and the design gives that
 /// client no frame to answer with.
-fn startDial(ctx: *Ctx, request: @FieldType(cross_task.CrossTask, "CompensationRequest")) void {
+pub fn startDial(ctx: *Ctx, request: @FieldType(cross_task.CrossTask, "CompensationRequest")) void {
     if (ctx.draining) {
         ctx.log.warn("compensation request dropped: the front is draining", .{
             .ring_idx = ctx.front().ring_idx,
@@ -2105,7 +2105,7 @@ fn dialsQuiescent(ctx: *const Ctx) bool {
 
 /// Drops every dial the front cannot finish before it stops. No index will use
 /// the descriptor or the failure slot, so the entry is abandoned outright.
-fn closeDialsForShutdown(ctx: *Ctx) void {
+pub fn closeDialsForShutdown(ctx: *Ctx) void {
     var idx: u32 = 0;
     while (idx < ctx.dials.len) : (idx += 1) {
         if (ctx.dials[idx].state == .free) continue;
@@ -2231,7 +2231,7 @@ fn handshakesQuiescent(ctx: *const Ctx) bool {
 /// own account, so only the tables this front owns keep the report back. Each
 /// entry of them returns to `free` only once every completion it armed has
 /// landed, which is why the three are asked together.
-fn readyToReport(ctx: *const Ctx) bool {
+pub fn readyToReport(ctx: *const Ctx) bool {
     return ctx.draining and handshakesQuiescent(ctx) and handoffsQuiescent(ctx) and dialsQuiescent(ctx);
 }
 
@@ -2299,7 +2299,7 @@ fn beginShutdown(ctx: *Ctx) void {
 /// index is chosen later, once the greeting's exclusion list is known: the
 /// front is the only side that still holds the descriptor, so it is the only
 /// side that can route the socket at all.
-fn routeAccepted(ctx: *Ctx, accepted: *res_handle.SocketHandle) void {
+pub fn routeAccepted(ctx: *Ctx, accepted: *res_handle.SocketHandle) void {
     beginClientGreet(ctx, accepted);
 }
 
@@ -2317,384 +2317,8 @@ fn reportDone(ctx: *Ctx) void {
     }
 }
 
-test "the front role carries only its ring index" {
-    const role: resources.Role = .{ .front = .{ .ring_idx = 0 } };
-    try std.testing.expectEqual(@as(u16, 0), role.front.ring_idx);
-    try std.testing.expectEqual(@as(u16, 0), role.ringIdx());
-    try std.testing.expectEqualStrings("front", role.name());
-}
-
-test "the greet checks run version, ring geometry, host and index in that order" {
-    const exponent: u8 = 12;
-
-    // A foreign version makes the rest of the layout unknown, so it wins even
-    // when the host and index are also illegal.
-    try std.testing.expectEqual(cluster_transport.Verdict.version_mismatch, switch (classifyGreet(
-        .{ .version = cluster_transport.VERSION + 1, .host_idx = 9, .index_idx = 9, .ring_ops_exponent = 4, .compensators_digest = @splat(0) },
-        2,
-        0,
-        4,
-        exponent,
-    )) {
-        .reject => |verdict| verdict,
-        .route => return error.TestUnexpectedResult,
-    });
-
-    // A foreign ring geometry is refused before the link exists.
-    try std.testing.expectEqual(cluster_transport.Verdict.ring_ops_mismatch, switch (classifyGreet(
-        .{ .version = cluster_transport.VERSION, .host_idx = 1, .index_idx = 0, .ring_ops_exponent = exponent + 1, .compensators_digest = @splat(0) },
-        2,
-        0,
-        4,
-        exponent,
-    )) {
-        .reject => |verdict| verdict,
-        .route => return error.TestUnexpectedResult,
-    });
-
-    // `host_idx >= hosts` and the own host are both invalid hosts.
-    try std.testing.expectEqual(cluster_transport.Verdict.invalid_host, switch (classifyGreet(
-        .{ .version = cluster_transport.VERSION, .host_idx = 2, .index_idx = 0, .ring_ops_exponent = exponent, .compensators_digest = @splat(0) },
-        2,
-        0,
-        4,
-        exponent,
-    )) {
-        .reject => |verdict| verdict,
-        .route => return error.TestUnexpectedResult,
-    });
-    try std.testing.expectEqual(cluster_transport.Verdict.invalid_host, switch (classifyGreet(
-        .{ .version = cluster_transport.VERSION, .host_idx = 1, .index_idx = 0, .ring_ops_exponent = exponent, .compensators_digest = @splat(0) },
-        2,
-        1,
-        4,
-        exponent,
-    )) {
-        .reject => |verdict| verdict,
-        .route => return error.TestUnexpectedResult,
-    });
-
-    // A host that names no target ring is the front's `unknown_index`.
-    try std.testing.expectEqual(cluster_transport.Verdict.unknown_index, switch (classifyGreet(
-        .{ .version = cluster_transport.VERSION, .host_idx = 1, .index_idx = 4, .ring_ops_exponent = exponent, .compensators_digest = @splat(0) },
-        2,
-        0,
-        4,
-        exponent,
-    )) {
-        .reject => |verdict| verdict,
-        .route => return error.TestUnexpectedResult,
-    });
-
-    const route = switch (classifyGreet(
-        .{ .version = cluster_transport.VERSION, .host_idx = 1, .index_idx = 3, .ring_ops_exponent = exponent, .compensators_digest = @splat(0) },
-        2,
-        0,
-        4,
-        exponent,
-    )) {
-        .route => |route| route,
-        .reject => return error.TestUnexpectedResult,
-    };
-    try std.testing.expectEqual(@as(u8, 1), route.host_idx);
-    try std.testing.expectEqual(@as(u16, 3), route.index_idx);
-    try std.testing.expectEqual(exponent, route.ring_ops_exponent);
-}
-
-test "a peer greet for a closed index is rejected with not_accepting" {
-    var fx: HandoffFixture = undefined;
-    try fx.initWithHosts(2);
-    defer fx.deinit();
-    // Ring 0 is the front's own; the index rings are never reached here.
-    try fx.openRings(1);
-
-    var handshakes: [1]PeerHandshake = .{.{ .state = .reading }};
-    var ctx = fx.postingCtx(&.{});
-    ctx.handshakes = &handshakes;
-
-    const pair = try socketPair();
-    handshakes[0].fd = fx.ctrl.adoptSocket(pair[0]);
-    var peer = fx.ctrl.adoptSocket(pair[1]);
-    defer fx.ctrl.closeSocket(&peer);
-
-    cluster_transport.encodeGreet(.{
-        .version = cluster_transport.VERSION,
-        .host_idx = 1,
-        .index_idx = 1,
-        .ring_ops_exponent = fx.cfg.ring_ops_exponent,
-        .compensators_digest = fx.ctrl.compensators_digest,
-    }, &handshakes[0].greet);
-
-    // Index 1 never reported `INITIALIZED`, so its gate is closed: the
-    // candidate is answered with the reject instead of being handed over.
-    try std.testing.expect(!fx.ctrl.accepts(1));
-    onGreetComplete(&ctx, 0);
-
-    var reply_bytes: [cluster_transport.REPLY_LEN]u8 = undefined;
-    const got = try posix.read(fx.ctrl.borrowSocket(&peer), &reply_bytes);
-    try std.testing.expectEqual(@as(usize, cluster_transport.REPLY_LEN), got);
-    const reply = try cluster_transport.decodeReply(&reply_bytes);
-    try std.testing.expectEqual(cluster_transport.Verdict.not_accepting, reply.verdict);
-
-    // The gate is read before anything else the route branch does: the entry
-    // never learnt which host it came from and never posted.
-    try std.testing.expectEqual(PeerHandshake.State.replying, handshakes[0].state);
-    try std.testing.expectEqual(@as(u8, 0), handshakes[0].host_idx);
-    try std.testing.expectEqual(@as(?u32, null), handshakes[0].post_slot);
-
-    // The reply's completion closes the number and settles the entry.
-    const reply_idx = handshakes[0].reply_idx.?;
-    const cqe = cqeBefore(&fx.ctrl.rings[0].ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
-        return error.RejectCqeTimeout;
-    try std.testing.expectEqual(cluster_transport.REPLY_LEN, cqe.res);
-    handleReplySend(&ctx, reply_idx, 0, cqe);
-    try std.testing.expectEqual(PeerHandshake.State.free, handshakes[0].state);
-    try std.testing.expect(!handshakes[0].fd.isHeld());
-}
-
-test "a peer greet from another registry is refused" {
-    var fx: HandoffFixture = undefined;
-    try fx.initWithHosts(2);
-    defer fx.deinit();
-    try fx.openRings(1);
-
-    var handshakes: [1]PeerHandshake = .{.{ .state = .reading }};
-    var ctx = fx.postingCtx(&.{});
-    ctx.handshakes = &handshakes;
-
-    const pair = try socketPair();
-    handshakes[0].fd = fx.ctrl.adoptSocket(pair[0]);
-    var peer = fx.ctrl.adoptSocket(pair[1]);
-    defer fx.ctrl.closeSocket(&peer);
-
-    // Everything else is legal; only the registry digest differs, and a peer
-    // deriving different `compensator_id`s could not be compensated for the
-    // sessions this side creates.
-    var digest = fx.ctrl.compensators_digest;
-    digest[0] +%= 1;
-    cluster_transport.encodeGreet(.{
-        .version = cluster_transport.VERSION,
-        .host_idx = 1,
-        .index_idx = 0,
-        .ring_ops_exponent = fx.cfg.ring_ops_exponent,
-        .compensators_digest = digest,
-    }, &handshakes[0].greet);
-
-    onGreetComplete(&ctx, 0);
-
-    var reply_bytes: [cluster_transport.REPLY_LEN]u8 = undefined;
-    const got = try posix.read(fx.ctrl.borrowSocket(&peer), &reply_bytes);
-    try std.testing.expectEqual(@as(usize, cluster_transport.REPLY_LEN), got);
-    const reply = try cluster_transport.decodeReply(&reply_bytes);
-    try std.testing.expectEqual(cluster_transport.Verdict.compensators_mismatch, reply.verdict);
-
-    // The candidate was never handed to an index.
-    try std.testing.expectEqual(PeerHandshake.State.replying, handshakes[0].state);
-    try std.testing.expectEqual(@as(?u32, null), handshakes[0].post_slot);
-
-    const reply_idx = handshakes[0].reply_idx.?;
-    const cqe = cqeBefore(&fx.ctrl.rings[0].ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
-        return error.RejectCqeTimeout;
-    handleReplySend(&ctx, reply_idx, 0, cqe);
-    try std.testing.expectEqual(PeerHandshake.State.free, handshakes[0].state);
-}
-
-test "reply rejects a mismatched ring exponent" {
-    const local: u8 = 12;
-
-    // The acceptor's verdict for a peer of another geometry is carried in the
-    // reply, so the dialer reads it as an ordinary reject.
-    const route = classifyGreet(
-        .{ .version = cluster_transport.VERSION, .host_idx = 1, .index_idx = 0, .ring_ops_exponent = 8, .compensators_digest = @splat(0) },
-        2,
-        0,
-        4,
-        local,
-    );
-    const verdict = switch (route) {
-        .reject => |v| v,
-        .route => return error.TestUnexpectedResult,
-    };
-    try std.testing.expectEqual(cluster_transport.Verdict.ring_ops_mismatch, verdict);
-
-    var bytes: [cluster_transport.REPLY_LEN]u8 = undefined;
-    cluster_transport.encodeReply(.{
-        .version = cluster_transport.VERSION,
-        .host_idx = 0,
-        .index_idx = 0xFFFF,
-        .ring_ops_exponent = local,
-        .verdict = verdict,
-        .compensators_digest = @splat(0),
-    }, &bytes);
-    const reply = try cluster_transport.decodeReply(&bytes);
-    try std.testing.expectEqual(verdict, reply.verdict);
-    try std.testing.expectEqual(local, reply.ring_ops_exponent);
-}
-
-test "a handshake entry is settled only after its completions land" {
-    var entry = PeerHandshake{ .state = .done };
-    try std.testing.expect(entry.settled());
-
-    // A read still in flight keeps the slot reserved for its CQE.
-    entry.read_idx = 7;
-    entry.state = .done;
-    try std.testing.expect(!entry.settled());
-    entry.read_idx = null;
-    try std.testing.expect(entry.settled());
-
-    // An unposted hand-over still owns both its descriptor and its slot.
-    entry.state = .posting;
-    entry.fd = res_handle.adopt(3);
-    entry.post_slot = 4;
-    try std.testing.expect(!entry.settled());
-}
-/// The controller, the logger and the socket pairs a hand-off test needs: real
-/// shared arrays and a real slot pool, no threads.
-const HandoffFixture = struct {
-    cfg: config.Config = undefined,
-    ctrl: resources.Controller = undefined,
-    log: *resources.LoggerStuff = undefined,
-    /// Peer ends of the pairs the tests watch for end-of-stream.
-    peers: [4]res_handle.SocketHandle = @splat(.{}),
-    peers_len: usize = 0,
-    /// How many of the controller's rings `openRings` initialized. They are
-    /// torn down before the controller, as a thread's own ring is.
-    rings_open: u16 = 0,
-    fn init(self: *HandoffFixture) !void {
-        try self.initWithHosts(1);
-    }
-
-    /// The same fixture over a replication group of `hosts` nodes: `2` makes a
-    /// greet that names a peer routable, while the default single-host WAL
-    /// keeps every host but the own one out.
-    fn initWithHosts(self: *HandoffFixture, hosts: u32) !void {
-        try self.initWith(hosts, .{}, 5);
-    }
-
-    /// The same fixture with a compensator registry and a chosen handshake
-    /// deadline; the dial table reads both from the config.
-    fn initWith(
-        self: *HandoffFixture,
-        hosts: u32,
-        compensators: config.Compensators,
-        handshake_timeout_secs: i64,
-    ) !void {
-        self.peers = @splat(.{});
-        self.peers_len = 0;
-        self.rings_open = 0;
-        self.cfg.indexes = 2;
-        self.cfg.elephants = 1;
-        self.cfg.host_index = 0;
-        self.cfg.queue_depth = 64;
-        self.cfg.cross_task_slots = 8;
-        self.cfg.sqpoll_threads = 1;
-        self.cfg.wal = .{ .shmem = .{ .shm = "shm", .dir = "wal", .hosts = hosts } };
-        self.cfg.cluster = null;
-        self.cfg.snapshots = .{};
-        self.cfg.compensators = compensators;
-        self.cfg.ring_slots_capacity = 4096;
-        self.cfg.client_handshake_timeout = config.seconds(handshake_timeout_secs);
-        self.cfg.shard_ping_timeout = config.seconds(10);
-        self.cfg.shard_pulse_timeout = config.milliseconds(4000);
-        self.cfg.compensator_dials = 8;
-        self.cfg.max_client_conns = 4;
-        self.cfg.accept_backlog = 8;
-        self.cfg.pending_handoffs = 4;
-        self.cfg.logging = .{
-            .method = .{ .json = {} },
-            .pool_capacity = 64,
-            .pool_frame_size = config.bytes(1024),
-        };
-        try self.ctrl.init(std.testing.allocator, &self.cfg);
-        try self.ctrl.initHandshakeBufs();
-        self.log = try self.ctrl.getInitLogger();
-    }
-
-    fn deinit(self: *HandoffFixture) void {
-        for (self.peers[0..self.peers_len]) |*peer| self.ctrl.closeSocket(peer);
-        self.ctrl.releaseLogger(self.log);
-        while (self.rings_open > 0) {
-            self.rings_open -= 1;
-            self.ctrl.rings[self.rings_open].deinit();
-        }
-        self.ctrl.deinit();
-    }
-
-    /// Initializes the rings a posting test needs: ring 0 is the front's, the
-    /// rest stand in for the index rings a hand-over addresses.
-    fn openRings(self: *HandoffFixture, subjects: u16) !void {
-        while (self.rings_open < subjects) {
-            try self.ctrl.initRing(self.rings_open, 1);
-            self.rings_open += 1;
-        }
-    }
-
-    /// A connected pair: the returned handle is the front's end, the peer end
-    /// stays with the fixture so the test can see the close.
-    fn connect(self: *HandoffFixture) !res_handle.SocketHandle {
-        const fds = try socketPair();
-        self.peers[self.peers_len] = self.ctrl.adoptSocket(fds[1]);
-        self.peers_len += 1;
-        return self.ctrl.adoptSocket(fds[0]);
-    }
-
-    fn peerEnd(self: *HandoffFixture, idx: usize) *res_handle.SocketHandle {
-        return &self.peers[idx];
-    }
-
-    /// Opens every index's accept gate, as `runThread` does before the index
-    /// reports `INITIALIZED`.
-    fn openGates(self: *HandoffFixture) void {
-        var k: u16 = 0;
-        while (k < self.cfg.indexes) : (k += 1) self.ctrl.setAccepting(k, true);
-    }
-
-    /// A front context over `handoffs`. The ring is left unset: every path the
-    /// tests take stops before the io_uring step.
-    fn ctx(self: *HandoffFixture, handoffs: []ClientHandoff) Ctx {
-        return .{
-            .ctrl = &self.ctrl,
-            .role = .{ .front = .{ .ring_idx = 0 } },
-            .ring = undefined,
-            .log = &self.log.logger,
-            .handoffs = handoffs,
-        };
-    }
-
-    /// A front context over `handoffs` on a real ring, for the paths that
-    /// submit to io_uring.
-    fn postingCtx(self: *HandoffFixture, handoffs: []ClientHandoff) Ctx {
-        return .{
-            .ctrl = &self.ctrl,
-            .role = .{ .front = .{ .ring_idx = 0 } },
-            .ring = &self.ctrl.rings[0],
-            .log = &self.log.logger,
-            .handoffs = handoffs,
-        };
-    }
-
-    /// A front context over `dials` on a real ring: every dial path submits to
-    /// io_uring, so there is no ring-less variant.
-    fn dialCtx(self: *HandoffFixture, dials: []CompDial) Ctx {
-        return .{
-            .ctrl = &self.ctrl,
-            .role = .{ .front = .{ .ring_idx = 0 } },
-            .ring = &self.ctrl.rings[0],
-            .log = &self.log.logger,
-            .dials = dials,
-        };
-    }
-};
-
-fn socketPair() ![2]posix.fd_t {
-    var fds: [2]posix.fd_t = undefined;
-    const res = std.os.linux.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, &fds);
-    if (std.os.linux.errno(res) != .SUCCESS) return error.SocketPairFailed;
-    return fds;
-}
-
 /// Spins until `ring` yields one completion or the deadline passes.
-fn cqeBefore(ring: *zigring.Ring, deadline_ns: u64) ?zigring.CQE {
+pub fn cqeBefore(ring: *zigring.Ring, deadline_ns: u64) ?zigring.CQE {
     while (zigring.monotonicNs() < deadline_ns) {
         if (ring.popCQE()) |cqe| return cqe;
         std.atomic.spinLoopHint();
@@ -2704,7 +2328,7 @@ fn cqeBefore(ring: *zigring.Ring, deadline_ns: u64) ?zigring.CQE {
 
 /// The direct greeting a test client sends: the version, no exclusions, one
 /// optional name and the client's own two timeouts.
-fn encodeClientGreet(storage: []u8, name: []const u8, ping: u64, pulse: u64) ![]const u8 {
+pub fn encodeClientGreet(storage: []u8, name: []const u8, ping: u64, pulse: u64) ![]const u8 {
     const total = try client_protocol.encodeFrame(storage, .handshake, .{ .handshake = .{
         .version = client_protocol.VERSION,
         .compensator = name,
@@ -2724,7 +2348,7 @@ const GreetRun = struct {
 
 /// One full direct greeting: the client's frame goes out, the front answers it
 /// and posts the hand-over, or closes the socket after a refusal.
-fn runClientGreet(ctx: *Ctx, peer: posix.fd_t, greet: []const u8, deadline_ns: u64) !GreetRun {
+pub fn runClientGreet(ctx: *Ctx, peer: posix.fd_t, greet: []const u8, deadline_ns: u64) !GreetRun {
     try writeExact(peer, greet, deadline_ns);
 
     var greeting = GreetRun{};
@@ -2774,524 +2398,13 @@ fn awaitHandoffPost(ctx: *Ctx, deadline_ns: u64) ?u32 {
     return null;
 }
 
-test "a handoff retries after a full cross-task pool" {
-    var fx: HandoffFixture = undefined;
-    try fx.init();
-    defer fx.deinit();
-
-    // Every slot is out, so the payload cannot be written yet.
-    var held: [8]u32 = undefined;
-    for (&held) |*slot| slot.* = try fx.ctrl.cross_slots.acquire();
-
-    var entry = ClientHandoff{ .state = .posting, .index_idx = 1 };
-    entry.fd = try fx.connect();
-    defer {
-        if (entry.post_slot) |slot| fx.ctrl.cross_slots.release(slot);
-        fx.ctrl.closeSocket(&entry.fd);
-    }
-
-    try std.testing.expect(!claimHandoffSlot(&fx.ctrl, &entry));
-    try std.testing.expectEqual(ClientHandoff.State.posting, entry.state);
-    try std.testing.expectEqual(@as(?u32, null), entry.post_slot);
-    try std.testing.expect(entry.fd.isHeld());
-    try std.testing.expectEqual(@as(usize, 0), fx.ctrl.cross_slots.freeCount());
-
-    // One release later the next pass claims the slot: that is the retry.
-    fx.ctrl.cross_slots.release(held[0]);
-    try std.testing.expect(claimHandoffSlot(&fx.ctrl, &entry));
-    try std.testing.expectEqual(@as(?u32, held[0]), entry.post_slot);
-    try std.testing.expectEqual(@as(u16, 1), fx.ctrl.cross_slots.at(held[0]).ClientLink.index_idx);
-}
-
-test "a handoff keeps its slot while the ring refuses" {
-    var fx: HandoffFixture = undefined;
-    try fx.init();
-    defer fx.deinit();
-
-    // The SQ window and the pool are the two deferrals; a dead descriptor is
-    // not one of them.
-    try std.testing.expect(postDefers(error.RingFull));
-    try std.testing.expect(postDefers(error.CrossTaskFull));
-    try std.testing.expect(!postDefers(error.RingClosed));
-
-    var entry = ClientHandoff{ .state = .posting, .index_idx = 1 };
-    entry.fd = try fx.connect();
-    defer {
-        if (entry.post_slot) |slot| fx.ctrl.cross_slots.release(slot);
-        fx.ctrl.closeSocket(&entry.fd);
-    }
-    try std.testing.expect(claimHandoffSlot(&fx.ctrl, &entry));
-    const slot = entry.post_slot.?;
-
-    // A deferral returns from `tryHandoff` before anything is released, so the
-    // payload, the slot and the descriptor all stay with the entry.
-    try std.testing.expectEqual(@as(?u32, slot), entry.post_slot);
-    try std.testing.expectEqual(ClientHandoff.State.posting, entry.state);
-    try std.testing.expect(entry.fd.isHeld());
-    const payload = fx.ctrl.cross_slots.at(slot).ClientLink;
-    try std.testing.expectEqual(@as(posix.fd_t, entry.fd.fd), payload.fd);
-    try std.testing.expectEqual(@as(u16, 1), payload.index_idx);
-}
-
-test "an exhausted handoff table refuses the connection" {
-    var fx: HandoffFixture = undefined;
-    try fx.init();
-    defer fx.deinit();
-
-    var table: [2]ClientHandoff = @splat(.{ .state = .greeting });
-    var ctx = fx.ctx(&table);
-
-    var accepted = try fx.connect();
-    beginClientGreet(&ctx, &accepted);
-
-    // Nothing was queued: the front keeps no backlog of its own.
-    try std.testing.expect(!accepted.isHeld());
-    try std.testing.expectEqual(@as(?u32, null), findFreeHandoff(&table));
-
-    // The number really went away: the peer reads end of stream.
-    var byte: [1]u8 = undefined;
-    try std.testing.expectEqual(@as(usize, 0), try posix.read(fx.peerEnd(0).fd, &byte));
-}
-
-test "a shutdown closes every pending handoff" {
-    var fx: HandoffFixture = undefined;
-    try fx.init();
-    defer fx.deinit();
-
-    var table: [3]ClientHandoff = @splat(.{});
-    var ctx = fx.ctx(&table);
-
-    // One entry with a claimed slot, one still waiting for the pool, one free.
-    table[0] = .{ .state = .posting, .index_idx = 0 };
-    table[0].fd = try fx.connect();
-    try std.testing.expect(claimHandoffSlot(&fx.ctrl, &table[0]));
-    table[1] = .{ .state = .posting, .index_idx = 1 };
-    table[1].fd = try fx.connect();
-
-    closeHandoffsForShutdown(&ctx);
-
-    for (table) |entry| {
-        try std.testing.expectEqual(ClientHandoff.State.free, entry.state);
-        try std.testing.expect(!entry.fd.isHeld());
-        try std.testing.expectEqual(@as(?u32, null), entry.post_slot);
-    }
-    // The claimed slot went back to the pool with its entry.
-    try std.testing.expectEqual(@as(usize, 8), fx.ctrl.cross_slots.freeCount());
-
-    // Both descriptors are closed, not left to the process exit.
-    var byte: [1]u8 = undefined;
-    try std.testing.expectEqual(@as(usize, 0), try posix.read(fx.peerEnd(0).fd, &byte));
-    try std.testing.expectEqual(@as(usize, 0), try posix.read(fx.peerEnd(1).fd, &byte));
-}
-test "the front stops without waiting for its indexes" {
-    var fx: HandoffFixture = undefined;
-    try fx.init();
-    defer fx.deinit();
-
-    var table: [1]ClientHandoff = @splat(.{});
-    var ctx = fx.ctx(&table);
-
-    // A front that was not asked to stop reports nothing.
-    try std.testing.expect(!readyToReport(&ctx));
-
-    // Once the drain starts the front reports on its own account: this fixture
-    // never hears from either index, and there is no per-index bookkeeping
-    // left to consult.
-    ctx.draining = true;
-    try std.testing.expect(readyToReport(&ctx));
-
-    // Its own handshake cancellations still hold the report back.
-    var entries: [1]PeerHandshake = .{.{ .state = .reading }};
-    ctx.handshakes = &entries;
-    try std.testing.expect(!readyToReport(&ctx));
-    entries[0] = .{ .state = .free };
-    try std.testing.expect(readyToReport(&ctx));
-}
-
-test "the gate skips an index that does not accept" {
-    var fx: HandoffFixture = undefined;
-    try fx.init();
-    defer fx.deinit();
-
-    // Index 0 is closed, index 1 accepts: the round robin skips the first and
-    // leaves the cursor after the index it picked.
-    fx.ctrl.setAccepting(1, true);
-    var table: [2]ClientHandoff = @splat(.{});
-    var ctx = fx.ctx(&table);
-    try std.testing.expectEqual(@as(u16, 0), ctx.round_robin);
-
-    const first = chooseClientIndex(&ctx, .{});
-    try std.testing.expectEqual(@as(u16, 1), first.index);
-    try std.testing.expectEqual(@as(u16, 0), ctx.round_robin);
-
-    // The cursor did not move past the closed index, so once index 0 opens it
-    // takes the next connection: a closed index never keeps its share away.
-    fx.ctrl.setAccepting(0, true);
-    const second = chooseClientIndex(&ctx, .{});
-    try std.testing.expectEqual(@as(u16, 0), second.index);
-    try std.testing.expectEqual(@as(u16, 1), ctx.round_robin);
-
-    // An excluded index is never picked, even when it is the cursor's turn.
-    var excluded_storage: [4]u8 = undefined;
-    const excluded = try client_protocol.IndexSet.fromValues(&excluded_storage, &.{0});
-    const third = chooseClientIndex(&ctx, excluded);
-    try std.testing.expectEqual(@as(u16, 1), third.index);
-
-    // Every index excluded is its own refusal, distinct from a closed gate.
-    const all = try client_protocol.IndexSet.fromValues(&excluded_storage, &.{ 0, 1 });
-    switch (chooseClientIndex(&ctx, all)) {
-        .refused => |code| try std.testing.expectEqual(client_protocol.Code.no_index_available, code),
-        .index => return error.UnexpectedIndex,
-    }
-}
-
-test "nobody accepting answers not accepting" {
-    var fx: HandoffFixture = undefined;
-    try fx.init();
-    defer fx.deinit();
-
-    // Every gate is still closed: no index has reported `INITIALIZED`.
-    var table: [2]ClientHandoff = @splat(.{});
-    var ctx = fx.ctx(&table);
-
-    switch (chooseClientIndex(&ctx, .{})) {
-        .refused => |code| try std.testing.expectEqual(client_protocol.Code.not_accepting, code),
-        .index => return error.UnexpectedIndex,
-    }
-
-    // A draining front refuses the same way, whatever the gates say.
-    fx.openGates();
-    ctx.draining = true;
-    switch (chooseClientIndex(&ctx, .{})) {
-        .refused => |code| try std.testing.expectEqual(client_protocol.Code.not_accepting, code),
-        .index => return error.UnexpectedIndex,
-    }
-}
-
-test "an accepted client is greeted and posted to its index ring" {
-    var fx: HandoffFixture = undefined;
-    try fx.initWith(1, config.Compensators.marker, 5);
-    defer fx.deinit();
-    // Ring 0 is the front's; rings 1 and 2 stand in for the two indexes.
-    try fx.openRings(3);
-    fx.openGates();
-
-    var table: [2]ClientHandoff = @splat(.{});
-    var ctx = fx.postingCtx(&table);
-    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
-
-    var accepted = try fx.connect();
-    const handed = fx.ctrl.borrowSocket(&accepted);
-    const free_before = fx.ctrl.cross_slots.freeCount();
-    routeAccepted(&ctx, &accepted);
-
-    var greet_storage: [64]u8 = undefined;
-    const greet = try encodeClientGreet(&greet_storage, "marker", 4, 1800);
-    var greeting = try runClientGreet(&ctx, fx.peerEnd(0).fd, greet, deadline);
-    const slot = greeting.slot orelse return error.HandoffPostTimeout;
-
-    // The answer names the chosen index, the total count and the shard's
-    // timeouts; the client checks the predicates against them itself.
-    const decoded = try client_protocol.decode(greeting.body[0..greeting.len]);
-    try std.testing.expectEqual(client_protocol.Op.handshake_result, decoded.op);
-    const result = switch (decoded.args) {
-        .handshake_result => |value| value,
-        else => return error.UnexpectedAnswer,
-    };
-    try std.testing.expectEqual(@as(?client_protocol.CommitError, null), result.err);
-    try std.testing.expectEqual(@as(u16, 0), result.index_id);
-    try std.testing.expectEqual(@as(u16, 2), result.num_indexes);
-    try std.testing.expectEqual(@as(u64, 10), result.shard_ping_timeout_s);
-    try std.testing.expectEqual(@as(u64, 4000), result.shard_pulse_timeout_ms);
-
-    // The front kept nothing: not the descriptor, not the table entry, not a
-    // second reference to the slot the payload sits in.
-    try std.testing.expectEqual(@as(u16, 1), ctx.round_robin);
-    try std.testing.expect(!accepted.isHeld());
-    try std.testing.expectEqual(ClientHandoff.State.free, table[0].state);
-    try std.testing.expectEqual(free_before - 1, fx.ctrl.cross_slots.freeCount());
-
-    // The post went to the ring `1 + index_idx` names, carrying the name and
-    // the winning timeouts.
-    const link = fx.ctrl.cross_slots.at(slot).ClientLink;
-    try std.testing.expectEqual(@as(posix.fd_t, handed), link.fd);
-    try std.testing.expectEqual(@as(u16, 0), link.index_idx);
-    try std.testing.expectEqual(@as(u16, 1), link.compensator_id);
-    try std.testing.expectEqual(@as(u16, 4), link.ping_timeout_s);
-    try std.testing.expectEqual(@as(u16, 1800), link.pulse_refresh_ms);
-
-    // Stand in for the receiver: release the slot, then close the adopted
-    // number.
-    fx.ctrl.cross_slots.release(slot);
-    var adopted = fx.ctrl.adoptSocket(link.fd);
-    fx.ctrl.closeSocket(&adopted);
-}
-
-test "the front never touches a descriptor after the handover" {
-    var fx: HandoffFixture = undefined;
-    try fx.init();
-    defer fx.deinit();
-    try fx.openRings(3);
-    fx.openGates();
-
-    var table: [1]ClientHandoff = @splat(.{});
-    var ctx = fx.postingCtx(&table);
-    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
-
-    var accepted = try fx.connect();
-    const handed = fx.ctrl.borrowSocket(&accepted);
-    routeAccepted(&ctx, &accepted);
-
-    var greet_storage: [64]u8 = undefined;
-    const greet = try encodeClientGreet(&greet_storage, "", 4, 1800);
-    const greeting = try runClientGreet(&ctx, fx.peerEnd(0).fd, greet, deadline);
-    const slot = greeting.slot orelse return error.HandoffPostTimeout;
-    try std.testing.expect(!accepted.isHeld());
-
-    // A shutdown pass over the table must not close a number the index now
-    // owns: no entry names it, so nothing is released.
-    closeHandoffsForShutdown(&ctx);
-    try std.testing.expectEqual(ClientHandoff.State.free, table[0].state);
-
-    // Both ends are still live: the peer writes, the handed-over number reads.
-    const byte = [1]u8{'x'};
-    try res_handle.writeAll(fx.peerEnd(0).fd, &byte);
-    var got: [1]u8 = undefined;
-    try std.testing.expectEqual(@as(usize, 1), try posix.read(handed, &got));
-    try std.testing.expectEqual(@as(u8, 'x'), got[0]);
-
-    // Only the receiver releases the slot; the test stands in for it, then
-    // closes the number the index owns.
-    fx.ctrl.cross_slots.release(slot);
-    var adopted = fx.ctrl.adoptSocket(handed);
-    fx.ctrl.closeSocket(&adopted);
-}
-
-test "a greeting with a wrong version is refused and the socket closed" {
-    var fx: HandoffFixture = undefined;
-    try fx.init();
-    defer fx.deinit();
-    try fx.openRings(2);
-    fx.openGates();
-
-    var table: [1]ClientHandoff = @splat(.{});
-    var ctx = fx.postingCtx(&table);
-    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
-
-    var accepted = try fx.connect();
-    routeAccepted(&ctx, &accepted);
-    var greet_storage: [64]u8 = undefined;
-    const greet_len = try client_protocol.encodeFrame(&greet_storage, .handshake, .{ .handshake = .{
-        .version = client_protocol.VERSION + 1,
-        .client_ping_timeout_s = 4,
-        .client_pulse_refresh_ms = 1800,
-    } });
-    const greet = greet_storage[0..greet_len];
-
-    const greeting = try runClientGreet(&ctx, fx.peerEnd(0).fd, greet, deadline);
-    try std.testing.expectEqual(@as(?u32, null), greeting.slot);
-    const decoded = try client_protocol.decode(greeting.body[0..greeting.len]);
-    const result = switch (decoded.args) {
-        .handshake_result => |value| value,
-        else => return error.UnexpectedAnswer,
-    };
-    const refusal = result.err orelse return error.ExpectedRefusal;
-    try std.testing.expectEqual(@backingInt(client_protocol.Code.version_mismatch), refusal.code);
-
-    // The front closed the number it had accepted.
-    try std.testing.expect(!accepted.isHeld());
-    try std.testing.expectEqual(ClientHandoff.State.free, table[0].state);
-
-    var byte: [1]u8 = undefined;
-    try std.testing.expectEqual(@as(usize, 0), try posix.read(fx.peerEnd(0).fd, &byte));
-}
-
-test "an unknown name is an unsupported compensator" {
-    var fx: HandoffFixture = undefined;
-    try fx.init();
-    defer fx.deinit();
-    try fx.openRings(2);
-    fx.openGates();
-
-    var table: [1]ClientHandoff = @splat(.{});
-    var ctx = fx.postingCtx(&table);
-    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
-
-    var accepted = try fx.connect();
-    routeAccepted(&ctx, &accepted);
-    var greet_storage: [64]u8 = undefined;
-    const greet = try encodeClientGreet(&greet_storage, "another", 4, 1800);
-
-    const greeting = try runClientGreet(&ctx, fx.peerEnd(0).fd, greet, deadline);
-    try std.testing.expectEqual(@as(?u32, null), greeting.slot);
-    const decoded = try client_protocol.decode(greeting.body[0..greeting.len]);
-    const result = switch (decoded.args) {
-        .handshake_result => |value| value,
-        else => return error.UnexpectedAnswer,
-    };
-    const refusal = result.err orelse return error.ExpectedRefusal;
-    try std.testing.expectEqual(@backingInt(client_protocol.Code.unsupported_compensator), refusal.code);
-}
-
-test "the ping and pulse predicates are strict" {
-    var fx: HandoffFixture = undefined;
-    try fx.init();
-    defer fx.deinit();
-    try fx.openRings(2);
-    fx.openGates();
-
-    var table: [1]ClientHandoff = @splat(.{});
-    var ctx = fx.postingCtx(&table);
-    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
-
-    // Ten seconds of shard ping pass 4 and refuse 5; four seconds of shard
-    // pulse pass 1800 ms and refuse 2000 ms.
-    var accepted = try fx.connect();
-    routeAccepted(&ctx, &accepted);
-    var greet_storage: [64]u8 = undefined;
-    const greet = try encodeClientGreet(&greet_storage, "", 5, 1800);
-    const greeting = try runClientGreet(&ctx, fx.peerEnd(0).fd, greet, deadline);
-    try std.testing.expectEqual(@as(?u32, null), greeting.slot);
-    const decoded = try client_protocol.decode(greeting.body[0..greeting.len]);
-    const result = switch (decoded.args) {
-        .handshake_result => |value| value,
-        else => return error.UnexpectedAnswer,
-    };
-    const refusal = result.err orelse return error.ExpectedRefusal;
-    try std.testing.expectEqual(@backingInt(client_protocol.Code.ping_timeout_mismatch), refusal.code);
-}
-
-test "the first frame must be a handshake" {
-    var fx: HandoffFixture = undefined;
-    try fx.init();
-    defer fx.deinit();
-    try fx.openRings(2);
-    fx.openGates();
-
-    var table: [1]ClientHandoff = @splat(.{});
-    var ctx = fx.postingCtx(&table);
-    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
-
-    var accepted = try fx.connect();
-    routeAccepted(&ctx, &accepted);
-
-    // A session operation before the greeting is `bad_greet`, and the socket is
-    // closed after the refusal frame.
-    var storage: [64]u8 = undefined;
-    const len = try client_protocol.encodeFrame(&storage, .pulse, .{ .pulse = .{ .session_id = 7 } });
-    const greeting = try runClientGreet(&ctx, fx.peerEnd(0).fd, storage[0..len], deadline);
-    try std.testing.expectEqual(@as(?u32, null), greeting.slot);
-    const decoded = try client_protocol.decode(greeting.body[0..greeting.len]);
-    const result = switch (decoded.args) {
-        .handshake_result => |value| value,
-        else => return error.UnexpectedAnswer,
-    };
-    const refusal = result.err orelse return error.ExpectedRefusal;
-    try std.testing.expectEqual(@backingInt(client_protocol.Code.bad_greet), refusal.code);
-    var byte: [1]u8 = undefined;
-    try std.testing.expectEqual(@as(usize, 0), try posix.read(fx.peerEnd(0).fd, &byte));
-}
-
-test "a greeting longer than the deadline closes without a frame" {
-    var fx: HandoffFixture = undefined;
-    // A zero-second deadline is an immediate timer; the config validation that
-    // refuses it in production is not what this path is about.
-    try fx.initWith(1, .{}, 0);
-    defer fx.deinit();
-    try fx.openRings(2);
-    fx.openGates();
-
-    var table: [1]ClientHandoff = @splat(.{});
-    var ctx = fx.postingCtx(&table);
-    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
-
-    var accepted = try fx.connect();
-    routeAccepted(&ctx, &accepted);
-
-    // Nothing is written: the deadline is what ends the exchange. The front
-    // closes the socket and sends no refusal frame (§4.1).
-    while (zigring.monotonicNs() < deadline) {
-        while (ctx.ring.ring.popCQE()) |cqe| handleCqe(&ctx, cqe);
-        if (table[0].state == .free) break;
-        std.atomic.spinLoopHint();
-    }
-    try std.testing.expectEqual(ClientHandoff.State.free, table[0].state);
-
-    var byte: [1]u8 = undefined;
-    try std.testing.expectEqual(@as(usize, 0), try posix.read(fx.peerEnd(0).fd, &byte));
-}
-
-test "a pulse interval that breaks the predicate is refused" {
-    var fx: HandoffFixture = undefined;
-    try fx.init();
-    defer fx.deinit();
-    try fx.openRings(2);
-    fx.openGates();
-
-    var table: [1]ClientHandoff = @splat(.{});
-    var ctx = fx.postingCtx(&table);
-    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
-
-    var accepted = try fx.connect();
-    routeAccepted(&ctx, &accepted);
-
-    // Four seconds of shard pulse refuse 2000 ms: the predicate is strict.
-    var greet_storage: [64]u8 = undefined;
-    const greet = try encodeClientGreet(&greet_storage, "", 4, 2000);
-    const greeting = try runClientGreet(&ctx, fx.peerEnd(0).fd, greet, deadline);
-    try std.testing.expectEqual(@as(?u32, null), greeting.slot);
-    const decoded = try client_protocol.decode(greeting.body[0..greeting.len]);
-    const result = switch (decoded.args) {
-        .handshake_result => |value| value,
-        else => return error.UnexpectedAnswer,
-    };
-    const refusal = result.err orelse return error.ExpectedRefusal;
-    try std.testing.expectEqual(@backingInt(client_protocol.Code.pulse_timeout_mismatch), refusal.code);
-}
-
 // The compensator dial's own harness: a loopback listener stands in for one
 // configured address, and the test plays the compensator on the accepted end.
-
-/// One loopback listener whose port the kernel chose. The accepted sockets are
-/// non-blocking, so the test waits on them with `poll` rather than blocking the
-/// whole suite on a front that never answers.
-const DialPeer = struct {
-    fd: posix.fd_t,
-    port: u16,
-
-    fn open() !DialPeer {
-        const raw = std.os.linux.socket(
-            posix.AF.INET,
-            posix.SOCK.STREAM | posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC,
-            posix.IPPROTO.TCP,
-        );
-        if (std.os.linux.errno(raw) != .SUCCESS) return error.SocketFailed;
-        const fd: posix.fd_t = @intCast(raw);
-        errdefer _ = std.os.linux.close(fd);
-
-        var addr = posix.sockaddr.in{ .family = posix.AF.INET, .port = 0, .addr = 0 };
-        if (std.os.linux.errno(std.os.linux.bind(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.in))) != .SUCCESS) {
-            return error.BindFailed;
-        }
-        if (std.os.linux.errno(std.os.linux.listen(fd, 8)) != .SUCCESS) return error.ListenFailed;
-
-        var bound: posix.sockaddr.in = undefined;
-        var len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
-        if (std.os.linux.errno(std.os.linux.getsockname(fd, @ptrCast(&bound), &len)) != .SUCCESS) {
-            return error.NameFailed;
-        }
-        return .{ .fd = fd, .port = std.mem.bigToNative(u16, bound.port) };
-    }
-
-    fn deinit(self: DialPeer) void {
-        _ = std.os.linux.close(self.fd);
-    }
-};
 
 /// A registry with one name, `grant`, over `conns`. `entry` is the caller's
 /// storage: the controller borrows the name and the address list from the
 /// config it is handed, so they must outlive it.
-fn dialRegistry(entry: *config.Compensators.Entry, conns: []const state.NetworkAddr) config.Compensators {
+pub fn dialRegistry(entry: *config.Compensators.Entry, conns: []const state.NetworkAddr) config.Compensators {
     entry.* = .{
         .name = "grant",
         .conns = conns,
@@ -3303,7 +2416,7 @@ fn dialRegistry(entry: *config.Compensators.Entry, conns: []const state.NetworkA
     return .{ .entries = entry[0..1] };
 }
 
-fn waitFd(fd: posix.fd_t, events: i16, deadline_ns: u64) !void {
+pub fn waitFd(fd: posix.fd_t, events: i16, deadline_ns: u64) !void {
     const now = zigring.monotonicNs();
     if (now >= deadline_ns) return error.IoTimeout;
     const left_ns = deadline_ns - now;
@@ -3316,7 +2429,7 @@ fn waitFd(fd: posix.fd_t, events: i16, deadline_ns: u64) !void {
     if (ready == 0) return error.IoTimeout;
 }
 
-fn readExact(fd: posix.fd_t, dst: []u8, deadline_ns: u64) !void {
+pub fn readExact(fd: posix.fd_t, dst: []u8, deadline_ns: u64) !void {
     var got: usize = 0;
     while (got < dst.len) {
         const rc = std.os.linux.read(fd, dst[got..].ptr, dst.len - got);
@@ -3332,7 +2445,7 @@ fn readExact(fd: posix.fd_t, dst: []u8, deadline_ns: u64) !void {
     }
 }
 
-fn writeExact(fd: posix.fd_t, bytes: []const u8, deadline_ns: u64) !void {
+pub fn writeExact(fd: posix.fd_t, bytes: []const u8, deadline_ns: u64) !void {
     var put: usize = 0;
     while (put < bytes.len) {
         const rc = std.os.linux.write(fd, bytes[put..].ptr, bytes.len - put);
@@ -3345,23 +2458,9 @@ fn writeExact(fd: posix.fd_t, bytes: []const u8, deadline_ns: u64) !void {
     }
 }
 
-/// Waits for one connection on `peer`, or the deadline.
-fn acceptDial(peer: DialPeer, deadline_ns: u64) !posix.fd_t {
-    while (zigring.monotonicNs() < deadline_ns) {
-        const rc = std.os.linux.accept4(peer.fd, null, null, posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC);
-        switch (std.os.linux.errno(rc)) {
-            .SUCCESS => return @intCast(rc),
-            .AGAIN => try waitFd(peer.fd, posix.POLL.IN, deadline_ns),
-            .INTR => {},
-            else => |err| return posix.unexpectedErrno(err),
-        }
-    }
-    return error.DialAcceptTimeout;
-}
-
 /// Proves the peer saw end-of-stream: the front closed its socket. Bytes the
 /// front wrote before closing (its greeting) are drained first.
-fn expectEof(fd: posix.fd_t, deadline_ns: u64) !void {
+pub fn expectEof(fd: posix.fd_t, deadline_ns: u64) !void {
     var scratch: [64]u8 = undefined;
     while (zigring.monotonicNs() < deadline_ns) {
         const rc = std.os.linux.read(fd, &scratch, scratch.len);
@@ -3379,7 +2478,7 @@ fn expectEof(fd: posix.fd_t, deadline_ns: u64) !void {
 
 /// Drives the front's ring and its deferred posts until the index ring reports
 /// one cross-task payload, or the deadline passes. The caller releases the slot.
-fn awaitDialPost(ctx: *Ctx, deadline_ns: u64) ?u32 {
+pub fn awaitDialPost(ctx: *Ctx, deadline_ns: u64) ?u32 {
     while (zigring.monotonicNs() < deadline_ns) {
         while (ctx.ring.ring.popCQE()) |cqe| handleCqe(ctx, cqe);
         retryDialPosts(ctx);
@@ -3391,7 +2490,7 @@ fn awaitDialPost(ctx: *Ctx, deadline_ns: u64) ?u32 {
     return null;
 }
 
-const DialRun = struct {
+pub const DialRun = struct {
     peer: posix.fd_t,
     /// The greeting body the front wrote, op byte included.
     greet: [256]u8 = undefined,
@@ -3399,31 +2498,7 @@ const DialRun = struct {
     slot: u32 = 0,
 };
 
-/// One full dial: accept the connection, let the front send its greeting, read
-/// it, answer with `reply` and wait for the post.
-fn runDial(ctx: *Ctx, listener: DialPeer, reply: []const u8, deadline_ns: u64) !DialRun {
-    var dial = DialRun{ .peer = try acceptDial(listener, deadline_ns) };
-    errdefer _ = std.os.linux.close(dial.peer);
-
-    // The connect completed; the front sends its greeting on that completion.
-    while (ctx.dials[0].state == .connecting) {
-        const cqe = cqeBefore(&ctx.ring.ring, deadline_ns) orelse return error.DialCqeTimeout;
-        handleCqe(ctx, cqe);
-    }
-
-    var prefix: [client_protocol.FRAME_PREFIX]u8 = undefined;
-    try readExact(dial.peer, &prefix, deadline_ns);
-    const length = try client_protocol.readFramePrefix(&prefix) orelse return error.PartialGreet;
-    if (length > dial.greet.len) return error.GreetTooLong;
-    try readExact(dial.peer, dial.greet[0..length], deadline_ns);
-    dial.greet_len = length;
-
-    try writeExact(dial.peer, reply, deadline_ns);
-    dial.slot = awaitDialPost(ctx, deadline_ns) orelse return error.DialPostTimeout;
-    return dial;
-}
-
-fn encodeDialReply(storage: []u8, name: []const u8, ping: u64, pulse: u64) ![]const u8 {
+pub fn encodeDialReply(storage: []u8, name: []const u8, ping: u64, pulse: u64) ![]const u8 {
     const total = try client_protocol.encodeFrame(storage, .handshake_reverse_result, .{
         .handshake_reverse_result = .{
             .compensator = name,
@@ -3434,372 +2509,8 @@ fn encodeDialReply(storage: []u8, name: []const u8, ping: u64, pulse: u64) ![]co
     return storage[0..total];
 }
 
-test "a compensation request dials the requested address, not any other" {
-    const first = try DialPeer.open();
-    defer first.deinit();
-    const second = try DialPeer.open();
-    defer second.deinit();
-
-    const conns = [_]state.NetworkAddr{
-        .{ .host = "127.0.0.1", .port = first.port },
-        .{ .host = "127.0.0.1", .port = second.port },
-    };
-
-    var fx: HandoffFixture = undefined;
-    var entry: config.Compensators.Entry = undefined;
-    try fx.initWith(1, dialRegistry(&entry, &conns), 5);
-    defer fx.deinit();
-    try fx.openRings(2);
-
-    var table: [1]CompDial = @splat(.{});
-    var ctx = fx.dialCtx(&table);
-    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
-
-    // Address one, which is the second listener.
-    startDial(&ctx, .{ .compensator_id = 1, .index_idx = 0, .addr_idx = 1 });
-
-    var reply_storage: [128]u8 = undefined;
-    const reply = try encodeDialReply(&reply_storage, "grant", 4, 1800);
-    var dial = try runDial(&ctx, second, reply, deadline);
-    defer _ = std.os.linux.close(dial.peer);
-
-    // The dial asked for the greeting the design's §4.2 names.
-    const greet = try client_protocol.decode(dial.greet[0..dial.greet_len]);
-    try std.testing.expectEqual(client_protocol.Op.handshake_reverse, greet.op);
-    switch (greet.args) {
-        .handshake_reverse => |reverse| {
-            try std.testing.expectEqual(client_protocol.VERSION, reverse.version);
-            try std.testing.expectEqualStrings("grant", reverse.compensator);
-            try std.testing.expectEqual(@as(u16, 0), reverse.index_id);
-            try std.testing.expectEqual(@as(u16, 2), reverse.num_indexes);
-            try std.testing.expectEqual(@as(u64, 10), reverse.shard_ping_timeout_s);
-            try std.testing.expectEqual(@as(u64, 4000), reverse.shard_pulse_timeout_ms);
-        },
-        else => return error.UnexpectedGreet,
+comptime {
+    if (@import("builtin").is_test) {
+        @import("front_test.zig").run(@This());
     }
-
-    // The other listener never saw a connection.
-    try std.testing.expectError(
-        error.IoTimeout,
-        acceptDial(first, zigring.monotonicNs() + 50 * std.time.ns_per_ms),
-    );
-
-    // And the link names the address that was asked for.
-    const link = fx.ctrl.cross_slots.at(dial.slot).CompensationLink;
-    try std.testing.expectEqual(@as(u16, 1), link.compensator_id);
-    try std.testing.expectEqual(@as(u16, 0), link.index_idx);
-
-    fx.ctrl.cross_slots.release(dial.slot);
-    var adopted = fx.ctrl.adoptSocket(link.fd);
-    fx.ctrl.closeSocket(&adopted);
-}
-
-test "the front drops a request whose address index is out of range" {
-    const only = try DialPeer.open();
-    defer only.deinit();
-
-    const conns = [_]state.NetworkAddr{.{ .host = "127.0.0.1", .port = only.port }};
-
-    var fx: HandoffFixture = undefined;
-    var entry: config.Compensators.Entry = undefined;
-    try fx.initWith(1, dialRegistry(&entry, &conns), 5);
-    defer fx.deinit();
-    try fx.openRings(2);
-
-    var table: [1]CompDial = @splat(.{});
-    var ctx = fx.dialCtx(&table);
-
-    // The name has one address, so `addr_idx = 1` names nothing.
-    startDial(&ctx, .{ .compensator_id = 1, .index_idx = 0, .addr_idx = 1 });
-
-    // No entry was taken, no descriptor opened, nothing was submitted and the
-    // listener never saw a connection.
-    try std.testing.expectEqual(CompDial.State.free, table[0].state);
-    try std.testing.expect(!table[0].fd.isHeld());
-    try std.testing.expectEqual(@as(?u64, null), table[0].op_idx);
-    try std.testing.expectEqual(@as(?u64, null), table[0].deadline_idx);
-    // Nothing was registered with the ring either: a fresh slot is index zero.
-    const spare = try fx.ctrl.rings[0].slots.add(.idle);
-    try std.testing.expectEqual(@as(u64, 0), spare);
-    fx.ctrl.rings[0].slots.del(spare);
-    try std.testing.expectError(
-        error.IoTimeout,
-        acceptDial(only, zigring.monotonicNs() + 50 * std.time.ns_per_ms),
-    );
-}
-
-test "the winning timeouts travel in the link slot" {
-    const peer = try DialPeer.open();
-    defer peer.deinit();
-
-    const conns = [_]state.NetworkAddr{.{ .host = "127.0.0.1", .port = peer.port }};
-
-    var fx: HandoffFixture = undefined;
-    var entry: config.Compensators.Entry = undefined;
-    try fx.initWith(1, dialRegistry(&entry, &conns), 5);
-    defer fx.deinit();
-    try fx.openRings(2);
-
-    var table: [1]CompDial = @splat(.{});
-    var ctx = fx.dialCtx(&table);
-    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
-
-    startDial(&ctx, .{ .compensator_id = 1, .index_idx = 0, .addr_idx = 0 });
-
-    // The compensator's own values, not the shard's: 2*3 < 10 and 2*1500 < 4000.
-    var reply_storage: [128]u8 = undefined;
-    const reply = try encodeDialReply(&reply_storage, "grant", 3, 1500);
-    const dial = try runDial(&ctx, peer, reply, deadline);
-    defer _ = std.os.linux.close(dial.peer);
-
-    const link = fx.ctrl.cross_slots.at(dial.slot).CompensationLink;
-    try std.testing.expectEqual(@as(u16, 3), link.ping_timeout_s);
-    try std.testing.expectEqual(@as(u16, 1500), link.pulse_refresh_ms);
-    try std.testing.expectEqual(@as(u16, 1), link.compensator_id);
-
-    // The hand-over is a live connection: the compensator writes, the number
-    // the slot names reads.
-    const byte = [1]u8{'x'};
-    try writeExact(dial.peer, &byte, deadline);
-    var got: [1]u8 = undefined;
-    try readExact(link.fd, &got, deadline);
-    try std.testing.expectEqual(@as(u8, 'x'), got[0]);
-
-    fx.ctrl.cross_slots.release(dial.slot);
-    var adopted = fx.ctrl.adoptSocket(link.fd);
-    fx.ctrl.closeSocket(&adopted);
-}
-
-test "a failed dial reports a failed link and does not wait for the deadline" {
-    // A port nobody listens on: take one and give it back.
-    const closed = try DialPeer.open();
-    const port = closed.port;
-    closed.deinit();
-
-    const conns = [_]state.NetworkAddr{.{ .host = "127.0.0.1", .port = port }};
-
-    var fx: HandoffFixture = undefined;
-    var entry: config.Compensators.Entry = undefined;
-    try fx.initWith(1, dialRegistry(&entry, &conns), 5);
-    defer fx.deinit();
-    try fx.openRings(2);
-
-    var table: [1]CompDial = @splat(.{});
-    var ctx = fx.dialCtx(&table);
-
-    startDial(&ctx, .{ .compensator_id = 1, .index_idx = 0, .addr_idx = 0 });
-
-    // The refusal arrives at once; the deadline is five seconds out.
-    const slot = awaitDialPost(&ctx, zigring.monotonicNs() + 2 * std.time.ns_per_s) orelse
-        return error.DialPostTimeout;
-    const failed = fx.ctrl.cross_slots.at(slot).CompensationLinkFailed;
-    try std.testing.expectEqual(@as(u16, 1), failed.compensator_id);
-    try std.testing.expectEqual(@as(u16, 0), failed.index_idx);
-    try std.testing.expectEqual(@as(u8, 0), failed.addr_idx);
-
-    // The entry holds no descriptor once the failure is out.
-    try std.testing.expect(!table[0].fd.isHeld());
-    fx.ctrl.cross_slots.release(slot);
-}
-
-test "a reverse handshake with a wrong name closes the socket and reports a failure" {
-    const peer = try DialPeer.open();
-    defer peer.deinit();
-
-    const conns = [_]state.NetworkAddr{.{ .host = "127.0.0.1", .port = peer.port }};
-
-    var fx: HandoffFixture = undefined;
-    var entry: config.Compensators.Entry = undefined;
-    try fx.initWith(1, dialRegistry(&entry, &conns), 5);
-    defer fx.deinit();
-    try fx.openRings(2);
-
-    var table: [1]CompDial = @splat(.{});
-    var ctx = fx.dialCtx(&table);
-    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
-
-    startDial(&ctx, .{ .compensator_id = 1, .index_idx = 0, .addr_idx = 0 });
-
-    var reply_storage: [128]u8 = undefined;
-    const reply = try encodeDialReply(&reply_storage, "another", 4, 1800);
-    const dial = try runDial(&ctx, peer, reply, deadline);
-    defer _ = std.os.linux.close(dial.peer);
-
-    // The refusal is a failure slot, and the socket is closed rather than kept.
-    try std.testing.expect(std.meta.activeTag(fx.ctrl.cross_slots.at(dial.slot).*) == .CompensationLinkFailed);
-    try expectEof(dial.peer, deadline);
-    try std.testing.expect(!table[0].fd.isHeld());
-
-    fx.ctrl.cross_slots.release(dial.slot);
-}
-
-test "a ping timeout that breaks the predicate closes the socket" {
-    const peer = try DialPeer.open();
-    defer peer.deinit();
-
-    const conns = [_]state.NetworkAddr{.{ .host = "127.0.0.1", .port = peer.port }};
-
-    var fx: HandoffFixture = undefined;
-    var entry: config.Compensators.Entry = undefined;
-    try fx.initWith(1, dialRegistry(&entry, &conns), 5);
-    defer fx.deinit();
-    try fx.openRings(2);
-
-    var table: [1]CompDial = @splat(.{});
-    var ctx = fx.dialCtx(&table);
-    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
-
-    startDial(&ctx, .{ .compensator_id = 1, .index_idx = 0, .addr_idx = 0 });
-
-    // 2*5 is not below the shard's 10: the predicate is strict.
-    var reply_storage: [128]u8 = undefined;
-    const reply = try encodeDialReply(&reply_storage, "grant", 5, 1800);
-    const dial = try runDial(&ctx, peer, reply, deadline);
-    defer _ = std.os.linux.close(dial.peer);
-
-    try std.testing.expect(std.meta.activeTag(fx.ctrl.cross_slots.at(dial.slot).*) == .CompensationLinkFailed);
-    try expectEof(dial.peer, deadline);
-
-    fx.ctrl.cross_slots.release(dial.slot);
-}
-
-test "a dial that never answers is closed at the deadline" {
-    const peer = try DialPeer.open();
-    defer peer.deinit();
-
-    const conns = [_]state.NetworkAddr{.{ .host = "127.0.0.1", .port = peer.port }};
-
-    var fx: HandoffFixture = undefined;
-    // One second is the shortest `client_handshake_timeout` a `Seconds` key
-    // can hold.
-    var entry: config.Compensators.Entry = undefined;
-    try fx.initWith(1, dialRegistry(&entry, &conns), 1);
-    defer fx.deinit();
-    try fx.openRings(2);
-
-    var table: [1]CompDial = @splat(.{});
-    var ctx = fx.dialCtx(&table);
-    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
-
-    startDial(&ctx, .{ .compensator_id = 1, .index_idx = 0, .addr_idx = 0 });
-
-    // The connection lands but no reply ever comes: the deadline is the only
-    // thing that can end the dial.
-    const accepted = try acceptDial(peer, deadline);
-    defer _ = std.os.linux.close(accepted);
-
-    const slot = awaitDialPost(&ctx, deadline) orelse return error.DialPostTimeout;
-    try std.testing.expect(std.meta.activeTag(fx.ctrl.cross_slots.at(slot).*) == .CompensationLinkFailed);
-    try expectEof(accepted, deadline);
-    try std.testing.expect(!table[0].fd.isHeld());
-
-    fx.ctrl.cross_slots.release(slot);
-}
-
-test "a partial greeting reply is reassembled from two reads" {
-    const peer = try DialPeer.open();
-    defer peer.deinit();
-
-    const conns = [_]state.NetworkAddr{.{ .host = "127.0.0.1", .port = peer.port }};
-
-    var fx: HandoffFixture = undefined;
-    var entry: config.Compensators.Entry = undefined;
-    try fx.initWith(1, dialRegistry(&entry, &conns), 5);
-    defer fx.deinit();
-    try fx.openRings(2);
-
-    var table: [1]CompDial = @splat(.{});
-    var ctx = fx.dialCtx(&table);
-    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
-
-    startDial(&ctx, .{ .compensator_id = 1, .index_idx = 0, .addr_idx = 0 });
-
-    var reply_storage: [128]u8 = undefined;
-    const reply = try encodeDialReply(&reply_storage, "grant", 4, 1800);
-
-    const accepted = try acceptDial(peer, deadline);
-    defer _ = std.os.linux.close(accepted);
-    while (ctx.dials[0].state == .connecting) {
-        const cqe = cqeBefore(&ctx.ring.ring, deadline) orelse return error.DialCqeTimeout;
-        handleCqe(&ctx, cqe);
-    }
-
-    // Read the greeting, then answer one byte at a time.
-    var prefix: [client_protocol.FRAME_PREFIX]u8 = undefined;
-    try readExact(accepted, &prefix, deadline);
-    const length = try client_protocol.readFramePrefix(&prefix) orelse return error.PartialGreet;
-    var body: [256]u8 = undefined;
-    try readExact(accepted, body[0..length], deadline);
-
-    try writeExact(accepted, reply[0..1], deadline);
-    try writeExact(accepted, reply[1..], deadline);
-
-    const slot = awaitDialPost(&ctx, deadline) orelse return error.DialPostTimeout;
-    const link = fx.ctrl.cross_slots.at(slot).CompensationLink;
-    try std.testing.expectEqual(@as(u16, 4), link.ping_timeout_s);
-
-    fx.ctrl.cross_slots.release(slot);
-    var adopted = fx.ctrl.adoptSocket(link.fd);
-    fx.ctrl.closeSocket(&adopted);
-}
-
-test "a shutdown closes every pending dial" {
-    const peer = try DialPeer.open();
-    defer peer.deinit();
-
-    const conns = [_]state.NetworkAddr{.{ .host = "127.0.0.1", .port = peer.port }};
-
-    var fx: HandoffFixture = undefined;
-    var entry: config.Compensators.Entry = undefined;
-    try fx.initWith(1, dialRegistry(&entry, &conns), 5);
-    defer fx.deinit();
-    try fx.openRings(2);
-
-    var table: [1]CompDial = @splat(.{});
-    var ctx = fx.dialCtx(&table);
-    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
-
-    startDial(&ctx, .{ .compensator_id = 1, .index_idx = 0, .addr_idx = 0 });
-    const accepted = try acceptDial(peer, deadline);
-    defer _ = std.os.linux.close(accepted);
-
-    closeDialsForShutdown(&ctx);
-
-    // The descriptor is closed, no slot is posted and the entry rests until
-    // its own completions land.
-    try std.testing.expect(!table[0].fd.isHeld());
-    try std.testing.expectEqual(@as(?u32, null), table[0].post_slot);
-    try std.testing.expect(table[0].state != .posting);
-    try expectEof(accepted, deadline);
-
-    // Nothing was posted to the index ring: the front dropped the dial instead.
-    try std.testing.expect(fx.ctrl.rings[1].ring.popCQE() == null);
-}
-
-test "a request for an unknown name or a foreign index opens nothing" {
-    const only = try DialPeer.open();
-    defer only.deinit();
-
-    const conns = [_]state.NetworkAddr{.{ .host = "127.0.0.1", .port = only.port }};
-
-    var fx: HandoffFixture = undefined;
-    var entry: config.Compensators.Entry = undefined;
-    try fx.initWith(1, dialRegistry(&entry, &conns), 5);
-    defer fx.deinit();
-    try fx.openRings(2);
-
-    var table: [1]CompDial = @splat(.{});
-    var ctx = fx.dialCtx(&table);
-
-    // `compensator_id = 0` is "no name", and the fixture declares exactly one.
-    startDial(&ctx, .{ .compensator_id = 0, .index_idx = 0, .addr_idx = 0 });
-    // `indexes` is two, so the second index is foreign.
-    startDial(&ctx, .{ .compensator_id = 1, .index_idx = 2, .addr_idx = 0 });
-
-    try std.testing.expectEqual(CompDial.State.free, table[0].state);
-    try std.testing.expect(!table[0].fd.isHeld());
-    try std.testing.expectError(
-        error.IoTimeout,
-        acceptDial(only, zigring.monotonicNs() + 50 * std.time.ns_per_ms),
-    );
 }
