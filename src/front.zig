@@ -1477,7 +1477,7 @@ pub fn closeHandoffsForShutdown(ctx: *Ctx) void {
 /// name does not have is dropped with a log line and no descriptor: the index
 /// asked for something this front cannot resolve, and the design gives that
 /// client no frame to answer with.
-pub fn startDial(ctx: *Ctx, request: @FieldType(cross_task.CrossTask, "CompensationRequest")) void {
+pub fn startDial(ctx: *Ctx, request: cross_task.Payload.CompensationRequest) void {
     if (ctx.draining) {
         ctx.log.warn("compensation request dropped: the front is draining", .{
             .ring_idx = ctx.front().ring_idx,

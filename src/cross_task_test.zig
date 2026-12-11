@@ -89,16 +89,16 @@ test "a client link payload roundtrips through a slot" {
     try expectEqual(@as(u16, 7), link.compensator_id);
     try expectEqual(@as(u16, 4), link.ping_timeout_s);
     try expectEqual(@as(u16, 1800), link.pulse_refresh_ms);
-    try expectEqual(@as(usize, 12), @sizeOf(@FieldType(file.CrossTask, "ClientLink")));
+    try expectEqual(@as(usize, 12), @sizeOf(file.Payload.ClientLink));
 }
 
 test "the link payload and the union stay within sixteen bytes" {
     // The index keys its pool by the name and the address number, and arms the
     // link with the compensator's own two timeouts: all of it travels in the
     // three words the slot holds.
-    try expectEqual(@as(usize, 12), @sizeOf(@FieldType(file.CrossTask, "CompensationLink")));
-    try expectEqual(@as(usize, 6), @sizeOf(@FieldType(file.CrossTask, "CompensationRequest")));
-    try expectEqual(@as(usize, 6), @sizeOf(@FieldType(file.CrossTask, "CompensationLinkFailed")));
+    try expectEqual(@as(usize, 12), @sizeOf(file.Payload.CompensationLink));
+    try expectEqual(@as(usize, 6), @sizeOf(file.Payload.CompensationRequest));
+    try expectEqual(@as(usize, 6), @sizeOf(file.Payload.CompensationLinkFailed));
     try expect(@sizeOf(file.CrossTask) <= 16);
 
     var slots: @import("cross_task_slots.zig").CrossTaskSlots = undefined;

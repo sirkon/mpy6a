@@ -12,6 +12,7 @@ const resources = @import("resources.zig");
 const res_handle = @import("resources_handle.zig");
 const config = @import("config.zig");
 const messages = @import("messages.zig");
+const cqe_view = @import("cqe_view.zig");
 const state = @import("state.zig");
 const binary = @import("binary.zig");
 const wal = @import("wal.zig");
@@ -305,152 +306,405 @@ pub fn mayPark(frame: *const Frame) bool {
 /// nothing: the drain is one-way, and a hard demand after a soft one keeps
 /// both flags. The soft drain also closes the accept gate, so the front stops
 /// routing new connections here (§6).
-fn onShutdownDemand(frame: *Frame, res: i32) void {
-    switch (res) {
-        messages.SoftShutdownMsgResult => {
+///
+/// `kind` is the projection's reading of the demand; `res` is only here so an
+/// unknown value can be logged verbatim.
+fn onShutdownDemand(frame: *Frame, kind: cqe_view.ShutdownKind, res: i32) void {
+    switch (kind) {
+        .soft => {
             if (frame.soft_draining) return;
             frame.soft_draining = true;
             frame.ctrl.setAccepting(frame.index_idx, false);
             frame.logger.logger.info("index soft shutdown", .{ .ring_idx = frame.ring_idx });
         },
-        messages.HardShutdownMsgResult => {
+        .hard => {
             if (frame.stopping) return;
             frame.stopping = true;
             frame.logger.logger.info("index hard shutdown", .{ .ring_idx = frame.ring_idx });
         },
         // `MSG_RING` hands the sender's `msg_result` over verbatim, so an
         // unknown value is a vocabulary mismatch, not a stop.
-        else => frame.logger.logger.warn("index ignored an unknown shutdown demand", .{
+        .unknown => frame.logger.logger.warn("index ignored an unknown shutdown demand", .{
             .ring_idx = frame.ring_idx,
             .res = res,
         }),
     }
 }
 
-/// Steps one completion of the thread's own ring: the reserved control arms,
-/// the snapshot tick and the tracked operations. Named so the bounded drain of
-/// the swap (§3.4) reuses exactly this dispatch.
+/// Steps one completion of the thread's own ring: the projection reads it once,
+/// and `dispatch` acts on the event. Named so the bounded drain of the swap
+/// (§3.4) reuses exactly this dispatch.
 pub fn stepCQE(frame: *Frame, cqe: zigring.CQE) void {
-    switch (cqe.taskIdx()) {
-        // The launch broadcast is a no-op for an index: it ignores the socket
-        // fd and keeps working off its own ring.
-        messages.StartWorkIdx => {},
-        // The process' shutdown demand: `res` says soft or hard. The demand is
-        // the only shutdown signal an index gets.
-        messages.ShutdownDemandIdx => onShutdownDemand(frame, cqe.res),
-        // A cross-task slot message, receiver-released on read exactly like the
-        // elephant's arm. This is the elephant→index direction: the fd reply,
-        // the abandon, the completion and the terminal reply all ride it (§4).
-        messages.CrossTaskMessageIdx => {
-            const slot_idx: u32 = @intCast(cqe.res);
-            const task = frame.ctrl.cross_slots.at(slot_idx).*;
-            frame.ctrl.cross_slots.release(slot_idx);
-            // The reply's `MSG_RING` was a direct push into this ring from the
-            // elephant's thread, so it moved the SQ tail past the stream
-            // window's cursors. Re-capture them before the pass (and any WAL
-            // flush it triggers) submits through the same window (§4).
-            frame.snap.resync(frame.host());
-            switch (task) {
-                .ClientLink => |link| onClientLink(frame, link),
-                .CompensationLink => |link| onCompensationLink(frame, link),
-                .CompensationLinkFailed => |failed| onCompensationLinkFailed(frame, failed),
-                .PeerLink => |link| onPeerLink(frame, link),
-                else => frame.snap.onReply(frame.host(), task),
-            }
+    dispatch(frame, cqe_view.of(.{
+        .ring_slots = &frame.ring.slots,
+        .cross_slots = &frame.ctrl.cross_slots,
+    }, cqe));
+}
+
+/// The one place a completion changes the frame: the slot is retired first,
+/// then the event is routed (§2).
+///
+/// The order matters. Retiring before the leaf means a leaf that re-arms the
+/// same index cannot have the new operation retired behind its back (§2.1), and
+/// a leaf whose link entry has vanished does not leave the slot busy (§8.3).
+pub fn dispatch(frame: *Frame, view: cqe_view.CQEView) void {
+    // A rejection is routed by the slot: the view carries the errno but not the
+    // operation, so the context is read before retirement erases it.
+    const failed: ?slots.TaskCtx = switch (view) {
+        .ioring_reject => |reject| frame.ring.slots.get(reject.task_idx),
+        else => null,
+    };
+    if (retireSlot(view)) |task_idx| frame.ring.slots.del(task_idx);
+
+    switch (view) {
+        // Nothing to dispatch: a reserved index, a slot this ring does not own,
+        // or a standalone timeout, whose slot went with the retirement above.
+        .ignored => {},
+        .ioring_reject => |reject| dispatchReject(frame, reject, failed),
+        .control => |control| switch (control) {
+            // The launch broadcast is a no-op for an index: it ignores the
+            // socket fd and keeps working off its own ring.
+            .start_work => {},
+            // The process' shutdown demand: the projection already read `res`
+            // into a kind; the value itself is only worth a log.
+            .shutdown_demand => |demand| onShutdownDemand(frame, demand.kind, demand.res),
+            .wheel_tick => onWheelTick(frame),
         },
-        // The repeating snapshot ticker's own timeout completion (§1.1).
-        messages.SnapshotTickIdx => frame.snap.onTick(frame.host()),
-        // The repeating compensation ticker's timeout completion.
-        messages.WheelTickIdx => onWheelTick(frame),
-        else => {
-            // A tracked operation's completion: the slot says what it was and
-            // what steps it (§6). Reserved control indices and already-retired
-            // slots have no context here.
-            const ctx = frame.ring.slots.get(cqe.taskIdx()) orelse return;
-            switch (ctx) {
-                // A flush in flight: its completion reclaims the buffer and
-                // advances the writer's queue — or, on a negative `res`, stops
-                // the writer and the thread (§3.5).
-                .wal_flush => |flush| {
-                    flush.writer.flushResult(cqe);
-                    // The window's completions follow both sides' frontiers:
-                    // an event is durable only once the last of the two has
-                    // covered it (§5).
-                    frame.snap.onFlush(frame.host(), flush.writer);
-                    frame.snap.onWriterFault(frame.host(), flush.writer);
-                },
-                // One block of a read walk: its completion delivers the records
-                // and arms the next block.
-                .file_read => |read| {
-                    read.file_process.onCQE(frame.stream_io, cqe) catch |err| {
-                        frame.logger.logger.err("wal read failed", .{
-                            .ring_idx = frame.ring_idx,
-                            .offset = read.offset,
-                            .err = @errorName(err),
-                        });
-                        // A negative `res` on a WAL read is the stop's second
-                        // trigger; backpressure or a refused op only stops this
-                        // walk.
-                        if (err == error.IO) frame.snap.onReadFault(frame.host());
-                    };
-                },
-                .greeting_send => |greet| {
-                    const entry = linkEntry(frame, greet.host_idx) orelse return;
-                    onGreetingSend(frame, entry, greet.epoch, cqe);
-                },
-                .frame_send => |send| {
-                    const entry = linkEntry(frame, send.host_idx) orelse return;
-                    onFrameSendPlaced(frame, entry, send.epoch, send.record, cqe);
-                },
-                .frame_recv => |recv| {
-                    const entry = linkEntry(frame, recv.host_idx) orelse return;
-                    onFrameRecv(frame, entry, recv.epoch, cqe);
-                },
-                .peer_close => |close| onPeerClose(frame, close.host_idx, close.epoch, cqe),
-                .pulse => |pulse| {
-                    const entry = linkEntry(frame, pulse.host_idx) orelse return;
-                    onPulse(frame, entry, cqe);
-                },
-                .predicate_timeout => |deadline| {
-                    const entry = linkEntry(frame, deadline.host_idx) orelse return;
-                    onPredicateTimeout(frame, entry, deadline.epoch, cqe);
-                },
-                .keepalive_tick => |tick| {
-                    const entry = linkEntry(frame, tick.host_idx) orelse return;
-                    onKeepaliveTick(frame, entry, tick.epoch, cqe);
-                },
-                .connect => |dial| {
-                    const entry = linkEntry(frame, dial.host_idx) orelse return;
-                    onConnect(frame, entry, dial.epoch, cqe);
-                },
-                .connect_deadline => |deadline| {
-                    const entry = linkEntry(frame, deadline.host_idx) orelse return;
-                    onConnectDeadline(frame, entry, deadline.epoch, cqe);
-                },
-                .greet_send => |send| {
-                    const entry = linkEntry(frame, send.host_idx) orelse return;
-                    onGreetSend(frame, entry, send.epoch, cqe);
-                },
-                .verdict_read => |read| {
-                    const entry = linkEntry(frame, read.host_idx) orelse return;
-                    onVerdictRead(frame, entry, read.epoch, cqe);
-                },
-                .reply_deadline => |deadline| {
-                    const entry = linkEntry(frame, deadline.host_idx) orelse return;
-                    onReplyDeadline(frame, entry, deadline.epoch, cqe);
-                },
-                .retry_timer => |retry| {
-                    const entry = linkEntry(frame, retry.host_idx) orelse return;
-                    onRetryTimer(frame, entry, retry.epoch, cqe);
-                },
-                .client_recv => |recv| onClientRecv(frame, recv.conn, cqe),
-                .client_send => |send| onClientSend(frame, send.conn, cqe),
-                .client_close => |close| onClientClose(frame, close.conn, cqe),
-                .timeout => frame.ring.slots.del(cqe.taskIdx()),
-                else => {},
-            }
+        .snapshot => |snapshot_event| switch (snapshot_event) {
+            // The repeating snapshot ticker's own timeout completion (§1.1).
+            .tick => frame.snap.onTick(frame.host()),
+            .reply => |reply| {
+                takeCrossTask(frame, reply.cross_slot);
+                frame.snap.onReply(frame.host(), reply.task);
+            },
+        },
+        .client => |client| switch (client) {
+            // A cross-task hand-over: the front passes a socket or reports its
+            // own dial's outcome. The slot is released before the leaf.
+            .link => |hand_over| {
+                takeCrossTask(frame, hand_over.cross_slot);
+                onClientLink(frame, hand_over.payload);
+            },
+            .compensation_link => |hand_over| {
+                takeCrossTask(frame, hand_over.cross_slot);
+                onCompensationLink(frame, hand_over.payload);
+            },
+            .compensation_link_failed => |hand_over| {
+                takeCrossTask(frame, hand_over.cross_slot);
+                onCompensationLinkFailed(frame, hand_over.payload);
+            },
+            // The four fixed-file completions of the pool. Their ring slot is
+            // already retired, so no leaf here touches the slot table.
+            .recv => |event| onClientRecv(frame, event),
+            // `res == 0`: the peer closed the connection.
+            .recv_closed => |event| onClientRecvClosed(frame, event),
+            .send => |event| onClientSend(frame, event),
+            .close => |event| onClientClose(frame, event),
+        },
+        .p2p_consensus => |event| switch (event) {
+            .link => |hand_over| {
+                takeCrossTask(frame, hand_over.cross_slot);
+                onPeerLink(frame, hand_over.payload);
+            },
+            // The dial and the handshake. Their ring slot is already retired,
+            // so no leaf here touches the slot table.
+            .connect => |leaf| if (linkEntry(frame, leaf.link.host_idx)) |entry| onConnect(frame, entry, leaf),
+            .connect_deadline => |leaf| if (linkEntry(frame, leaf.link.host_idx)) |entry| onConnectDeadline(frame, entry, leaf),
+            .greet_send => |leaf| if (linkEntry(frame, leaf.link.host_idx)) |entry| onGreetSend(frame, entry, leaf),
+            .verdict_read => |leaf| if (linkEntry(frame, leaf.link.host_idx)) |entry| onVerdictRead(frame, entry, leaf),
+            .verdict_closed => |leaf| if (linkEntry(frame, leaf.link.host_idx)) |entry| onVerdictClosed(frame, entry, leaf),
+            .reply_deadline => |leaf| if (linkEntry(frame, leaf.link.host_idx)) |entry| onReplyDeadline(frame, entry, leaf),
+            .retry_timer => |leaf| if (linkEntry(frame, leaf.link.host_idx)) |entry| onRetryTimer(frame, entry, leaf),
+            // The stream, its frames and the liveness clocks.
+            .greeting_send => |leaf| if (linkEntry(frame, leaf.link.host_idx)) |entry| onGreetingSend(frame, entry, leaf),
+            .frame_send => |leaf| if (linkEntry(frame, leaf.link.host_idx)) |entry| onFrameSendPlaced(frame, entry, leaf),
+            .frame_recv => |leaf| if (linkEntry(frame, leaf.link.host_idx)) |entry| onFrameRecv(frame, entry, leaf),
+            .frame_closed => |leaf| if (linkEntry(frame, leaf.link.host_idx)) |entry| onFrameClosed(frame, entry, leaf),
+            // A descriptor was retired: the leaf only traces it, so it needs no
+            // entry of its own.
+            .peer_close => |leaf| onPeerClose(frame, leaf),
+            .pulse => |leaf| if (linkEntry(frame, leaf.link.host_idx)) |entry| onPulse(frame, entry, leaf),
+            .predicate_timeout => |leaf| if (linkEntry(frame, leaf.link.host_idx)) |entry| onPredicateTimeout(frame, entry, leaf),
+            .keepalive_tick => |leaf| if (linkEntry(frame, leaf.link.host_idx)) |entry| onKeepaliveTick(frame, entry, leaf),
+        },
+        // The WAL keeps its CQE API, so its two leaves are the only place a
+        // view becomes a completion again (§4.3). Each of them splices the
+        // completion index itself, which is why the placeholder takes that
+        // index back first: see `holdRetiredSlot`.
+        .wal => |wal_event| switch (wal_event) {
+            .flush => |leaf| {
+                const held = holdRetiredSlot(frame, .{ .wal = wal_event });
+                defer if (held) |task_idx| releaseHeldSlot(frame, task_idx);
+                onWalFlush(frame, leaf.task_idx, leaf.writer, .{ .count = leaf.wrote });
+            },
+            .file_read => |leaf| {
+                const held = holdRetiredSlot(frame, .{ .wal = wal_event });
+                defer if (held) |task_idx| releaseHeldSlot(frame, task_idx);
+                onWalRead(frame, leaf.task_idx, leaf.process, leaf.offset, .{ .count = leaf.got });
+            },
         },
     }
+}
+
+/// The slot this view retires before its leaf runs, or null when it owns none:
+/// a reserved index, a cross-task hand-over, or a repeating ticker that is
+/// still armed (§2.2).
+fn retireSlot(view: cqe_view.CQEView) ?u64 {
+    return switch (view) {
+        // `reservedView` never sends a reserved index to the tracked leaves,
+        // but the projection's fallback does: such an index owns no slot.
+        .ignored => |ignored| if (cqe_view.isReserved(ignored.task_idx))
+            null
+        else
+            ignored.task_idx,
+        // A non-final rejection leaves a repeating ticker armed, and a reserved
+        // index with a negative `res` owns no slot either.
+        .ioring_reject => |reject| if (reject.final and !cqe_view.isReserved(reject.task_idx))
+            reject.task_idx
+        else
+            null,
+        // The control completions and the snapshot ticker are reserved: nothing
+        // in the slot table belongs to them.
+        .control => null,
+        .snapshot => null,
+        // A hand-over retires its cross-task slot, never a ring slot.
+        .client => |client| switch (client) {
+            .link => null,
+            .compensation_link => null,
+            .compensation_link_failed => null,
+            .recv => |event| event.task_idx,
+            .recv_closed => |event| event.task_idx,
+            .send => |event| event.task_idx,
+            .close => |event| event.task_idx,
+        },
+        .p2p_consensus => |event| switch (event) {
+            .link => null,
+            .connect => |leaf| leaf.task_idx,
+            .connect_deadline => |leaf| leaf.task_idx,
+            .greet_send => |leaf| leaf.task_idx,
+            .verdict_read => |leaf| leaf.task_idx,
+            .verdict_closed => |leaf| leaf.task_idx,
+            .reply_deadline => |leaf| leaf.task_idx,
+            .retry_timer => |leaf| leaf.task_idx,
+            .greeting_send => |leaf| leaf.task_idx,
+            .peer_close => |leaf| leaf.task_idx,
+            // The ticker keeps its slot across ticks, so only its final
+            // completion retires it.
+            .keepalive_tick => |leaf| if (leaf.final) leaf.task_idx else null,
+            .predicate_timeout => |leaf| leaf.task_idx,
+            .pulse => |leaf| leaf.task_idx,
+            .frame_send => |leaf| leaf.task_idx,
+            .frame_recv => |leaf| leaf.task_idx,
+            .frame_closed => |leaf| leaf.task_idx,
+        },
+        .wal => |wal_event| switch (wal_event) {
+            .flush => |flush| flush.task_idx,
+            .file_read => |read| read.task_idx,
+        },
+    };
+}
+
+/// Retires a rejected completion. The slot is already gone, so the reaction
+/// comes from the context read before the retirement.
+///
+/// Every context this ring can hold has a row here, and the front-owned ones are
+/// spelled out as no-ops instead of folded into an `else`: a context that moves
+/// to this ring then fails to compile until it gets a row of its own.
+fn dispatchReject(frame: *Frame, reject: cqe_view.Reject, failed: ?slots.TaskCtx) void {
+    const ctx = failed orelse return;
+    switch (ctx) {
+        // `retireSlot` already retired it: canceling a standalone timeout has
+        // nothing left to do.
+        .timeout => {},
+        // A refused pool operation: the connection cannot continue, and the
+        // identity it keeps is the slot number the context carries.
+        .client_recv => |recv| onClientRecvFailed(frame, failedClient(reject.task_idx, recv.conn), reject.errno),
+        .client_send => |send| onClientSendFailed(frame, failedClient(reject.task_idx, send.conn), reject.errno),
+        .client_close => |close| onClientCloseFailed(frame, failedClient(reject.task_idx, close.conn), reject.errno),
+        // A refused dial or handshake operation. The cancellations of its
+        // timers land here too: `failDial` has already cleared the field, so
+        // the leaf finds a stale task number and returns.
+        .connect => |dial| if (linkEntry(frame, dial.host_idx)) |entry|
+            onConnectFailed(frame, entry, failedLink(reject.task_idx, dial), reject.errno),
+        .connect_deadline => |deadline| if (linkEntry(frame, deadline.host_idx)) |entry|
+            onConnectDeadline(frame, entry, failedLink(reject.task_idx, deadline)),
+        .greet_send => |send| if (linkEntry(frame, send.host_idx)) |entry|
+            onGreetSendFailed(frame, entry, failedLink(reject.task_idx, send), reject.errno),
+        .verdict_read => |read| if (linkEntry(frame, read.host_idx)) |entry|
+            onVerdictReadFailed(frame, entry, failedLink(reject.task_idx, read), reject.errno),
+        .reply_deadline => |deadline| if (linkEntry(frame, deadline.host_idx)) |entry|
+            onReplyDeadline(frame, entry, failedLink(reject.task_idx, deadline)),
+        .retry_timer => |retry| if (linkEntry(frame, retry.host_idx)) |entry|
+            onRetryTimer(frame, entry, failedLink(reject.task_idx, retry)),
+        // A refused stream operation: the stream cannot continue, so the link
+        // dies with it.
+        .greeting_send => |greet| if (linkEntry(frame, greet.host_idx)) |entry|
+            onGreetingSendFailed(frame, entry, failedLink(reject.task_idx, greet), reject.errno),
+        .frame_send => |send| if (linkEntry(frame, send.host_idx)) |entry|
+            onFrameSendFailed(frame, entry, failedLink(reject.task_idx, send), send.record, reject.errno),
+        .frame_recv => |recv| if (linkEntry(frame, recv.host_idx)) |entry|
+            onFrameRecvFailed(frame, entry, failedLink(reject.task_idx, recv), reject.errno),
+        // The descriptor is gone either way: the trace never needed its result.
+        .peer_close => |close| onPeerClose(frame, failedLink(reject.task_idx, close)),
+        .pulse => |pulse| if (linkEntry(frame, pulse.host_idx)) |entry|
+            onPulseFailed(frame, entry, failedLink(reject.task_idx, pulse), reject.errno),
+        // A canceled one-shot clock: `resolveProbe`/`dropCandidate` already
+        // cleared the field before their cancel landed.
+        .predicate_timeout => |deadline| if (linkEntry(frame, deadline.host_idx)) |entry|
+            onPredicateTimeout(frame, entry, failedLink(reject.task_idx, deadline)),
+        // A canceled ticker: `final` is set, so this is the last tick, and the
+        // slot was retired above.
+        .keepalive_tick => |tick| if (linkEntry(frame, tick.host_idx)) |entry|
+            onKeepaliveTick(frame, entry, .{
+                .task_idx = reject.task_idx,
+                .link = cqe_view.linkOf(tick),
+                .final = reject.final,
+            }),
+        // A refused WAL operation: the errno goes into the same result union
+        // the accepted path uses, and the leaf turns it back into a
+        // completion. Its own `del` is the only splice, as in `dispatch`.
+        .wal_flush => |flush| {
+            const held = holdRetiredSlot(frame, .{ .ioring_reject = reject });
+            defer if (held) |task_idx| releaseHeldSlot(frame, task_idx);
+            onWalFlush(frame, reject.task_idx, flush.writer, .{ .failed = reject.errno });
+        },
+        .file_read => |read| {
+            const held = holdRetiredSlot(frame, .{ .ioring_reject = reject });
+            defer if (held) |task_idx| releaseHeldSlot(frame, task_idx);
+            onWalRead(frame, reject.task_idx, read.file_process, read.offset, .{ .failed = reject.errno });
+        },
+        // Front-owned contexts: their completions are dispatched on the front's
+        // own ring, so this dispatcher never sees them.
+        .accept,
+        .peer_accept,
+        .greet_read,
+        .greet_deadline,
+        .reply_send,
+        .recv,
+        .close,
+        .accept_once,
+        .logging,
+        .comp_connect,
+        .comp_greet_send,
+        .comp_greet_read,
+        .comp_reply_read,
+        .comp_deadline,
+        .client_greet_read,
+        .client_ack_send,
+        .client_deadline,
+        => {},
+        // A placeholder never armed on the ring, so never completed either.
+        .idle => {},
+    }
+}
+
+/// The identity a rejected client operation still has after its ring slot is
+/// gone: the operation is known by the pool slot the context carries, never by
+/// the completion.
+fn failedClient(task_idx: u64, conn: u16) cqe_view.ClientConn {
+    return .{ .task_idx = task_idx, .conn = conn };
+}
+
+/// The identity a rejected peer operation still has after its ring slot is
+/// gone: the context read before the retirement names the link.
+fn failedLink(task_idx: u64, ctx: anytype) cqe_view.LinkEvent {
+    return .{ .task_idx = task_idx, .link = cqe_view.linkOf(ctx) };
+}
+
+/// Keeps the dispatcher's retirement from being spliced twice on the WAL rows.
+///
+/// A WAL leaf cannot avoid splicing: `src/wal.zig` owns it, and both
+/// `WalWriteFile.flushResult` (through `WalFlushSink.retire`) and
+/// `FileReadProcess.onCQE` retire the completion index before doing anything
+/// else. `zigring.Slots.del` is **not** idempotent — it pushes the index onto
+/// the free list unconditionally — so a second `del` of one index leaves it
+/// there twice, and the next two `add`s hand the same index to two live
+/// operations: their completions then retire each other's slots and the ring
+/// corrupts. Since the dispatcher has already retired the slot, the WAL arms
+/// take the index back with an idle placeholder, so the leaf's own `del` is the
+/// single splice; `releaseHeldSlot` gives the placeholder back when the leaf
+/// did not retire it (a synchronous sink owes no completion at all).
+///
+/// Both helpers stay until `src/wal.zig` stops taking completions. Every other
+/// domain retires in `dispatch` alone and needs neither.
+fn holdRetiredSlot(frame: *Frame, view: cqe_view.CQEView) ?u64 {
+    const task_idx = retireSlot(view) orelse return null;
+    // `Slots` hands out its most recently freed index first, so the placeholder
+    // lands on exactly the index the dispatcher just retired.
+    const held = frame.ring.slots.add(.idle) catch return null;
+    std.debug.assert(held == task_idx);
+    return held;
+}
+
+/// Frees the placeholder `holdRetiredSlot` took, unless the leaf has already
+/// retired it (and may have armed a new operation on the index).
+fn releaseHeldSlot(frame: *Frame, task_idx: u64) void {
+    const ctx = frame.ring.slots.get(task_idx) orelse return;
+    if (std.meta.activeTag(ctx) != .idle) return;
+    frame.ring.slots.del(task_idx);
+}
+
+/// Releases a cross-task slot, then re-captures the stream window's cursors.
+///
+/// The view holds the payload by value, so the producer may reuse the slot at
+/// once. The reply's `MSG_RING` was a direct push into this ring, so it moved
+/// the SQ tail past the window's cursors: the order is release, then resync,
+/// then the leaf (§4.1).
+fn takeCrossTask(frame: *Frame, cross_slot: u32) void {
+    frame.ctrl.cross_slots.release(cross_slot);
+    frame.snap.resync(frame.host());
+}
+
+/// What one WAL operation reported: the bytes it moved, or the OS error.
+const WalResult = union(enum) { count: u64, failed: std.os.linux.E };
+
+/// The completion the WAL's own API expects, rebuilt from a leaf's result.
+///
+/// `src/wal.zig` keeps its CQE API — rewriting it is a later step — so this and
+/// the two leaves below are the only place a view becomes a completion again
+/// (§4.3): `res` carries the count, or the negated errno, and no flag is set.
+///
+/// Public only so the bridge's vectors can be asserted directly; nothing
+/// outside this file builds a completion with it.
+pub fn walCQE(task_idx: u64, result: WalResult) zigring.CQE {
+    const res: i32 = switch (result) {
+        .count => |count| @intCast(count),
+        .failed => |errno| -@as(i32, @intCast(@backingInt(errno))),
+    };
+    return .{ .user_data = task_idx, .res = res, .flags = 0 };
+}
+
+/// One WAL flush completion.
+///
+/// A negative `res` stops the writer and then the thread; a whole run advances
+/// the queue. Either way the window's bookkeeping runs after `flushResult`, so
+/// it reads the queue the completion just moved (§3.5).
+fn onWalFlush(frame: *Frame, task_idx: u64, writer: *wal.WalWriteFile, result: WalResult) void {
+    writer.flushResult(walCQE(task_idx, result));
+    // The window's completions follow both sides' frontiers: an event is
+    // durable only once the last of the two has covered it (§5).
+    frame.snap.onFlush(frame.host(), writer);
+    frame.snap.onWriterFault(frame.host(), writer);
+}
+
+/// One block of a WAL read walk: the block lands and the next one arms.
+fn onWalRead(
+    frame: *Frame,
+    task_idx: u64,
+    process: *wal.FileReadProcess,
+    offset: u64,
+    result: WalResult,
+) void {
+    process.onCQE(frame.stream_io, walCQE(task_idx, result)) catch |err| {
+        frame.logger.logger.err("wal read failed", .{
+            .ring_idx = frame.ring_idx,
+            .offset = offset,
+            .err = @errorName(err),
+        });
+        // A negative `res` on a WAL read is the stop's second trigger;
+        // backpressure or a refused op only stops this walk.
+        if (err == error.IO) frame.snap.onReadFault(frame.host());
+    };
 }
 
 /// The link table of this index thread, or null when the transport is dark.
@@ -644,159 +898,154 @@ fn failDial(frame: *Frame, entry: *cluster_transport.LinkEntry, reason: []const 
     armRetry(frame, entry);
 }
 
-fn onConnect(
+/// Settles the dialer's connect: a completed connect writes the greet and arms
+/// its send, a refused one fails the dial and leaves the retry timer to carry
+/// the backoff. The slot is already retired by the dispatcher, so the freshness
+/// check is the task number the entry still holds.
+fn settleConnect(
     frame: *Frame,
     entry: *cluster_transport.LinkEntry,
-    epoch: u32,
-    cqe: zigring.CQE,
+    task_idx: u64,
+    link: cqe_view.Link,
+    result: ConnectResult,
 ) void {
-    frame.ring.slots.del(cqe.taskIdx());
-    if (entry.connect_task != cqe.taskIdx()) return;
+    if (entry.connect_task != task_idx) return;
     entry.connect_task = null;
-    if (entry.epoch != epoch) return;
+    if (entry.epoch != link.epoch) return;
     if (entry.state != .greeting or !entry.fd.isHeld()) return;
 
+    // The connect settled: its bound has nothing left to time out.
     cancelTask(frame, entry.connect_deadline_task);
     entry.connect_deadline_task = null;
 
-    if (cqe.res < 0) {
-        failDial(frame, entry, "connect failed");
-        return;
+    switch (result) {
+        .failed => failDial(frame, entry, "connect failed"),
+        .connected => {
+            cluster_transport.encodeGreet(.{
+                .version = cluster_transport.VERSION,
+                .host_idx = @intCast(frame.ctrl.cfg.host_index),
+                .index_idx = frame.index_idx,
+                .ring_ops_exponent = frame.ctrl.cfg.ring_ops_exponent,
+                .compensators_digest = frame.ctrl.compensators_digest,
+            }, &entry.greet);
+
+            const task = frame.ring.slots.add(.{ .greet_send = .{
+                .host_idx = entry.host_idx,
+                .epoch = entry.epoch,
+            } }) catch |err| {
+                failDial(frame, entry, @errorName(err));
+                return;
+            };
+            entry.greet_task = task;
+            frame.ring.ring.pushSend(frame.ctrl.borrowSocket(&entry.fd), task, &entry.greet, cluster_transport.GREET_LEN, .{}) catch |err| {
+                frame.ring.slots.del(task);
+                entry.greet_task = null;
+                failDial(frame, entry, @errorName(err));
+            };
+        },
     }
-
-    cluster_transport.encodeGreet(.{
-        .version = cluster_transport.VERSION,
-        .host_idx = @intCast(frame.ctrl.cfg.host_index),
-        .index_idx = frame.index_idx,
-        .ring_ops_exponent = frame.ctrl.cfg.ring_ops_exponent,
-        .compensators_digest = frame.ctrl.compensators_digest,
-    }, &entry.greet);
-
-    const task_idx = frame.ring.slots.add(.{ .greet_send = .{
-        .host_idx = entry.host_idx,
-        .epoch = entry.epoch,
-    } }) catch |err| {
-        failDial(frame, entry, @errorName(err));
-        return;
-    };
-    entry.greet_task = task_idx;
-    frame.ring.ring.pushSend(frame.ctrl.borrowSocket(&entry.fd), task_idx, &entry.greet, cluster_transport.GREET_LEN, .{}) catch |err| {
-        frame.ring.slots.del(task_idx);
-        entry.greet_task = null;
-        failDial(frame, entry, @errorName(err));
-    };
 }
 
-fn onConnectDeadline(
+/// Settles the dialer's greet send: the verdict read and its bound are armed
+/// only after every byte left, any other completion fails the dial.
+fn settleGreetSend(
     frame: *Frame,
     entry: *cluster_transport.LinkEntry,
-    epoch: u32,
-    cqe: zigring.CQE,
+    task_idx: u64,
+    link: cqe_view.Link,
+    result: SendResult,
 ) void {
-    frame.ring.slots.del(cqe.taskIdx());
-    if (entry.connect_deadline_task != cqe.taskIdx()) return;
-    entry.connect_deadline_task = null;
-    if (entry.epoch != epoch) return;
-    if (entry.state != .greeting) return;
-
-    cancelTask(frame, entry.connect_task);
-    entry.connect_task = null;
-    failDial(frame, entry, "connect deadline");
-}
-
-fn onGreetSend(
-    frame: *Frame,
-    entry: *cluster_transport.LinkEntry,
-    epoch: u32,
-    cqe: zigring.CQE,
-) void {
-    frame.ring.slots.del(cqe.taskIdx());
-    if (entry.greet_task != cqe.taskIdx()) return;
+    if (entry.greet_task != task_idx) return;
     entry.greet_task = null;
-    if (entry.epoch != epoch) return;
+    if (entry.epoch != link.epoch) return;
     if (entry.state != .greeting or !entry.fd.isHeld()) return;
 
-    if (cqe.res != cluster_transport.GREET_LEN) {
-        failDial(frame, entry, "greet send failed");
-        return;
+    switch (result) {
+        .failed => failDial(frame, entry, "greet send failed"),
+        .sent => |sent| {
+            if (sent != cluster_transport.GREET_LEN) {
+                failDial(frame, entry, "greet send failed");
+                return;
+            }
+
+            const cluster = frame.ctrl.cfg.cluster.?;
+            entry.verdict_filled = 0;
+
+            const read_idx = frame.ring.slots.add(.{ .verdict_read = .{
+                .host_idx = entry.host_idx,
+                .epoch = entry.epoch,
+            } }) catch |err| {
+                failDial(frame, entry, @errorName(err));
+                return;
+            };
+            entry.verdict_task = read_idx;
+            frame.ring.ring.pushRecv(frame.ctrl.borrowSocket(&entry.fd), read_idx, entry.reply[0..cluster_transport.REPLY_LEN], .{}) catch |err| {
+                frame.ring.slots.del(read_idx);
+                entry.verdict_task = null;
+                failDial(frame, entry, @errorName(err));
+                return;
+            };
+
+            setDeadlineSpec(&entry.verdict_deadline_spec, cluster.handshake_timeout.value());
+            const deadline_idx = frame.ring.slots.add(.{ .reply_deadline = .{
+                .host_idx = entry.host_idx,
+                .epoch = entry.epoch,
+            } }) catch |err| {
+                failDial(frame, entry, @errorName(err));
+                return;
+            };
+            entry.verdict_deadline_task = deadline_idx;
+            frame.ring.ring.pushTicker(deadline_idx, &entry.verdict_deadline_spec, 1, .{}) catch |err| {
+                frame.ring.slots.del(deadline_idx);
+                entry.verdict_deadline_task = null;
+                failDial(frame, entry, @errorName(err));
+            };
+        },
     }
-
-    const cluster = frame.ctrl.cfg.cluster.?;
-    entry.verdict_filled = 0;
-
-    const read_idx = frame.ring.slots.add(.{ .verdict_read = .{
-        .host_idx = entry.host_idx,
-        .epoch = entry.epoch,
-    } }) catch |err| {
-        failDial(frame, entry, @errorName(err));
-        return;
-    };
-    entry.verdict_task = read_idx;
-    frame.ring.ring.pushRecv(frame.ctrl.borrowSocket(&entry.fd), read_idx, entry.reply[0..cluster_transport.REPLY_LEN], .{}) catch |err| {
-        frame.ring.slots.del(read_idx);
-        entry.verdict_task = null;
-        failDial(frame, entry, @errorName(err));
-        return;
-    };
-
-    setDeadlineSpec(&entry.verdict_deadline_spec, cluster.handshake_timeout.value());
-    const deadline_idx = frame.ring.slots.add(.{ .reply_deadline = .{
-        .host_idx = entry.host_idx,
-        .epoch = entry.epoch,
-    } }) catch |err| {
-        failDial(frame, entry, @errorName(err));
-        return;
-    };
-    entry.verdict_deadline_task = deadline_idx;
-    frame.ring.ring.pushTicker(deadline_idx, &entry.verdict_deadline_spec, 1, .{}) catch |err| {
-        frame.ring.slots.del(deadline_idx);
-        entry.verdict_deadline_task = null;
-        failDial(frame, entry, @errorName(err));
-    };
 }
 
-fn onVerdictRead(
+/// Settles the dialer's read of the verdict: delivered bytes append until the
+/// reply is whole, an orderly close and an error both fail the dial.
+fn settleVerdictRead(
     frame: *Frame,
     entry: *cluster_transport.LinkEntry,
-    epoch: u32,
-    cqe: zigring.CQE,
+    task_idx: u64,
+    link: cqe_view.Link,
+    result: ReadResult,
 ) void {
-    frame.ring.slots.del(cqe.taskIdx());
-    if (entry.verdict_task != cqe.taskIdx()) return;
+    if (entry.verdict_task != task_idx) return;
     entry.verdict_task = null;
-    if (entry.epoch != epoch) return;
+    if (entry.epoch != link.epoch) return;
     if (entry.state != .greeting or !entry.fd.isHeld()) return;
 
-    if (cqe.res < 0) {
-        failDial(frame, entry, "verdict read failed");
-        return;
-    }
-    if (cqe.res == 0) {
-        failDial(frame, entry, "peer closed before the verdict");
-        return;
-    }
+    switch (result) {
+        .failed => failDial(frame, entry, "verdict read failed"),
+        .closed => failDial(frame, entry, "peer closed before the verdict"),
+        .got => |got| {
+            entry.verdict_filled += got;
+            if (entry.verdict_filled < cluster_transport.REPLY_LEN) {
+                const read_idx = frame.ring.slots.add(.{ .verdict_read = .{
+                    .host_idx = entry.host_idx,
+                    .epoch = entry.epoch,
+                } }) catch |err| {
+                    failDial(frame, entry, @errorName(err));
+                    return;
+                };
+                entry.verdict_task = read_idx;
+                frame.ring.ring.pushRecv(frame.ctrl.borrowSocket(&entry.fd), read_idx, entry.reply[entry.verdict_filled..], .{}) catch |err| {
+                    frame.ring.slots.del(read_idx);
+                    entry.verdict_task = null;
+                    failDial(frame, entry, @errorName(err));
+                };
+                return;
+            }
 
-    entry.verdict_filled += @intCast(cqe.res);
-    if (entry.verdict_filled < cluster_transport.REPLY_LEN) {
-        const read_idx = frame.ring.slots.add(.{ .verdict_read = .{
-            .host_idx = entry.host_idx,
-            .epoch = entry.epoch,
-        } }) catch |err| {
-            failDial(frame, entry, @errorName(err));
-            return;
-        };
-        entry.verdict_task = read_idx;
-        frame.ring.ring.pushRecv(frame.ctrl.borrowSocket(&entry.fd), read_idx, entry.reply[entry.verdict_filled..], .{}) catch |err| {
-            frame.ring.slots.del(read_idx);
-            entry.verdict_task = null;
-            failDial(frame, entry, @errorName(err));
-        };
-        return;
+            // The reply is whole: its bound has nothing left to time out.
+            cancelTask(frame, entry.verdict_deadline_task);
+            entry.verdict_deadline_task = null;
+            onVerdictComplete(frame, entry);
+        },
     }
-
-    cancelTask(frame, entry.verdict_deadline_task);
-    entry.verdict_deadline_task = null;
-    onVerdictComplete(frame, entry);
 }
 
 fn onVerdictComplete(frame: *Frame, entry: *cluster_transport.LinkEntry) void {
@@ -858,16 +1107,99 @@ fn onVerdictComplete(frame: *Frame, entry: *cluster_transport.LinkEntry) void {
     });
 }
 
-fn onReplyDeadline(
+/// The dialer's connect completed: the greet goes out.
+pub fn onConnect(
     frame: *Frame,
     entry: *cluster_transport.LinkEntry,
-    epoch: u32,
-    cqe: zigring.CQE,
+    view: cqe_view.LinkEvent,
 ) void {
-    frame.ring.slots.del(cqe.taskIdx());
-    if (entry.verdict_deadline_task != cqe.taskIdx()) return;
+    settleConnect(frame, entry, view.task_idx, view.link, .connected);
+}
+
+/// The dialer's connect was refused: the dial fails and the retry is armed.
+pub fn onConnectFailed(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    view: cqe_view.LinkEvent,
+    errno: std.os.linux.E,
+) void {
+    settleConnect(frame, entry, view.task_idx, view.link, .{ .failed = errno });
+}
+
+/// The connect bound expired: the connect is canceled and the dial fails. A
+/// cancellation of the bound itself arrives after the field was cleared, and
+/// the leaf then has nothing to do.
+pub fn onConnectDeadline(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    view: cqe_view.LinkEvent,
+) void {
+    if (entry.connect_deadline_task != view.task_idx) return;
+    entry.connect_deadline_task = null;
+    if (entry.epoch != view.link.epoch) return;
+    if (entry.state != .greeting) return;
+
+    cancelTask(frame, entry.connect_task);
+    entry.connect_task = null;
+    failDial(frame, entry, "connect deadline");
+}
+
+/// The greet left whole: the verdict read is armed.
+pub fn onGreetSend(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    view: cqe_view.Sent,
+) void {
+    settleGreetSend(frame, entry, view.task_idx, view.link, .{ .sent = view.sent });
+}
+
+/// The greet send was refused: the dial fails.
+pub fn onGreetSendFailed(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    view: cqe_view.LinkEvent,
+    errno: std.os.linux.E,
+) void {
+    settleGreetSend(frame, entry, view.task_idx, view.link, .{ .failed = errno });
+}
+
+/// Bytes of the verdict landed: appended, and the read re-armed until whole.
+pub fn onVerdictRead(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    view: cqe_view.Got,
+) void {
+    settleVerdictRead(frame, entry, view.task_idx, view.link, .{ .got = view.got });
+}
+
+/// The peer closed before the verdict: the dial fails.
+pub fn onVerdictClosed(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    view: cqe_view.LinkEvent,
+) void {
+    settleVerdictRead(frame, entry, view.task_idx, view.link, .closed);
+}
+
+/// The verdict read was refused: the dial fails.
+pub fn onVerdictReadFailed(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    view: cqe_view.LinkEvent,
+    errno: std.os.linux.E,
+) void {
+    settleVerdictRead(frame, entry, view.task_idx, view.link, .{ .failed = errno });
+}
+
+/// The verdict bound expired: the read is canceled and the dial fails.
+pub fn onReplyDeadline(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    view: cqe_view.LinkEvent,
+) void {
+    if (entry.verdict_deadline_task != view.task_idx) return;
     entry.verdict_deadline_task = null;
-    if (entry.epoch != epoch) return;
+    if (entry.epoch != view.link.epoch) return;
     if (entry.state != .greeting) return;
 
     cancelTask(frame, entry.verdict_task);
@@ -875,16 +1207,15 @@ fn onReplyDeadline(
     failDial(frame, entry, "verdict deadline");
 }
 
-fn onRetryTimer(
+/// The retry timer fired: the next attempt starts now.
+pub fn onRetryTimer(
     frame: *Frame,
     entry: *cluster_transport.LinkEntry,
-    epoch: u32,
-    cqe: zigring.CQE,
+    view: cqe_view.LinkEvent,
 ) void {
-    frame.ring.slots.del(cqe.taskIdx());
-    if (entry.retry_task != cqe.taskIdx()) return;
+    if (entry.retry_task != view.task_idx) return;
     entry.retry_task = null;
-    if (entry.epoch != epoch) return;
+    if (entry.epoch != view.link.epoch) return;
     if (entry.state != .none or entry.fd.isHeld()) return;
     startDial(frame, entry.host_idx);
 }
@@ -981,7 +1312,7 @@ pub fn installClientConn(
 /// The front handed a freshly accepted client socket over after greeting it
 /// (§4.1). The front chose the index, answered the greeting and settled the
 /// timeouts; this thread starts at the first frame after the greeting.
-pub fn onClientLink(frame: *Frame, link: @FieldType(cross_task.CrossTask, "ClientLink")) void {
+pub fn onClientLink(frame: *Frame, link: cross_task.Payload.ClientLink) void {
     var accepted = frame.ctrl.adoptSocket(link.fd);
 
     if (link.index_idx != frame.index_idx) {
@@ -1009,7 +1340,7 @@ pub fn onClientLink(frame: *Frame, link: @FieldType(cross_task.CrossTask, "Clien
 /// The front finished the reverse greeting of one requested address (§9.2).
 /// The link slot carries no address number, so the request this index made is
 /// what names it.
-pub fn onCompensationLink(frame: *Frame, link: @FieldType(cross_task.CrossTask, "CompensationLink")) void {
+pub fn onCompensationLink(frame: *Frame, link: cross_task.Payload.CompensationLink) void {
     var accepted = frame.ctrl.adoptSocket(link.fd);
 
     if (link.index_idx != frame.index_idx) {
@@ -1047,7 +1378,7 @@ pub fn onCompensationLink(frame: *Frame, link: @FieldType(cross_task.CrossTask, 
 /// The dial of one address failed. The reason stays in the front's log; the head
 /// is already delayed by its own record, so this is a line and nothing more
 /// (§9.1).
-pub fn onCompensationLinkFailed(frame: *Frame, failed: @FieldType(cross_task.CrossTask, "CompensationLinkFailed")) void {
+pub fn onCompensationLinkFailed(frame: *Frame, failed: cross_task.Payload.CompensationLinkFailed) void {
     frame.logger.logger.warn("compensation link failed", .{
         .ring_idx = frame.ring_idx,
         .compensator_id = failed.compensator_id,
@@ -1175,29 +1506,69 @@ pub fn drainClientConns(frame: *Frame) void {
     }
 }
 
-fn onClientRecv(frame: *Frame, slot: u16, cqe: zigring.CQE) void {
-    frame.ring.slots.del(cqe.taskIdx());
+/// What one read reported: the bytes it delivered, an orderly close, or the OS
+/// error. A success and a close are the same completion shape, so the union is
+/// the one place their branches differ (§5).
+const ReadResult = union(enum) { got: usize, closed, failed: std.os.linux.E };
+
+/// What one send reported: the bytes that left, or the OS error.
+const SendResult = union(enum) { sent: usize, failed: std.os.linux.E };
+
+/// What one connect reported.
+const ConnectResult = union(enum) { connected, failed: std.os.linux.E };
+
+/// Settles the connection's one receive: delivered bytes append to the buffer,
+/// a close starts the close, an error does the same with a line. The slot is
+/// already retired by the dispatcher, so the freshness check is the task
+/// number the connection still holds.
+fn settleClientRecv(frame: *Frame, task_idx: u64, conn_idx: u16, result: ReadResult) void {
     const pool = frame.pool orelse return;
-    const conn = pool.at(slot) orelse return;
-    if (conn.recv_task != cqe.taskIdx()) return;
+    const conn = pool.at(conn_idx) orelse return;
+    if (conn.recv_task != task_idx) return;
     conn.recv_task = null;
     if (!conn.live) return;
 
-    if (cqe.res <= 0) {
-        frame.logger.logger.info("client connection ended", .{
-            .ring_idx = frame.ring_idx,
-            .slot = slot,
-            .res = cqe.res,
-        });
-        closeClientConn(frame, pool, slot);
-        return;
+    switch (result) {
+        .got => |got| {
+            conn.filled += got;
+            conn.last_frame_ns = zigring.monotonicNs();
+            conn.ping_sent = false;
+            clientFrames(frame, pool, conn_idx);
+            armClientRecv(frame, pool, conn_idx);
+        },
+        // The peer closed its end: an orderly end of the connection, not a
+        // fault of this index.
+        .closed => {
+            frame.logger.logger.info("client connection ended", .{
+                .ring_idx = frame.ring_idx,
+                .slot = conn_idx,
+            });
+            closeClientConn(frame, pool, conn_idx);
+        },
+        .failed => |errno| {
+            frame.logger.logger.warn("client receive failed", .{
+                .ring_idx = frame.ring_idx,
+                .slot = conn_idx,
+                .errno = @backingInt(errno),
+            });
+            closeClientConn(frame, pool, conn_idx);
+        },
     }
-    conn.filled += @intCast(cqe.res);
-    conn.last_frame_ns = zigring.monotonicNs();
-    conn.ping_sent = false;
+}
 
-    clientFrames(frame, pool, slot);
-    armClientRecv(frame, pool, slot);
+/// One receive of a live connection: `got` bytes landed.
+pub fn onClientRecv(frame: *Frame, view: cqe_view.ClientRecv) void {
+    settleClientRecv(frame, view.task_idx, view.conn, .{ .got = view.got });
+}
+
+/// The peer closed the connection: the completion carried a zero result.
+pub fn onClientRecvClosed(frame: *Frame, view: cqe_view.ClientConn) void {
+    settleClientRecv(frame, view.task_idx, view.conn, .closed);
+}
+
+/// The receive was refused: the connection cannot be read any more.
+pub fn onClientRecvFailed(frame: *Frame, view: cqe_view.ClientConn, errno: std.os.linux.E) void {
+    settleClientRecv(frame, view.task_idx, view.conn, .{ .failed = errno });
 }
 
 /// Delivers every complete frame the buffer holds. A partial frame stays where
@@ -2146,46 +2517,90 @@ fn directCloseClientConn(frame: *Frame, pool: *resources.ClientPool, slot: u16) 
     pool.release(slot);
 }
 
-fn onClientSend(frame: *Frame, slot: u16, cqe: zigring.CQE) void {
-    frame.ring.slots.del(cqe.taskIdx());
+/// Settles the connection's one queued answer: the bytes that left clear the
+/// send buffer, a short or refused one closes the connection. The slot is
+/// already retired by the dispatcher; the freshness check is the task number
+/// the connection still holds.
+fn settleClientSend(frame: *Frame, task_idx: u64, conn_idx: u16, result: SendResult) void {
     const pool = frame.pool orelse return;
-    const conn = pool.at(slot) orelse return;
-    if (conn.send_task != cqe.taskIdx()) return;
+    const conn = pool.at(conn_idx) orelse return;
+    if (conn.send_task != task_idx) return;
     conn.send_task = null;
     if (!conn.live) {
         conn.send_len = 0;
         return;
     }
 
-    if (cqe.res < 0 or @as(usize, @intCast(cqe.res)) != conn.send_len) {
-        frame.logger.logger.warn("client answer did not leave whole", .{
-            .ring_idx = frame.ring_idx,
-            .slot = slot,
-            .res = cqe.res,
-            .expected = conn.send_len,
-        });
-        conn.send_len = 0;
-        closeClientConn(frame, pool, slot);
-        return;
+    switch (result) {
+        .sent => |sent| {
+            if (sent != conn.send_len) {
+                // A short send leaves a frame half out: the peer would read a
+                // body that never comes, so the connection goes.
+                frame.logger.logger.warn("client answer did not leave whole", .{
+                    .ring_idx = frame.ring_idx,
+                    .slot = conn_idx,
+                    .sent = sent,
+                    .expected = conn.send_len,
+                });
+                conn.send_len = 0;
+                closeClientConn(frame, pool, conn_idx);
+                return;
+            }
+            conn.send_len = 0;
+            if (conn.close_after_send) closeClientConn(frame, pool, conn_idx);
+        },
+        .failed => |errno| {
+            frame.logger.logger.warn("client answer failed", .{
+                .ring_idx = frame.ring_idx,
+                .slot = conn_idx,
+                .errno = @backingInt(errno),
+                .expected = conn.send_len,
+            });
+            conn.send_len = 0;
+            closeClientConn(frame, pool, conn_idx);
+        },
     }
-    conn.send_len = 0;
-    if (conn.close_after_send) closeClientConn(frame, pool, slot);
 }
 
-fn onClientClose(frame: *Frame, slot: u16, cqe: zigring.CQE) void {
-    frame.ring.slots.del(cqe.taskIdx());
+/// The connection's queued answer left whole.
+pub fn onClientSend(frame: *Frame, view: cqe_view.ClientSend) void {
+    settleClientSend(frame, view.task_idx, view.conn, .{ .sent = view.sent });
+}
+
+/// The queued answer was refused.
+pub fn onClientSendFailed(frame: *Frame, view: cqe_view.ClientConn, errno: std.os.linux.E) void {
+    settleClientSend(frame, view.task_idx, view.conn, .{ .failed = errno });
+}
+
+/// Settles the close-direct: the descriptor goes and the pool slot returns.
+/// `errno` is null for a close that completed, and the failure is only a line:
+/// the descriptor is closed either way. The dispatcher already retired the
+/// slot; a connection that is not closing owns this completion no more.
+fn settleClientClose(frame: *Frame, task_idx: u64, conn_idx: u16, errno: ?std.os.linux.E) void {
     const pool = frame.pool orelse return;
-    const conn = pool.at(slot) orelse return;
+    const conn = pool.at(conn_idx) orelse return;
     if (!conn.closing) return;
-    if (cqe.res < 0) {
+    if (errno) |failure| {
         frame.logger.logger.warn("client close-direct failed", .{
             .ring_idx = frame.ring_idx,
-            .slot = slot,
-            .res = cqe.res,
+            .slot = conn_idx,
+            .task_idx = task_idx,
+            .errno = @backingInt(failure),
         });
     }
     frame.ctrl.closeSocket(&conn.fd);
-    pool.release(slot);
+    pool.release(conn_idx);
+}
+
+/// The close-direct completed: the slot is free again.
+pub fn onClientClose(frame: *Frame, view: cqe_view.ClientConn) void {
+    settleClientClose(frame, view.task_idx, view.conn, null);
+}
+
+/// The close-direct was refused: the descriptor still closes and the slot
+/// still returns, so the failure never leaves the pool holding the entry.
+pub fn onClientCloseFailed(frame: *Frame, view: cqe_view.ClientConn, errno: std.os.linux.E) void {
+    settleClientClose(frame, view.task_idx, view.conn, errno);
 }
 
 /// One liveness pass over the client connections (§4.3): a connection silent
@@ -2225,7 +2640,7 @@ fn closeClientConns(frame: *Frame) void {
 
 /// The front handed a promoted peer socket over (§3.2). The index re-validates
 /// what it was told and answers with the seven-byte greeting (§3.3).
-pub fn onPeerLink(frame: *Frame, link: @FieldType(cross_task.CrossTask, "PeerLink")) void {
+pub fn onPeerLink(frame: *Frame, link: cross_task.Payload.PeerLink) void {
     var accepted = frame.ctrl.adoptSocket(link.fd);
     // §3.7: a hand-over that raced the drain is closed at once, never greeted,
     // so the final drain cannot install a link after every link was closed.
@@ -2310,7 +2725,7 @@ pub fn onPeerLink(frame: *Frame, link: @FieldType(cross_task.CrossTask, "PeerLin
 fn rejectLink(
     frame: *Frame,
     table: *resources.LinkTable,
-    link: @FieldType(cross_task.CrossTask, "PeerLink"),
+    link: cross_task.Payload.PeerLink,
     accepted: *res_handle.SocketHandle,
     verdict: cluster_transport.Verdict,
 ) void {
@@ -2352,7 +2767,7 @@ fn rejectLink(
 fn acceptLink(
     frame: *Frame,
     table: *resources.LinkTable,
-    link: @FieldType(cross_task.CrossTask, "PeerLink"),
+    link: cross_task.Payload.PeerLink,
     accepted: *res_handle.SocketHandle,
 ) void {
     const entry = table.acquire(link.host_idx, frame.index_idx) catch |err| {
@@ -2390,7 +2805,7 @@ fn acceptLink(
 fn parkCandidate(
     frame: *Frame,
     entry: *cluster_transport.LinkEntry,
-    link: @FieldType(cross_task.CrossTask, "PeerLink"),
+    link: cross_task.Payload.PeerLink,
     accepted: *res_handle.SocketHandle,
 ) void {
     if (entry.state != .up or entry.candidate_state != .none) {
@@ -2532,23 +2947,56 @@ fn resolveProbe(frame: *Frame, entry: *cluster_transport.LinkEntry) void {
     });
 }
 
-/// The switch predicate's answer left: the candidate is closed after it, its
-/// descriptor no longer owned by the entry.
-pub fn onPulse(frame: *Frame, entry: *cluster_transport.LinkEntry, cqe: zigring.CQE) void {
-    frame.ring.slots.del(cqe.taskIdx());
-    if (entry.candidate_reply_task != cqe.taskIdx()) return;
+/// Settles the switch predicate's answer: the candidate is closed once the
+/// verdict left whole, its descriptor no longer owned by the entry, and is
+/// closed on a refusal too, so it never lingers as a descriptor nobody owns.
+/// The slot is already retired by the dispatcher, so the freshness check is the
+/// task number the entry still holds.
+fn settlePulse(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    task_idx: u64,
+    link: cqe_view.Link,
+    result: SendResult,
+) void {
+    if (entry.candidate_reply_task != task_idx) return;
     entry.candidate_reply_task = null;
 
-    if (cqe.res != cluster_transport.REPLY_LEN) {
-        frame.logger.logger.warn("duplicate peer link verdict did not leave whole", .{
+    switch (result) {
+        .sent => |sent| {
+            if (sent != cluster_transport.REPLY_LEN) {
+                frame.logger.logger.warn("duplicate peer link verdict did not leave whole", .{
+                    .ring_idx = frame.ring_idx,
+                    .host_idx = link.host_idx,
+                    .sent = sent,
+                });
+            }
+        },
+        .failed => |errno| frame.logger.logger.warn("duplicate peer link verdict failed", .{
             .ring_idx = frame.ring_idx,
-            .host_idx = entry.host_idx,
-            .sent = cqe.res,
-        });
+            .host_idx = link.host_idx,
+            .errno = @backingInt(errno),
+        }),
     }
 
     entry.candidate_state = .none;
-    closePeerFd(frame, entry.host_idx, entry.epoch, &entry.candidate_fd);
+    closePeerFd(frame, link.host_idx, link.epoch, &entry.candidate_fd);
+}
+
+/// The switch predicate's answer left: the candidate is closed after it.
+pub fn onPulse(frame: *Frame, entry: *cluster_transport.LinkEntry, view: cqe_view.Sent) void {
+    settlePulse(frame, entry, view.task_idx, view.link, .{ .sent = view.sent });
+}
+
+/// The switch predicate's answer was refused: the candidate is closed all the
+/// same, because no descriptor may outlive its owner.
+pub fn onPulseFailed(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    view: cqe_view.LinkEvent,
+    errno: std.os.linux.E,
+) void {
+    settlePulse(frame, entry, view.task_idx, view.link, .{ .failed = errno });
 }
 
 /// The predicate's clock ran out: no acknowledgement means the established
@@ -2556,13 +3004,11 @@ pub fn onPulse(frame: *Frame, entry: *cluster_transport.LinkEntry, cqe: zigring.
 pub fn onPredicateTimeout(
     frame: *Frame,
     entry: *cluster_transport.LinkEntry,
-    epoch: u32,
-    cqe: zigring.CQE,
+    view: cqe_view.LinkEvent,
 ) void {
-    frame.ring.slots.del(cqe.taskIdx());
-    if (entry.predicate_task != cqe.taskIdx()) return;
+    if (entry.predicate_task != view.task_idx) return;
     entry.predicate_task = null;
-    if (entry.epoch != epoch) return;
+    if (entry.epoch != view.link.epoch) return;
     if (entry.candidate_state != .parked) return;
 
     // The acknowledgement may have landed in this same drain, before the tick.
@@ -2622,22 +3068,22 @@ pub fn cancelKeepalive(frame: *Frame, entry: *cluster_transport.LinkEntry) void 
 
 /// One keepalive tick: a send error or a missing acknowledgement kills the link
 /// the same way any other link death does (§3.6, §4.8).
+///
+/// The ticker keeps its slot across ticks, so only its final completion retires
+/// it, and that retirement is the dispatcher's: a final tick just forgets the
+/// task number.
 pub fn onKeepaliveTick(
     frame: *Frame,
     entry: *cluster_transport.LinkEntry,
-    epoch: u32,
-    cqe: zigring.CQE,
+    view: cqe_view.KeepaliveTick,
 ) void {
-    const final = !cqe.hasMore();
-    if (final) frame.ring.slots.del(cqe.taskIdx());
-
     const task = entry.keepalive_task orelse return;
-    if (task != cqe.taskIdx()) return;
-    if (final) {
+    if (task != view.task_idx) return;
+    if (view.final) {
         entry.keepalive_task = null;
         return;
     }
-    if (entry.epoch != epoch) return;
+    if (entry.epoch != view.link.epoch) return;
     if (entry.state != .up) return;
 
     if (!entry.acked) {
@@ -2722,45 +3168,74 @@ fn armGreetingSend(frame: *Frame, entry: *cluster_transport.LinkEntry) void {
     entry.greeting_task = task_idx;
 }
 
+/// Settles the answer's send: a whole reply takes the link `up`, a short or
+/// refused one kills it. The slot is already retired by the dispatcher, so the
+/// freshness check is the task number the entry still holds.
+fn settleGreetingSend(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    task_idx: u64,
+    link: cqe_view.Link,
+    result: SendResult,
+) void {
+    if (entry.greeting_task != task_idx) return;
+    entry.greeting_task = null;
+    if (entry.epoch != link.epoch) return;
+
+    switch (result) {
+        .failed => killLink(frame, entry, "greeting send failed"),
+        .sent => |sent| {
+            if (sent != cluster_transport.REPLY_LEN) {
+                killLink(frame, entry, "greeting send failed");
+                return;
+            }
+            const reply = cluster_transport.decodeReply(&entry.reply) catch {
+                killLink(frame, entry, "greeting reply decode failed");
+                return;
+            };
+            if (reply.verdict != .ok) {
+                closeEntryFd(frame, entry);
+                entry.state = .none;
+                entry.resetConnection();
+                return;
+            }
+            if (!std.mem.eql(u8, &reply.compensators_digest, &frame.ctrl.compensators_digest)) {
+                killLink(frame, entry, "peer registry mismatch");
+                return;
+            }
+
+            entry.state = .up;
+            entry.resetConnection();
+            armReceive(frame, entry);
+            armKeepalive(frame, entry);
+            frame.logger.logger.info("peer link up", .{
+                .ring_idx = frame.ring_idx,
+                .host_idx = entry.host_idx,
+                .index_idx = entry.index_idx,
+            });
+        },
+    }
+}
+
+/// The answer to a candidate left whole: the link goes `up` and arms its
+/// receive and its keepalive.
 pub fn onGreetingSend(
     frame: *Frame,
     entry: *cluster_transport.LinkEntry,
-    epoch: u32,
-    cqe: zigring.CQE,
+    view: cqe_view.Sent,
 ) void {
-    frame.ring.slots.del(cqe.taskIdx());
-    if (entry.greeting_task != cqe.taskIdx()) return;
-    entry.greeting_task = null;
-    if (entry.epoch != epoch) return;
+    settleGreetingSend(frame, entry, view.task_idx, view.link, .{ .sent = view.sent });
+}
 
-    if (cqe.res != cluster_transport.REPLY_LEN) {
-        killLink(frame, entry, "greeting send failed");
-        return;
-    }
-    const reply = cluster_transport.decodeReply(&entry.reply) catch {
-        killLink(frame, entry, "greeting reply decode failed");
-        return;
-    };
-    if (reply.verdict != .ok) {
-        closeEntryFd(frame, entry);
-        entry.state = .none;
-        entry.resetConnection();
-        return;
-    }
-    if (!std.mem.eql(u8, &reply.compensators_digest, &frame.ctrl.compensators_digest)) {
-        killLink(frame, entry, "peer registry mismatch");
-        return;
-    }
-
-    entry.state = .up;
-    entry.resetConnection();
-    armReceive(frame, entry);
-    armKeepalive(frame, entry);
-    frame.logger.logger.info("peer link up", .{
-        .ring_idx = frame.ring_idx,
-        .host_idx = entry.host_idx,
-        .index_idx = entry.index_idx,
-    });
+/// The answer to a candidate was refused: the link dies and the lower host
+/// retries.
+pub fn onGreetingSendFailed(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    view: cqe_view.LinkEvent,
+    errno: std.os.linux.E,
+) void {
+    settleGreetingSend(frame, entry, view.task_idx, view.link, .{ .failed = errno });
 }
 
 /// Arms the next receive: the header remainder, or the body remainder of the
@@ -2795,52 +3270,80 @@ fn armReceive(frame: *Frame, entry: *cluster_transport.LinkEntry) void {
     entry.recv_task = task_idx;
 }
 
-fn onFrameRecv(
+/// Settles one receive: the bytes land in the header or in the body of the one
+/// open reservation, a refusal and an orderly close both kill the link. The
+/// slot is already retired by the dispatcher, so the freshness check is the
+/// task number the entry still holds.
+fn settleFrameRecv(
     frame: *Frame,
     entry: *cluster_transport.LinkEntry,
-    epoch: u32,
-    cqe: zigring.CQE,
+    task_idx: u64,
+    link: cqe_view.Link,
+    result: ReadResult,
 ) void {
-    frame.ring.slots.del(cqe.taskIdx());
-    if (entry.recv_task != cqe.taskIdx()) return;
+    if (entry.recv_task != task_idx) return;
     entry.recv_task = null;
-    if (entry.epoch != epoch) return;
+    if (entry.epoch != link.epoch) return;
 
-    if (cqe.res < 0) {
-        killLink(frame, entry, "receive error");
-        return;
-    }
-    if (cqe.res == 0) {
-        killLink(frame, entry, "peer closed");
-        return;
-    }
-    const got: usize = @intCast(cqe.res);
+    switch (result) {
+        .failed => killLink(frame, entry, "receive error"),
+        .closed => killLink(frame, entry, "peer closed"),
+        .got => |got| {
+            if (entry.open_reservation == null) {
+                entry.filled_hdr += got;
+                if (entry.filled_hdr < 4) {
+                    armReceive(frame, entry);
+                    return;
+                }
+                onFrameHeader(frame, entry);
+                return;
+            }
 
-    if (entry.open_reservation == null) {
-        entry.filled_hdr += got;
-        if (entry.filled_hdr < 4) {
+            entry.frame_filled += got;
+            const frame_len: usize = std.mem.readInt(u16, entry.frame_hdr[2..4], .little);
+            if (entry.frame_filled < frame_len) {
+                armReceive(frame, entry);
+                return;
+            }
+
+            const abs = entry.open_reservation.?;
+            entry.reorder.commit(abs, frame_len);
+            entry.filled_hdr = 0;
+            entry.open_reservation = null;
+            entry.frame_slot = null;
+            entry.frame_filled = 0;
+            drainFrames(frame, entry);
             armReceive(frame, entry);
-            return;
-        }
-        onFrameHeader(frame, entry);
-        return;
+        },
     }
+}
 
-    entry.frame_filled += got;
-    const frame_len: usize = std.mem.readInt(u16, entry.frame_hdr[2..4], .little);
-    if (entry.frame_filled < frame_len) {
-        armReceive(frame, entry);
-        return;
-    }
+/// Bytes arrived: they fill the header or the open reservation's body.
+pub fn onFrameRecv(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    view: cqe_view.Got,
+) void {
+    settleFrameRecv(frame, entry, view.task_idx, view.link, .{ .got = view.got });
+}
 
-    const abs = entry.open_reservation.?;
-    entry.reorder.commit(abs, frame_len);
-    entry.filled_hdr = 0;
-    entry.open_reservation = null;
-    entry.frame_slot = null;
-    entry.frame_filled = 0;
-    drainFrames(frame, entry);
-    armReceive(frame, entry);
+/// The peer closed the connection in the middle of the stream: the link dies.
+pub fn onFrameClosed(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    view: cqe_view.LinkEvent,
+) void {
+    settleFrameRecv(frame, entry, view.task_idx, view.link, .closed);
+}
+
+/// The receive was refused: the link dies.
+pub fn onFrameRecvFailed(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    view: cqe_view.LinkEvent,
+    errno: std.os.linux.E,
+) void {
+    settleFrameRecv(frame, entry, view.task_idx, view.link, .{ .failed = errno });
 }
 
 /// A complete four-byte prefix: validate the length, lift the sequence number
@@ -3376,44 +3879,70 @@ fn sendFrameWith(
     entry.vc_cursor = @intCast((@as(usize, vc_host) + 1) % frame.data_sets.len);
 }
 
-pub fn onFrameSend(
-    frame: *Frame,
-    entry: *cluster_transport.LinkEntry,
-    epoch: u32,
-    cqe: zigring.CQE,
-) void {
-    onFrameSendPlaced(frame, entry, epoch, null, cqe);
-}
-
-/// One send completion. A frame that carried a consensus record settles that
+/// Settles one send. A frame that carried a consensus record settles that
 /// record's delivery hope: a completed send is not a vote, and a failed one is
 /// a task the position can no longer count on (§2.2 of the driver design).
-fn onFrameSendPlaced(
+///
+/// The slot is already retired by the dispatcher, so the freshness checks are
+/// the epoch the entry holds and the task number of the send buffer.
+fn settleFrameSend(
     frame: *Frame,
     entry: *cluster_transport.LinkEntry,
-    epoch: u32,
-    placed: ?slots.PlacedRecord,
-    cqe: zigring.CQE,
+    task_idx: u64,
+    link: cqe_view.Link,
+    record: ?slots.PlacedRecord,
+    result: SendResult,
 ) void {
-    frame.ring.slots.del(cqe.taskIdx());
-    if (entry.epoch != epoch) return;
+    if (entry.epoch != link.epoch) return;
 
-    const seq = entry.findSendTask(cqe.taskIdx()) orelse return;
+    const seq = entry.findSendTask(task_idx) orelse return;
     entry.send_task[seq] = null;
     entry.setSendBusy(seq, false);
 
-    const buf = entry.sendBuffer(seq);
-    const len: i32 = std.mem.readInt(u16, buf[2..4], .little);
-    if (cqe.res != len) {
-        if (placed) |record| {
-            if (frame.logic) |logic| logic.onLostTask(record.host, record.position, entry.host_idx);
-        }
-        killLink(frame, entry, "frame send failed");
-        return;
+    switch (result) {
+        .failed => {
+            if (record) |placed| {
+                if (frame.logic) |logic| logic.onLostTask(placed.host, placed.position, entry.host_idx);
+            }
+            killLink(frame, entry, "frame send failed");
+        },
+        .sent => |sent| {
+            const buf = entry.sendBuffer(seq);
+            const len: usize = std.mem.readInt(u16, buf[2..4], .little);
+            if (sent != len) {
+                if (record) |placed| {
+                    if (frame.logic) |logic| logic.onLostTask(placed.host, placed.position, entry.host_idx);
+                }
+                killLink(frame, entry, "frame send failed");
+                return;
+            }
+            if (record) |placed| {
+                if (frame.logic) |logic| logic.onSendDone(placed.host, placed.position);
+            }
+        },
     }
-    if (placed) |record| {
-        if (frame.logic) |logic| logic.onSendDone(record.host, record.position);
-    }
+}
+
+/// One frame left whole: the buffer is free again and its record's delivery
+/// hope settles.
+pub fn onFrameSendPlaced(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    view: cqe_view.FrameSend,
+) void {
+    settleFrameSend(frame, entry, view.task_idx, view.link, view.record, .{ .sent = view.sent });
+}
+
+/// One frame could not leave: its record is a task the position can no longer
+/// count on, and the link dies.
+pub fn onFrameSendFailed(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    view: cqe_view.LinkEvent,
+    record: ?slots.PlacedRecord,
+    errno: std.os.linux.E,
+) void {
+    settleFrameSend(frame, entry, view.task_idx, view.link, record, .{ .failed = errno });
 }
 
 /// Retries every link's undelivered head once per loop pass.
@@ -3525,12 +4054,13 @@ fn closePeerFd(frame: *Frame, host_idx: u8, epoch: u32, sock: *res_handle.Socket
     } }, sock);
 }
 
-fn onPeerClose(frame: *Frame, host_idx: u8, epoch: u32, cqe: zigring.CQE) void {
-    frame.ring.slots.del(cqe.taskIdx());
+/// One descriptor is gone. The completion carries no result a leaf could act
+/// on, and its slot was retired by the dispatcher, so only the trace is left.
+pub fn onPeerClose(frame: *Frame, view: cqe_view.LinkEvent) void {
     frame.logger.logger.debug("peer link closed", .{
         .ring_idx = frame.ring_idx,
-        .host_idx = host_idx,
-        .epoch = epoch,
+        .host_idx = view.link.host_idx,
+        .epoch = view.link.epoch,
     });
 }
 

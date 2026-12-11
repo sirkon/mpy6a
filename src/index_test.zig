@@ -1218,6 +1218,267 @@ test "a silent client is closed after two shard ping timeouts" {
     try std.testing.expectEqual(client_protocol.Op.ping, decoded.op);
 }
 
+test "a client receive lands its bytes and re-arms the read" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    try fx.install(1, null);
+    const pool = fx.frame.pool.?;
+    const slot = installedSlot(&fx);
+    const conn = pool.at(slot).?;
+    conn.ping_sent = true;
+    conn.last_frame_ns = 0;
+
+    // Only the prefix: one receive that delivered bytes but no whole frame, so
+    // the leaf appends them and arms the next receive instead of serving.
+    var storage: [8]u8 = undefined;
+    _ = try client_protocol.encodeFrame(&storage, .ping, .ping);
+    try res_handle.writeAll(fx.peer(0), storage[0..client_protocol.FRAME_PREFIX]);
+    driveIndex(&fx, deadline);
+
+    try std.testing.expectEqual(@as(usize, client_protocol.FRAME_PREFIX), conn.filled);
+    // A delivered read is traffic: both clocks of the liveness sweep move back.
+    try std.testing.expect(!conn.ping_sent);
+    try std.testing.expect(conn.last_frame_ns != 0);
+    // The completed receive is gone and the connection holds a fresh arm.
+    try std.testing.expect(conn.recv_task != null);
+    try std.testing.expect(conn.live);
+}
+
+test "a client receive reports the peer's close as an ended connection" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    try fx.install(1, null);
+    const pool = fx.frame.pool.?;
+    const conn = pool.at(installedSlot(&fx)).?;
+
+    // The peer half-closes its write side: the armed receive completes with a
+    // zero result, which the projection reads as `recv_closed`. The close is
+    // orderly, so the completion is not a fault.
+    try std.testing.expectEqual(
+        std.os.linux.E.SUCCESS,
+        std.os.linux.errno(std.os.linux.shutdown(fx.peer(0), 1)),
+    );
+    driveIndex(&fx, deadline);
+
+    // The close-direct completion then returns the pool slot, which clears the
+    // connection and hands the descriptor over to the close.
+    try std.testing.expect(!conn.live);
+    try std.testing.expectEqual(@as(usize, 4), pool.free_len);
+    try std.testing.expect(try file.readsEndOfStream(fx.peer(0)));
+}
+
+test "a rejected client receive closes the connection" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    try fx.install(1, null);
+    const pool = fx.frame.pool.?;
+    const conn = pool.at(installedSlot(&fx)).?;
+    const task = conn.recv_task orelse return error.ExpectedArmedRecv;
+
+    // The kernel refuses the armed receive. The reject branch is routed by the
+    // slot, so the connection it names is still readable when the refusal
+    // arrives: the ring slot is already retired, the connection is not.
+    file.stepCQE(&fx.frame, .{
+        .user_data = task,
+        .res = -@as(i32, @intCast(@backingInt(std.os.linux.E.IO))),
+        .flags = 0,
+    });
+    try std.testing.expect(!conn.live);
+    try std.testing.expect(conn.closing);
+
+    // The connection is closing and the close-direct returns its slot. The
+    // peer sees no end of stream here: the completion was refused, not
+    // delivered, so the receive the kernel still holds pins the socket.
+    driveIndex(&fx, deadline);
+    try std.testing.expect(!conn.live);
+    try std.testing.expectEqual(@as(usize, 4), pool.free_len);
+}
+
+test "a whole client answer clears the send buffer" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    try fx.install(1, null);
+    const pool = fx.frame.pool.?;
+    const conn = pool.at(installedSlot(&fx)).?;
+
+    // The answer to one ping is one send that leaves whole: the buffer is free
+    // for the next answer and the connection stays open.
+    try sendOp(&fx, .ping, .ping);
+    driveIndex(&fx, deadline);
+
+    try std.testing.expectEqual(@as(usize, 0), conn.send_len);
+    try std.testing.expectEqual(@as(?u64, null), conn.send_task);
+    try std.testing.expect(conn.live);
+
+    var body: [client_protocol.FRAME_CAP]u8 = undefined;
+    const body_len = try file.readAnswer(fx.peer(0), &body, deadline);
+    const decoded = try client_protocol.decode(body[0..body_len]);
+    try std.testing.expectEqual(client_protocol.Op.commit_ping, decoded.op);
+}
+
+test "a short client answer closes the connection" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    try fx.install(1, null);
+    const pool = fx.frame.pool.?;
+    const conn = pool.at(installedSlot(&fx)).?;
+
+    // A send that leaves less than the queued frame: the peer would wait for a
+    // body that never comes, so the connection goes. The completion is
+    // synthetic; the state it names is the pool's own.
+    const task = try fx.ctrl.rings[1].slots.add(.{ .client_send = .{ .conn = installedSlot(&fx) } });
+    conn.send_len = 32;
+    conn.send_task = task;
+    file.stepCQE(&fx.frame, .{ .user_data = task, .res = 16, .flags = 0 });
+
+    try std.testing.expectEqual(@as(usize, 0), conn.send_len);
+    try std.testing.expect(!conn.live);
+    try std.testing.expect(conn.closing);
+
+    driveIndex(&fx, deadline);
+    try std.testing.expectEqual(@as(usize, 4), pool.free_len);
+    try std.testing.expect(try file.readsEndOfStream(fx.peer(0)));
+}
+
+test "a rejected client answer closes the connection" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    try fx.install(1, null);
+    const pool = fx.frame.pool.?;
+    const conn = pool.at(installedSlot(&fx)).?;
+
+    // A refused send: routed by the slot, so the connection it belonged to is
+    // named by the context, not by the completion.
+    const task = try fx.ctrl.rings[1].slots.add(.{ .client_send = .{ .conn = installedSlot(&fx) } });
+    conn.send_len = 32;
+    conn.send_task = task;
+    file.stepCQE(&fx.frame, .{
+        .user_data = task,
+        .res = -@as(i32, @intCast(@backingInt(std.os.linux.E.PIPE))),
+        .flags = 0,
+    });
+
+    try std.testing.expectEqual(@as(usize, 0), conn.send_len);
+    try std.testing.expectEqual(@as(?u64, null), conn.send_task);
+    try std.testing.expect(!conn.live);
+    try std.testing.expect(conn.closing);
+
+    driveIndex(&fx, deadline);
+    try std.testing.expectEqual(@as(usize, 4), pool.free_len);
+    try std.testing.expect(try file.readsEndOfStream(fx.peer(0)));
+}
+
+test "the client close-direct frees the pool slot" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    try fx.install(1, null);
+    const pool = fx.frame.pool.?;
+    const conn = pool.at(installedSlot(&fx)).?;
+
+    // The client asks for its own close: the index arms the close-direct, and
+    // only its completion returns the slot to the pool.
+    try sendOp(&fx, .close_conn, .{ .close_conn = {} });
+    driveIndex(&fx, deadline);
+
+    try std.testing.expect(!conn.live);
+    try std.testing.expectEqual(@as(usize, 4), pool.free_len);
+    try std.testing.expect(try file.readsEndOfStream(fx.peer(0)));
+}
+
+test "a rejected client close-direct still frees the pool slot" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+
+    try fx.install(1, null);
+    const pool = fx.frame.pool.?;
+    const slot = installedSlot(&fx);
+    const conn = pool.at(slot).?;
+
+    // The refusal of a close-direct: the connection is already in its closing
+    // state and the completion is the one the kernel would refuse. The slot is
+    // the dispatcher's to retire, and the leaf's failure line costs nothing.
+    const task = try fx.ctrl.rings[1].slots.add(.{ .client_close = .{ .conn = slot } });
+    conn.live = false;
+    conn.closing = true;
+    conn.recv_task = null;
+    file.stepCQE(&fx.frame, .{
+        .user_data = task,
+        .res = -@as(i32, @intCast(@backingInt(std.os.linux.E.BADF))),
+        .flags = 0,
+    });
+
+    // Nothing re-arms on this path, so the retired number stays retired.
+    try std.testing.expect(fx.ctrl.rings[1].slots.get(task) == null);
+    // The pool takes the slot back: a refused close never strands a pool
+    // entry. The socket itself outlives the plain close, because the
+    // fixed-file table still holds its reference.
+    try std.testing.expectEqual(@as(usize, 4), pool.free_len);
+    try std.testing.expect(!conn.live);
+    try std.testing.expect(!conn.closing);
+}
+
 test "a duplicate pool key closes the later connection and logs it" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2783,6 +3044,469 @@ test "the dial backoff doubles to the cap" {
     try std.testing.expectEqual(cluster_transport.RETRY_MAX, file.nextBackoff(cluster_transport.RETRY_MAX / 2));
 }
 
+/// A dial entry mid-handshake at `epoch`: the index holds one end of a live
+/// socket pair, the test the other, so the greet and the verdict travel real
+/// bytes while the completions stay under the test's control.
+fn dialGreeting(f: *file.LinkFixture, epoch: u32) !struct {
+    entry: *cluster_transport.LinkEntry,
+    peer: posix.fd_t,
+} {
+    const entry = try f.entry();
+    const fds = try socketPair();
+    entry.fd = res_handle.adopt(fds[0]);
+    entry.epoch = epoch;
+    entry.state = .greeting;
+    return .{ .entry = entry, .peer = fds[1] };
+}
+
+/// Steps completions until the one for `task` has been dispatched: the cancels
+/// a leaf submits settle in the same ring, so the order is not fixed.
+fn stepUntilTask(f: *file.LinkFixture, task: u64) !void {
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    while (zigring.monotonicNs() < deadline) {
+        const cqe = f.ctrl.rings[1].ring.popCQE() orelse {
+            std.atomic.spinLoopHint();
+            continue;
+        };
+        file.stepCQE(&f.frame, cqe);
+        if (cqe.taskIdx() == task) return;
+    }
+    return error.CqeTimeout;
+}
+
+test "the dial's connect, greet and verdict completions take the link up" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: file.LinkFixture = undefined;
+    try f.init(dir);
+    defer f.deinit();
+
+    const dial = try dialGreeting(&f, 4);
+    const entry = dial.entry;
+    defer _ = std.os.linux.close(dial.peer);
+
+    const connect_idx = try f.ctrl.rings[1].slots.add(.{ .connect = .{
+        .host_idx = 1,
+        .epoch = 4,
+    } });
+    entry.connect_task = connect_idx;
+
+    // A completed connect: the dispatcher retires the slot before the leaf, and
+    // the greet send the leaf arms takes the freed index back.
+    file.stepCQE(&f.frame, .{ .user_data = connect_idx, .res = 0, .flags = 0 });
+    try testing.expectEqual(@as(?u64, null), entry.connect_task);
+    const greet_task = entry.greet_task orelse return error.MissingGreetTask;
+    try testing.expectEqual(connect_idx, greet_task);
+
+    var greet_bytes: [cluster_transport.GREET_LEN]u8 = undefined;
+    try file.readExact(dial.peer, &greet_bytes);
+    const greet = cluster_transport.decodeGreet(&greet_bytes);
+    try testing.expectEqual(@as(u8, 0), greet.host_idx);
+    try testing.expectEqual(@as(u16, 0), greet.index_idx);
+    try testing.expectEqual(cluster_transport.VERSION, greet.version);
+
+    // The greet's own completion arms the verdict read and its bound.
+    try stepUntilTask(&f, greet_task);
+    try testing.expectEqual(@as(?u64, null), entry.greet_task);
+    try testing.expect(entry.verdict_task != null);
+    try testing.expect(entry.verdict_deadline_task != null);
+    const verdict_task = entry.verdict_task.?;
+
+    // The peer's verdict arrives whole: the read completes and the link is up.
+    var reply_bytes: [cluster_transport.REPLY_LEN]u8 = undefined;
+    cluster_transport.encodeReply(.{
+        .version = cluster_transport.VERSION,
+        .host_idx = 1,
+        .index_idx = 0,
+        .ring_ops_exponent = f.ctrl.cfg.ring_ops_exponent,
+        .verdict = .ok,
+        .compensators_digest = f.ctrl.compensators_digest,
+    }, &reply_bytes);
+    try file.writeExact(dial.peer, &reply_bytes);
+
+    try stepUntilTask(&f, verdict_task);
+    try testing.expectEqual(cluster_transport.LinkState.up, entry.state);
+    try testing.expectEqual(@as(?u64, null), entry.verdict_task);
+    // Settling the read took the verdict's bound with it.
+    try testing.expectEqual(@as(?u64, null), entry.verdict_deadline_task);
+    try testing.expect(entry.keepalive_task != null);
+    file.cancelKeepalive(&f.frame, entry);
+}
+
+test "a refused connect fails the dial and reuses its retired slot" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: file.LinkFixture = undefined;
+    try f.init(dir);
+    defer f.deinit();
+
+    const dial = try dialGreeting(&f, 4);
+    const entry = dial.entry;
+    defer _ = std.os.linux.close(dial.peer);
+
+    const connect_idx = try f.ctrl.rings[1].slots.add(.{ .connect = .{
+        .host_idx = 1,
+        .epoch = 4,
+    } });
+    entry.connect_task = connect_idx;
+
+    const refused = -@as(i32, @intCast(@backingInt(std.os.linux.E.CONNREFUSED)));
+    file.stepCQE(&f.frame, .{ .user_data = connect_idx, .res = refused, .flags = 0 });
+
+    // `failDial`: the descriptor is retired, the state reset and the retry
+    // armed.
+    try testing.expectEqual(cluster_transport.LinkState.none, entry.state);
+    try testing.expect(!entry.fd.isHeld());
+    try testing.expectEqual(@as(?u64, null), entry.connect_task);
+    try testing.expectEqual(@as(?u64, null), entry.greet_task);
+    try testing.expect(entry.retry_task != null);
+    try testing.expectEqual(cluster_transport.RETRY_MIN * 2, entry.retry_backoff);
+    // The connect's context is gone from its index before the reject leaf ran:
+    // the close `failDial` submits took the freed slot back.
+    const reused = f.ctrl.rings[1].slots.get(connect_idx) orelse return error.RetiredSlotMissing;
+    try testing.expect(std.meta.activeTag(reused) != .connect);
+}
+
+test "the connect bound fails the dial when it expires" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: file.LinkFixture = undefined;
+    try f.init(dir);
+    defer f.deinit();
+
+    const dial = try dialGreeting(&f, 4);
+    const entry = dial.entry;
+    defer _ = std.os.linux.close(dial.peer);
+
+    const connect_idx = try f.ctrl.rings[1].slots.add(.{ .connect = .{
+        .host_idx = 1,
+        .epoch = 4,
+    } });
+    entry.connect_task = connect_idx;
+    const bound = try f.ctrl.rings[1].slots.add(.{ .connect_deadline = .{
+        .host_idx = 1,
+        .epoch = 4,
+    } });
+    entry.connect_deadline_task = bound;
+
+    file.stepCQE(&f.frame, .{ .user_data = bound, .res = 0, .flags = 0 });
+
+    try testing.expectEqual(cluster_transport.LinkState.none, entry.state);
+    try testing.expectEqual(@as(?u64, null), entry.connect_task);
+    try testing.expectEqual(@as(?u64, null), entry.connect_deadline_task);
+    try testing.expect(entry.retry_task != null);
+    // The bound's context left its index before the leaf: the cancel the leaf
+    // submits took the freed slot back.
+    const reused = f.ctrl.rings[1].slots.get(bound) orelse return error.RetiredSlotMissing;
+    try testing.expect(std.meta.activeTag(reused) != .connect_deadline);
+}
+
+test "a short greet send fails the dial" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: file.LinkFixture = undefined;
+    try f.init(dir);
+    defer f.deinit();
+
+    const dial = try dialGreeting(&f, 4);
+    const entry = dial.entry;
+    defer _ = std.os.linux.close(dial.peer);
+
+    const greet_idx = try f.ctrl.rings[1].slots.add(.{ .greet_send = .{
+        .host_idx = 1,
+        .epoch = 4,
+    } });
+    entry.greet_task = greet_idx;
+
+    // One byte short of the greet: the peer cannot answer, so the dial fails.
+    file.stepCQE(&f.frame, .{
+        .user_data = greet_idx,
+        .res = @intCast(cluster_transport.GREET_LEN - 1),
+        .flags = 0,
+    });
+
+    try testing.expectEqual(cluster_transport.LinkState.none, entry.state);
+    try testing.expect(!entry.fd.isHeld());
+    try testing.expectEqual(@as(?u64, null), entry.greet_task);
+    try testing.expectEqual(@as(?u64, null), entry.verdict_task);
+    try testing.expect(entry.retry_task != null);
+}
+
+test "a refused greet send fails the dial" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: file.LinkFixture = undefined;
+    try f.init(dir);
+    defer f.deinit();
+
+    const dial = try dialGreeting(&f, 4);
+    const entry = dial.entry;
+    defer _ = std.os.linux.close(dial.peer);
+
+    const greet_idx = try f.ctrl.rings[1].slots.add(.{ .greet_send = .{
+        .host_idx = 1,
+        .epoch = 4,
+    } });
+    entry.greet_task = greet_idx;
+
+    const broken = -@as(i32, @intCast(@backingInt(std.os.linux.E.PIPE)));
+    file.stepCQE(&f.frame, .{ .user_data = greet_idx, .res = broken, .flags = 0 });
+
+    try testing.expectEqual(cluster_transport.LinkState.none, entry.state);
+    try testing.expectEqual(@as(?u64, null), entry.greet_task);
+    try testing.expect(entry.retry_task != null);
+    const reused = f.ctrl.rings[1].slots.get(greet_idx) orelse return error.RetiredSlotMissing;
+    try testing.expect(std.meta.activeTag(reused) != .greet_send);
+}
+
+test "a partial verdict read re-arms the read" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: file.LinkFixture = undefined;
+    try f.init(dir);
+    defer f.deinit();
+
+    const dial = try dialGreeting(&f, 4);
+    const entry = dial.entry;
+    defer _ = std.os.linux.close(dial.peer);
+
+    const read_idx = try f.ctrl.rings[1].slots.add(.{ .verdict_read = .{
+        .host_idx = 1,
+        .epoch = 4,
+    } });
+    entry.verdict_task = read_idx;
+
+    file.stepCQE(&f.frame, .{ .user_data = read_idx, .res = 3, .flags = 0 });
+
+    try testing.expectEqual(@as(usize, 3), entry.verdict_filled);
+    // The read is armed again for the rest of the reply, and the freed index is
+    // the first one handed back.
+    try testing.expectEqual(read_idx, entry.verdict_task orelse return error.MissingVerdictTask);
+    try testing.expectEqual(cluster_transport.LinkState.greeting, entry.state);
+}
+
+test "a zero verdict read is the peer closing before the verdict" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: file.LinkFixture = undefined;
+    try f.init(dir);
+    defer f.deinit();
+
+    const dial = try dialGreeting(&f, 4);
+    const entry = dial.entry;
+    defer _ = std.os.linux.close(dial.peer);
+
+    const read_idx = try f.ctrl.rings[1].slots.add(.{ .verdict_read = .{
+        .host_idx = 1,
+        .epoch = 4,
+    } });
+    entry.verdict_task = read_idx;
+
+    file.stepCQE(&f.frame, .{ .user_data = read_idx, .res = 0, .flags = 0 });
+
+    try testing.expectEqual(cluster_transport.LinkState.none, entry.state);
+    try testing.expectEqual(@as(?u64, null), entry.verdict_task);
+    try testing.expect(entry.retry_task != null);
+}
+
+test "a refused verdict read fails the dial" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: file.LinkFixture = undefined;
+    try f.init(dir);
+    defer f.deinit();
+
+    const dial = try dialGreeting(&f, 4);
+    const entry = dial.entry;
+    defer _ = std.os.linux.close(dial.peer);
+
+    const read_idx = try f.ctrl.rings[1].slots.add(.{ .verdict_read = .{
+        .host_idx = 1,
+        .epoch = 4,
+    } });
+    entry.verdict_task = read_idx;
+
+    const reset = -@as(i32, @intCast(@backingInt(std.os.linux.E.CONNRESET)));
+    file.stepCQE(&f.frame, .{ .user_data = read_idx, .res = reset, .flags = 0 });
+
+    try testing.expectEqual(cluster_transport.LinkState.none, entry.state);
+    try testing.expect(!entry.fd.isHeld());
+    try testing.expectEqual(@as(?u64, null), entry.verdict_task);
+    // The read's context is gone from its index before the reject leaf ran.
+    const reused = f.ctrl.rings[1].slots.get(read_idx) orelse return error.RetiredSlotMissing;
+    try testing.expect(std.meta.activeTag(reused) != .verdict_read);
+}
+
+test "the verdict bound fails the dial when it expires" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: file.LinkFixture = undefined;
+    try f.init(dir);
+    defer f.deinit();
+
+    const dial = try dialGreeting(&f, 4);
+    const entry = dial.entry;
+    defer _ = std.os.linux.close(dial.peer);
+
+    const bound = try f.ctrl.rings[1].slots.add(.{ .reply_deadline = .{
+        .host_idx = 1,
+        .epoch = 4,
+    } });
+    entry.verdict_deadline_task = bound;
+
+    file.stepCQE(&f.frame, .{ .user_data = bound, .res = 0, .flags = 0 });
+
+    try testing.expectEqual(cluster_transport.LinkState.none, entry.state);
+    try testing.expectEqual(@as(?u64, null), entry.verdict_deadline_task);
+    try testing.expect(entry.retry_task != null);
+    const reused = f.ctrl.rings[1].slots.get(bound) orelse return error.RetiredSlotMissing;
+    try testing.expect(std.meta.activeTag(reused) != .reply_deadline);
+}
+
+test "the retry timer starts the next attempt" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: file.LinkFixture = undefined;
+    try f.init(dir);
+    defer f.deinit();
+
+    // The dial failed earlier: no socket, no state, only the timer.
+    const entry = try f.entry();
+    entry.epoch = 4;
+    const retry_idx = try f.ctrl.rings[1].slots.add(.{ .retry_timer = .{
+        .host_idx = 1,
+        .epoch = 4,
+    } });
+    entry.retry_task = retry_idx;
+
+    file.stepCQE(&f.frame, .{ .user_data = retry_idx, .res = 0, .flags = 0 });
+
+    try testing.expectEqual(@as(?u64, null), entry.retry_task);
+    // `startDial` bumped the epoch and armed the connect with its bound, taking
+    // the timer's retired index for the bound.
+    try testing.expectEqual(cluster_transport.LinkState.greeting, entry.state);
+    try testing.expectEqual(@as(u32, 5), entry.epoch);
+    try testing.expect(entry.connect_task != null);
+    try testing.expectEqual(retry_idx, entry.connect_deadline_task orelse return error.MissingBound);
+}
+
+test "the dial timers do nothing once their field is cleared" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: file.LinkFixture = undefined;
+    try f.init(dir);
+    defer f.deinit();
+
+    const dial = try dialGreeting(&f, 4);
+    const entry = dial.entry;
+    defer _ = std.os.linux.close(dial.peer);
+
+    const canceled = -@as(i32, @intCast(@backingInt(std.os.linux.E.CANCELED)));
+
+    // `failDial` clears both bounds before its cancels land: the rejected
+    // deadlines find a stale task number and leave the entry alone.
+    const connect_bound = try f.ctrl.rings[1].slots.add(.{ .connect_deadline = .{
+        .host_idx = 1,
+        .epoch = 4,
+    } });
+    file.stepCQE(&f.frame, .{ .user_data = connect_bound, .res = canceled, .flags = 0 });
+    try testing.expectEqual(cluster_transport.LinkState.greeting, entry.state);
+    try testing.expect(entry.fd.isHeld());
+    try testing.expectEqual(@as(?u64, null), entry.retry_task);
+
+    const reply_bound = try f.ctrl.rings[1].slots.add(.{ .reply_deadline = .{
+        .host_idx = 1,
+        .epoch = 4,
+    } });
+    file.stepCQE(&f.frame, .{ .user_data = reply_bound, .res = canceled, .flags = 0 });
+    try testing.expectEqual(cluster_transport.LinkState.greeting, entry.state);
+    try testing.expect(entry.fd.isHeld());
+    try testing.expectEqual(@as(?u64, null), entry.retry_task);
+}
+
+test "a canceled retry timer starts no dial" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: file.LinkFixture = undefined;
+    try f.init(dir);
+    defer f.deinit();
+
+    const entry = try f.entry();
+    entry.epoch = 4;
+    const retry_idx = try f.ctrl.rings[1].slots.add(.{ .retry_timer = .{
+        .host_idx = 1,
+        .epoch = 4,
+    } });
+    // The field is already gone, as it is after the timer fired or the dial
+    // failed: the cancellation has nothing to restart.
+    const canceled = -@as(i32, @intCast(@backingInt(std.os.linux.E.CANCELED)));
+    file.stepCQE(&f.frame, .{ .user_data = retry_idx, .res = canceled, .flags = 0 });
+
+    try testing.expectEqual(cluster_transport.LinkState.none, entry.state);
+    try testing.expectEqual(@as(?u64, null), entry.connect_task);
+    try testing.expectEqual(@as(?u64, null), entry.retry_task);
+}
+
 test "the send path encodes a frame and advances the sequence" {
     const testing = std.testing;
 
@@ -2814,7 +3538,7 @@ test "the send path encodes a frame and advances the sequence" {
 
     const cqe = file.cqeBefore(&f.ctrl.rings[1].ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
         return error.SendCqeTimeout;
-    file.onFrameSend(&f.frame, entry, entry.epoch, cqe);
+    file.stepCQE(&f.frame, cqe);
     try testing.expect(!entry.sendBusy(0));
     try testing.expectEqual(@as(?u64, null), entry.send_task[0]);
 }
@@ -2948,7 +3672,7 @@ test "a valid peer link is greeted ok and goes up on the send completion" {
 
     const cqe = file.cqeBefore(&f.ctrl.rings[1].ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
         return error.GreetingCqeTimeout;
-    file.onGreetingSend(&f.frame, entry, entry.epoch, cqe);
+    file.stepCQE(&f.frame, cqe);
     try testing.expectEqual(cluster_transport.LinkState.up, entry.state);
     try testing.expect(entry.recv_task != null);
     // The acceptor arms its own keepalive on the same transition.
@@ -2991,7 +3715,7 @@ test "a peer link with a bad source is rejected with peer_address_mismatch" {
 
     const cqe = file.cqeBefore(&f.ctrl.rings[1].ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
         return error.GreetingCqeTimeout;
-    file.onGreetingSend(&f.frame, entry, entry.epoch, cqe);
+    file.stepCQE(&f.frame, cqe);
     try testing.expectEqual(cluster_transport.LinkState.none, entry.state);
     try testing.expect(!entry.fd.isHeld());
 }
@@ -3031,7 +3755,7 @@ test "a peer link with a foreign ring exponent is rejected" {
 
     const cqe = file.cqeBefore(&f.ctrl.rings[1].ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
         return error.GreetingCqeTimeout;
-    file.onGreetingSend(&f.frame, entry, entry.epoch, cqe);
+    file.stepCQE(&f.frame, cqe);
     try testing.expectEqual(cluster_transport.LinkState.none, entry.state);
     try testing.expect(!entry.fd.isHeld());
 }
@@ -3093,7 +3817,7 @@ test "the peer link check reads the accept gate" {
 
     const cqe = file.cqeBefore(&f.ctrl.rings[1].ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
         return error.GreetingCqeTimeout;
-    file.onGreetingSend(&f.frame, entry, entry.epoch, cqe);
+    file.stepCQE(&f.frame, cqe);
     try testing.expectEqual(cluster_transport.LinkState.up, entry.state);
     file.cancelKeepalive(&f.frame, entry);
 }
@@ -3201,15 +3925,11 @@ test "an acknowledged probe rejects the candidate and keeps the link" {
     try testing.expectEqual(cluster_transport.Verdict.host_index_squatting, reply.verdict);
 
     // The candidate is closed only after its verdict left whole.
-    const reply_task = entry.candidate_reply_task orelse return error.MissingCandidateReply;
+    try testing.expect(entry.candidate_reply_task != null);
     const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
     while (entry.candidate_reply_task != null) {
         const cqe = file.cqeBefore(&f.ctrl.rings[1].ring, deadline) orelse return error.CqeTimeout;
-        if (cqe.taskIdx() == reply_task) {
-            file.onPulse(&f.frame, entry, cqe);
-        } else {
-            file.stepCQE(&f.frame, cqe);
-        }
+        file.stepCQE(&f.frame, cqe);
     }
     try testing.expect(!entry.candidate_fd.isHeld());
     try testing.expectEqual(cluster_transport.LinkState.none, entry.candidate_state);
@@ -3261,11 +3981,14 @@ test "a timed-out probe installs the candidate at absolute zero" {
     });
     const predicate_task = entry.predicate_task orelse return error.MissingPredicateTimer;
 
-    // The deadline fires before any acknowledgement arrives.
-    file.onPredicateTimeout(&f.frame, entry, old_epoch, .{
-        .user_data = predicate_task,
-        .res = 0,
-        .flags = 0,
+    // The deadline fires before any acknowledgement arrives. The leaf is called
+    // directly: its freshness check is the epoch the deadline was armed with,
+    // and `of` can only hand over the epoch the slot still holds (§9.3). The
+    // dispatcher's retirement is spelled out because the call bypasses it.
+    f.ctrl.rings[1].slots.del(predicate_task);
+    file.onPredicateTimeout(&f.frame, entry, .{
+        .task_idx = predicate_task,
+        .link = .{ .host_idx = 1, .epoch = old_epoch },
     });
 
     // The candidate owns the link now and the old connection is retired.
@@ -3317,13 +4040,11 @@ test "a keepalive tick sends a pulse and clears the acknowledgement" {
         @as(i64, entry.keepalive_spec.sec),
     );
 
-    // A normal tick: the multishot is still armed, so `hasMore` stays set.
-    file.onKeepaliveTick(&f.frame, entry, entry.epoch, .{
-        .user_data = task,
-        .res = -@as(i32, @intCast(@backingInt(std.os.linux.E.TIME))),
-        .flags = 2,
-    });
+    // A normal tick of the multishot: the kernel reports it as `res = 0` with
+    // `IORING_CQE_F_MORE`, so the slot outlives the tick.
+    file.stepCQE(&f.frame, .{ .user_data = task, .res = 0, .flags = 2 });
 
+    try testing.expect(f.frame.ring.slots.get(task) != null);
     try testing.expectEqual(@as(u64, 1), entry.seq_abs);
     try testing.expect(!entry.acked);
     try testing.expect(!entry.keepalive_pending);
@@ -3370,11 +4091,9 @@ test "a keepalive tick without an acknowledgement kills the link" {
     const task = entry.keepalive_task orelse return error.MissingKeepalive;
     entry.acked = false;
 
-    file.onKeepaliveTick(&f.frame, entry, entry.epoch, .{
-        .user_data = task,
-        .res = -@as(i32, @intCast(@backingInt(std.os.linux.E.TIME))),
-        .flags = 2,
-    });
+    // The kernel reports the tick of the still-armed multishot as `res = 0`
+    // with `IORING_CQE_F_MORE`.
+    file.stepCQE(&f.frame, .{ .user_data = task, .res = 0, .flags = 2 });
 
     // §3.6's teardown ran: the descriptor is retired, the stream returns to
     // absolute zero and the ticker is canceled.
@@ -3407,14 +4126,143 @@ test "the canceled keepalive's final completion releases its slot" {
     try testing.expectEqual(@as(?u64, null), entry.keepalive_task);
     try testing.expect(f.frame.ring.slots.get(task) != null);
 
-    // The kernel's final completion of a canceled unlimited ticker.
-    file.onKeepaliveTick(&f.frame, entry, entry.epoch, .{
+    // The kernel's final completion of a canceled unlimited ticker: the cancel
+    // is the only tick that arrives with a negative `res`, and it is final.
+    file.stepCQE(&f.frame, .{
         .user_data = task,
         .res = -@as(i32, @intCast(@backingInt(std.os.linux.E.CANCELED))),
         .flags = 0,
     });
     try testing.expect(f.frame.ring.slots.get(task) == null);
     try testing.expectEqual(@as(?u64, null), entry.keepalive_task);
+}
+
+test "a refused receive kills the link" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: file.LinkFixture = undefined;
+    try f.init(dir);
+    defer f.deinit();
+
+    const live = try establishedLink(&f);
+    defer _ = std.os.linux.close(live.fds[1]);
+    const entry = live.entry;
+
+    const task = try f.ctrl.rings[1].slots.add(.{ .frame_recv = .{
+        .host_idx = 1,
+        .epoch = entry.epoch,
+    } });
+    entry.recv_task = task;
+
+    const reset = -@as(i32, @intCast(@backingInt(std.os.linux.E.CONNRESET)));
+    file.stepCQE(&f.frame, .{ .user_data = task, .res = reset, .flags = 0 });
+
+    // The stream cannot continue: the descriptor is retired and the link dies.
+    try testing.expectEqual(cluster_transport.LinkState.none, entry.state);
+    try testing.expect(!entry.fd.isHeld());
+    try testing.expectEqual(@as(?u64, null), entry.recv_task);
+    // The read's context is gone from its index before the reject leaf ran.
+    const reused = f.frame.ring.slots.get(task) orelse return error.RetiredSlotMissing;
+    try testing.expect(std.meta.activeTag(reused) != .frame_recv);
+}
+
+test "a refused frame send loses its record and kills the link" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: file.LinkFixture = undefined;
+    try f.init(dir);
+    defer f.deinit();
+
+    const live = try establishedLink(&f);
+    defer _ = std.os.linux.close(live.fds[1]);
+    const entry = live.entry;
+
+    // A real log gives the carried record a position whose delivery hope the
+    // refusal must spend: two hosts, so a lost task is out of quorum reach.
+    var consensus = try f.ctrl.initConsensus(2, f.cfg.ring_ops_exponent);
+    defer f.ctrl.deinitConsensus(&consensus);
+    var states = [2]*state.IndexState{ &f.sets[0], &f.sets[1] };
+    var logic = consensus_driver.IndexLogic.init(&f.ctrl, &consensus, &states, 0);
+    f.frame.logic = &logic;
+
+    const placed = logic.logs[0].pushSlot();
+    placed.slot.notePlaced(1, 2);
+
+    const task = try f.ctrl.rings[1].slots.add(.{ .frame_send = .{
+        .host_idx = 1,
+        .epoch = entry.epoch,
+        .record = .{ .host = 0, .position = placed.pos },
+    } });
+    entry.setSendBusy(0, true);
+    entry.send_task[0] = task;
+
+    const broken = -@as(i32, @intCast(@backingInt(std.os.linux.E.PIPE)));
+    file.stepCQE(&f.frame, .{ .user_data = task, .res = broken, .flags = 0 });
+
+    // `onLostTask` ran: the position is decided by the loss, not by a vote.
+    try testing.expectEqual(state.OpStatus.rejected, logic.logs[0].statusAt(placed.pos).status);
+    try testing.expectEqual(@as(u64, 1), logic.logs[0].counters.rejected_by_delivery_loss);
+    // Then `killLink`: the buffer is free again and the link is dead.
+    try testing.expectEqual(@as(?u64, null), entry.send_task[0]);
+    try testing.expect(!entry.sendBusy(0));
+    try testing.expectEqual(cluster_transport.LinkState.none, entry.state);
+    try testing.expect(!entry.fd.isHeld());
+    const reused = f.frame.ring.slots.get(task) orelse return error.RetiredSlotMissing;
+    try testing.expect(std.meta.activeTag(reused) != .frame_send);
+}
+
+test "a canceled probe clock does nothing" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: file.LinkFixture = undefined;
+    try f.init(dir);
+    defer f.deinit();
+
+    const live = try establishedLink(&f);
+    defer _ = std.os.linux.close(live.fds[1]);
+    const entry = live.entry;
+
+    const cand = try socketPair();
+    defer _ = std.os.linux.close(cand[1]);
+    file.onPeerLink(&f.frame, .{
+        .fd = cand[0],
+        .host_idx = 1,
+        .index_idx = 0,
+        .version = cluster_transport.VERSION,
+        .ring_ops_exponent = f.cfg.ring_ops_exponent,
+        .source_ok = true,
+    });
+    const task = entry.predicate_task orelse return error.MissingPredicateTimer;
+    try testing.expectEqual(cluster_transport.LinkState.parked, entry.candidate_state);
+
+    // `resolveProbe` and `dropCandidate` clear the field before their cancel
+    // lands, so the rejected completion finds a stale task number: it retires
+    // the slot and leaves the link, the candidate and the clock alone.
+    entry.predicate_task = null;
+    const canceled = -@as(i32, @intCast(@backingInt(std.os.linux.E.CANCELED)));
+    file.stepCQE(&f.frame, .{ .user_data = task, .res = canceled, .flags = 0 });
+
+    try testing.expectEqual(cluster_transport.LinkState.up, entry.state);
+    try testing.expectEqual(cluster_transport.LinkState.parked, entry.candidate_state);
+    try testing.expect(entry.fd.isHeld());
+    try testing.expectEqual(cand[0], res_handle.borrow(&entry.candidate_fd));
+    try testing.expectEqual(@as(?u64, null), entry.predicate_task);
+    try testing.expect(f.frame.ring.slots.get(task) == null);
 }
 
 test "a backpressured keepalive pulse is retried on the next pass" {
@@ -4476,4 +5324,745 @@ test "a parked session is delivered after the index restarts" {
     try sendAck(&fx, head.session_id, 0);
     file.driveFrame(&frame, deadline);
     try std.testing.expect(loaded.st.sessions.get(head.session_id) != null);
+}
+
+/// Posts the already-filled cross-task `slot_idx` from `from_ring` to the
+/// index's ring and returns the completion it produced. The dispatcher releases
+/// the slot on read, exactly as the front and the elephant expect.
+fn postCrossTask(ctrl: *resources.Controller, from_ring: u16, slot_idx: u32) !zigring.CQE {
+    try ctrl.rings[from_ring].ring.pushMsgRingFd(
+        ctrl.rings[1].ring.fd,
+        messages.CrossTaskMessageIdx,
+        slot_idx,
+        .{},
+    );
+    const cqe = file.cqeBefore(&ctrl.rings[1].ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
+        return error.CrossTaskCqeTimeout;
+    try std.testing.expectEqual(messages.CrossTaskMessageIdx, cqe.taskIdx());
+    return cqe;
+}
+
+test "the control arms and the snapshot tick take no completion slot" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = try file.testConfig(dir, 1, 0, .{});
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+    try ctrl.initRing(1, 1);
+    defer ctrl.rings[1].deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer file.dropTestLogger(&ctrl, logger);
+
+    var frame = file.testFrame(&ctrl, 1, logger, &.{});
+    // A stopped thread ends the tick pass after its counter: the counter is the
+    // routing spy.
+    frame.snap.serve = .stopped;
+
+    // A tracked slot the reserved completions must not touch.
+    const live = try ctrl.rings[1].slots.add(.{ .timeout = .{} });
+
+    // The launch broadcast is a no-op for an index: it ignores the socket fd.
+    file.stepCQE(&frame, .{ .user_data = messages.StartWorkIdx, .res = 0, .flags = 0 });
+    // The wheel tick runs its sweeps; with no pool and no driver it finds
+    // nothing to do.
+    file.stepCQE(&frame, .{ .user_data = messages.WheelTickIdx, .res = 0, .flags = 0 });
+    // The snapshot tick reaches the tick pass.
+    file.stepCQE(&frame, .{ .user_data = messages.SnapshotTickIdx, .res = 0, .flags = 0 });
+
+    try testing.expectEqual(@as(u32, 1), frame.snap.ticks);
+    try testing.expect(ctrl.rings[1].slots.get(live) != null);
+    try testing.expect(!frame.soft_draining);
+    try testing.expect(!frame.stopping);
+}
+
+test "an unknown shutdown demand is only a log line" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var fixture: file.DemandFixture = .{};
+    try fixture.init(dir);
+    defer fixture.deinit();
+
+    // `MSG_RING` hands the sender's `msg_result` over verbatim: a value the
+    // vocabulary does not know is a line in the log, not a stop. The demand
+    // still travels the ordinary dispatch: `DemandFixture.demand` posts it and
+    // steps the completion.
+    try fixture.demand(7);
+    try testing.expect(!fixture.frame.soft_draining);
+    try testing.expect(!fixture.frame.stopping);
+}
+
+test "an ignored completion retires its slot unless the index is reserved" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = try file.testConfig(dir, 1, 0, .{});
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+    try ctrl.initRing(1, 1);
+    defer ctrl.rings[1].deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer file.dropTestLogger(&ctrl, logger);
+
+    var frame = file.testFrame(&ctrl, 1, logger, &.{});
+
+    // A standalone timeout projects to `.ignored`: its slot is a real one and
+    // the common retirement takes it, exactly as the old `.timeout` row did.
+    const timeout = try ctrl.rings[1].slots.add(.{ .timeout = .{} });
+    file.stepCQE(&frame, .{ .user_data = timeout, .res = 0, .flags = 0 });
+    try testing.expect(ctrl.rings[1].slots.get(timeout) == null);
+
+    // A reserved index projects to `.ignored` too, but a slot at that index
+    // would belong to another owner: a live tracked slot survives it.
+    const live = try ctrl.rings[1].slots.add(.{ .timeout = .{} });
+    file.stepCQE(&frame, .{ .user_data = messages.InitializedIdx, .res = 0, .flags = 0 });
+    try testing.expect(ctrl.rings[1].slots.get(live) != null);
+    ctrl.rings[1].slots.del(live);
+}
+
+test "a rejection retires its slot only when the completion is final" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = try file.testConfig(dir, 1, 0, .{});
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+    try ctrl.initRing(1, 1);
+    defer ctrl.rings[1].deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer file.dropTestLogger(&ctrl, logger);
+
+    var frame = file.testFrame(&ctrl, 1, logger, &.{});
+    const canceled = -@as(i32, @intCast(@backingInt(std.os.linux.E.CANCELED)));
+
+    // A still-armed repeating operation keeps its slot: the next tick owns it.
+    const ticker = try ctrl.rings[1].slots.add(.{ .timeout = .{} });
+    file.stepCQE(&frame, .{ .user_data = ticker, .res = canceled, .flags = 2 });
+    try testing.expect(ctrl.rings[1].slots.get(ticker) != null);
+
+    // The final rejection retires it, and the `.timeout` context makes the
+    // reaction a no-op: the slot is already gone when the reject branch runs.
+    file.stepCQE(&frame, .{ .user_data = ticker, .res = canceled, .flags = 0 });
+    try testing.expect(ctrl.rings[1].slots.get(ticker) == null);
+
+    // A reserved index with a negative `res` owns no slot at all: the old path
+    // panicked on the cast, this one is a silent no-op.
+    const live = try ctrl.rings[1].slots.add(.{ .timeout = .{} });
+    file.stepCQE(&frame, .{ .user_data = messages.CrossTaskMessageIdx, .res = canceled, .flags = 0 });
+    try testing.expect(ctrl.rings[1].slots.get(live) != null);
+    ctrl.rings[1].slots.del(live);
+}
+
+test "a missing link entry leaves no completion slot busy" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: file.LinkFixture = undefined;
+    try f.init(dir);
+    defer f.deinit();
+
+    // No entry for host 1 was ever promoted, so the leaf cannot run. The slot
+    // is the dispatcher's to retire before the leaf, so nothing stays busy.
+    try testing.expect(f.ctrl.link_tables[0].get(1) == null);
+    const task = try f.ctrl.rings[1].slots.add(.{ .greet_send = .{ .host_idx = 1, .epoch = 0 } });
+    file.stepCQE(&f.frame, .{
+        .user_data = task,
+        .res = @intCast(cluster_transport.GREET_LEN),
+        .flags = 0,
+    });
+    try testing.expect(f.ctrl.rings[1].slots.get(task) == null);
+}
+
+test "a compensation hand-over frees its cross slot before the pool takes the number" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+
+    const pool = fx.frame.pool.?;
+    // The dial this index asked for: the reply names the same address.
+    pool.notePending(1, 2);
+
+    const fds = try socketPair();
+    fx.peers[fx.peers_len] = fx.ctrl.adoptSocket(fds[1]);
+    fx.peers_len += 1;
+    var front = fx.ctrl.adoptSocket(fds[0]);
+
+    const full = fx.ctrl.cross_slots.freeCount();
+    const slot_idx = try fx.ctrl.cross_slots.acquire();
+    fx.ctrl.cross_slots.at(slot_idx).* = .{ .CompensationLink = .{
+        .fd = fx.ctrl.borrowSocket(&front),
+        .index_idx = 0,
+        .compensator_id = 1,
+        .ping_timeout_s = 4,
+        .pulse_refresh_ms = 1800,
+    } };
+    // The post is the ownership transfer: the front keeps nothing.
+    fx.ctrl.disownSocket(&front);
+
+    file.stepCQE(&fx.frame, try postCrossTask(&fx.ctrl, 0, slot_idx));
+
+    // Released by the dispatcher before the leaf: the payload survived the
+    // release and the address it named was claimed by the new connection.
+    try testing.expectEqual(full, fx.ctrl.cross_slots.freeCount());
+    try testing.expectEqual(@as(usize, 0), pool.pending_len);
+    const slot = installedSlot(&fx);
+    try testing.expectEqual(@as(?u8, 2), pool.at(slot).?.addr_idx);
+    try testing.expectEqual(@as(?u16, slot), pool.findKey(1, 2));
+}
+
+test "a failed compensation hand-over frees its cross slot" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+
+    const pool = fx.frame.pool.?;
+    pool.notePending(1, 2);
+
+    const full = fx.ctrl.cross_slots.freeCount();
+    const slot_idx = try fx.ctrl.cross_slots.acquire();
+    fx.ctrl.cross_slots.at(slot_idx).* = .{ .CompensationLinkFailed = .{
+        .index_idx = 0,
+        .compensator_id = 1,
+        .addr_idx = 2,
+    } };
+
+    file.stepCQE(&fx.frame, try postCrossTask(&fx.ctrl, 0, slot_idx));
+
+    // The slot is the dispatcher's to release, and the leaf's only effect is
+    // dropping the address: no connection was claimed.
+    try testing.expectEqual(full, fx.ctrl.cross_slots.freeCount());
+    try testing.expectEqual(@as(usize, 0), pool.pending_len);
+    try testing.expectEqual(@as(usize, 4), pool.free_len);
+}
+
+test "a peer link hand-over frees its cross slot before the greeting is armed" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: file.LinkFixture = undefined;
+    try f.init(dir);
+    defer f.deinit();
+    // The fixture owns one ring; the hand-over is posted from another, as the
+    // front posts it.
+    try f.ctrl.initRing(0, 1);
+    defer f.ctrl.rings[0].deinit();
+
+    const fds = try socketPair();
+    defer _ = std.os.linux.close(fds[1]);
+
+    const full = f.ctrl.cross_slots.freeCount();
+    const slot_idx = try f.ctrl.cross_slots.acquire();
+    f.ctrl.cross_slots.at(slot_idx).* = .{ .PeerLink = .{
+        .fd = fds[0],
+        .host_idx = 1,
+        .index_idx = 0,
+        .version = cluster_transport.VERSION,
+        .ring_ops_exponent = f.ctrl.cfg.ring_ops_exponent,
+        .source_ok = true,
+    } };
+
+    file.stepCQE(&f.frame, try postCrossTask(&f.ctrl, 0, slot_idx));
+
+    // Released before the leaf; the payload survived the release, so the link
+    // entry the leaf adopted names the greeting it armed.
+    try testing.expectEqual(full, f.ctrl.cross_slots.freeCount());
+    const entry = f.ctrl.link_tables[0].get(1) orelse return error.MissingLinkEntry;
+    try testing.expectEqual(cluster_transport.LinkState.greeting, entry.state);
+    try testing.expect(entry.greeting_task != null);
+}
+
+test "the snapshot reply's cross slot is free before the reply leaf runs" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = try file.testConfig(dir, 1, 1, .{ .slots = 2, .registry_keep = 8 });
+    // One cross-task slot only: the reply's own. The reply leaf re-dispatches
+    // the `SnapshotDump` task to the elephant through the same pool, so that
+    // acquire can only succeed once the dispatcher has released the reply's
+    // slot.
+    cfg.cross_task_slots = 1;
+
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+    try ctrl.initRing(1, 1);
+    defer ctrl.rings[1].deinit();
+    try ctrl.initRing(2, 1);
+    defer ctrl.rings[2].deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer file.dropTestLogger(&ctrl, logger);
+
+    var sets = [_]state.IndexState{undefined};
+    try ctrl.initIndexState(&sets[0]);
+    defer ctrl.deinitIndexState(&sets[0]);
+
+    // The pair writer the reply's pass chains the new file from.
+    _ = try openPairWriter(&ctrl, 0, 0, 0x100);
+
+    const k = try ctrl.snapshot_slots.acquire();
+    const job = try ctrl.mintSnapshotJob(0, 0, 0x100, k, 1);
+    defer file.dropTestJob(&ctrl, job);
+    ctrl.snapshot_slots.at(k).* = .{ .status = .in_flight, .job = @intFromPtr(job) };
+
+    var frame = file.testFrame(&ctrl, 1, logger, &sets);
+    frame.snap.procedure = job;
+
+    // The elephant's create reply: a descriptor for the procedure's new file.
+    const fd = try createWalFile(job.wal_path);
+    const slot_idx = try ctrl.cross_slots.acquire();
+    ctrl.cross_slots.at(slot_idx).* = .{ .SnapshotFd = .{ .fd = fd } };
+
+    // The elephant replies from its own ring.
+    file.stepCQE(&frame, try postCrossTask(&ctrl, 2, slot_idx));
+
+    // The leaf ran and reached the same one-slot pool: the dump task is on the
+    // elephant's ring. With the reply's slot still held, the leaf's dispatch
+    // would have found no slot and the completion below would never exist.
+    const dump_cqe = file.cqeBefore(&ctrl.rings[2].ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
+        return error.SnapshotDispatchTimeout;
+    try testing.expectEqual(messages.CrossTaskMessageIdx, dump_cqe.taskIdx());
+    const dump_slot: u32 = @intCast(dump_cqe.res);
+    try testing.expectEqual(@intFromPtr(job), ctrl.cross_slots.at(dump_slot).SnapshotDump.job);
+    ctrl.cross_slots.release(dump_slot);
+
+    file.dropWindow(&frame);
+}
+
+// ============================================================================
+// The WAL bridge (§4.3)
+// ============================================================================
+
+/// What one WAL read walk delivered: the count is all these tests need, since
+/// the records themselves are opaque to the index.
+const ReadCount = struct {
+    applied: usize = 0,
+
+    fn apply(ctx: ?*anyopaque, state_idx: u128, op: []const u8) anyerror!void {
+        _ = state_idx;
+        _ = op;
+        const self: *@This() = @ptrCast(@alignCast(ctx.?));
+        self.applied += 1;
+    }
+};
+
+/// A WAL file of framed records, opened for reading with no battery behind it.
+///
+/// Sixteen records of `record_len` bytes fill one block's content exactly, so
+/// eighteen of them leave the walk a second block to arm: what a `file_read`
+/// completion needs to step.
+const WalReadFixture = struct {
+    path: [:0]u8,
+    fd: posix.fd_t,
+    reader: wal.WalReadFile,
+
+    /// `framedLen(op_len) == record_len`: 16 state bytes + 3 length bytes.
+    const op_len: usize = 65517;
+    const record_len: usize = 65536;
+    const records: usize = 18;
+    const tag: u128 = 0x4200;
+
+    fn init(self: *WalReadFixture, dir: []const u8, wal_cfg: config.Wal) !void {
+        const testing = std.testing;
+        // The geometry the walk depends on: sixteen records fill one block.
+        std.debug.assert(wal.framedLen(op_len) == record_len);
+        std.debug.assert(16 * record_len == wal.BLOCK);
+
+        const bytes = try testing.allocator.alloc(u8, records * record_len);
+        defer testing.allocator.free(bytes);
+
+        const op = try testing.allocator.alloc(u8, op_len);
+        defer testing.allocator.free(op);
+        @memset(op, 0x42);
+
+        for (0..records) |i| {
+            const framed = try wal.encodeRecord(testing.allocator, tag + 1 + i, op);
+            defer testing.allocator.free(framed);
+            std.debug.assert(framed.len == record_len);
+            @memcpy(bytes[i * record_len ..][0..record_len], framed);
+        }
+
+        self.path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/read.wal", .{dir}, 0);
+        errdefer testing.allocator.free(self.path);
+        try writeFileBytes(self.path, bytes);
+
+        const raw = std.os.linux.open(self.path, .{ .ACCMODE = .RDONLY }, 0);
+        const errno = std.os.linux.errno(raw);
+        if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
+        self.fd = @intCast(raw);
+        // No battery: the merged stream is the file's bytes alone.
+        self.reader = wal.WalReadFile.init(self.fd, wal_cfg, null, 0, 0, tag);
+    }
+
+    fn deinit(self: *WalReadFixture) void {
+        _ = std.os.linux.close(self.fd);
+        std.testing.allocator.free(self.path);
+    }
+};
+
+test "walCQE rebuilds a completion from a result" {
+    const testing = std.testing;
+
+    const counted = file.walCQE(7, .{ .count = 4096 });
+    try testing.expectEqual(@as(u64, 7), counted.user_data);
+    try testing.expectEqual(@as(i32, 4096), counted.res);
+    try testing.expectEqual(@as(u32, 0), counted.flags);
+
+    const failed = file.walCQE(9, .{ .failed = .IO });
+    try testing.expectEqual(@as(u64, 9), failed.user_data);
+    try testing.expectEqual(-@as(i32, @intCast(@backingInt(std.os.linux.E.IO))), failed.res);
+    try testing.expectEqual(std.os.linux.E.IO, failed.errno());
+    try testing.expectEqual(@as(u32, 0), failed.flags);
+}
+
+test "a WAL flush completion through the view advances the window" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = try file.testConfig(dir, 1, 1, .{});
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+    try ctrl.initRing(1, 1);
+    defer ctrl.rings[1].deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer file.dropTestLogger(&ctrl, logger);
+
+    var sets = [_]state.IndexState{undefined};
+    try ctrl.initIndexState(&sets[0]);
+    defer ctrl.deinitIndexState(&sets[0]);
+
+    // A live window: both sides flush through the index's own ring, so each
+    // holds a real `.wal_flush` slot to complete.
+    const old = try openPairWriter(&ctrl, 0, 0, 0x4100);
+    old.attachStream(&ctrl.rings[1].sqstream, &ctrl.rings[1].slots);
+    const k = try ctrl.snapshot_slots.acquire();
+    const new = try adoptWindowWriter(&ctrl, 0, 0, k, 0x4100, 0x4100);
+    new.attachStream(&ctrl.rings[1].sqstream, &ctrl.rings[1].slots);
+
+    var frame = file.testFrame(&ctrl, 1, logger, &sets);
+    frame.snap.window = .{ .new = new, .old = old, .allocator = ctrl.allocator };
+    defer {
+        file.dropWindow(&frame);
+        ctrl.snapshot_slots.release(k);
+    }
+
+    // One event: both sides have a flush in flight.
+    var op: [1006]u8 = undefined;
+    @memset(&op, 0x41);
+    try frame.snap.window.?.write(0x4101, &op);
+    try testing.expect(old.flush_in_flight and new.flush_in_flight);
+
+    // The old side's completion lands: its queue advances, but the event is not
+    // durable yet because the new side has not covered it.
+    const old_task = old.ring_sink.inflight.?;
+    const old_wrote = @as(u64, old.ring_sink.inflight_count) * @as(u64, old.lba);
+    file.stepCQE(&frame, .{ .user_data = old_task, .res = @intCast(old_wrote), .flags = 0 });
+    try testing.expectEqual(@as(u64, 1), old.flushed_upto);
+    try testing.expect(!old.flush_in_flight);
+    try testing.expectEqual(@as(usize, 1), frame.snap.window.?.pending.items.len);
+    try testing.expect(frame.ring.slots.get(old_task) == null);
+
+    // The new side's completion then delivers the event: that is `onFlush`
+    // reading both frontiers.
+    const new_task = new.ring_sink.inflight.?;
+    const new_wrote = @as(u64, new.ring_sink.inflight_count) * @as(u64, new.lba);
+    file.stepCQE(&frame, .{ .user_data = new_task, .res = @intCast(new_wrote), .flags = 0 });
+    try testing.expectEqual(@as(u64, 1), new.flushed_upto);
+    try testing.expectEqual(@as(usize, 0), frame.snap.window.?.pending.items.len);
+    try testing.expect(frame.snap.window.?.quiet());
+    try testing.expectEqual(snapshot.Serve.serving, frame.snap.serve);
+    try testing.expect(frame.ring.slots.get(new_task) == null);
+}
+
+test "a WAL flush fault through the view stops the thread" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = try file.testConfig(dir, 1, 1, .{});
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+    try ctrl.initRing(1, 1);
+    defer ctrl.rings[1].deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer file.dropTestLogger(&ctrl, logger);
+
+    var sets = [_]state.IndexState{undefined};
+    try ctrl.initIndexState(&sets[0]);
+    defer ctrl.deinitIndexState(&sets[0]);
+
+    const writer = try openPairWriter(&ctrl, 0, 0, 0x4300);
+    writer.attachStream(&ctrl.rings[1].sqstream, &ctrl.rings[1].slots);
+
+    var frame = file.testFrame(&ctrl, 1, logger, &sets);
+
+    // Two 494-byte ops frame to one 1024-byte buffer, so the second fills it and
+    // the flush leaves.
+    var op: [file.e2e_op_len]u8 = undefined;
+    @memset(&op, 0x43);
+    try writer.write(0x4301, 0x4300, &op);
+    try writer.write(0x4302, 0x4301, &op);
+    try testing.expect(writer.flush_in_flight);
+    const task_idx = writer.ring_sink.inflight.?;
+
+    // A refused flush: the errno reaches `flushResult`, which stops the writer,
+    // and `onWriterFault` stops the thread with it.
+    const errno: i32 = @intCast(@backingInt(std.os.linux.E.IO));
+    file.stepCQE(&frame, .{ .user_data = task_idx, .res = -errno, .flags = 0 });
+
+    try testing.expect(writer.faulted);
+    try testing.expect(!writer.flush_in_flight);
+    try testing.expectEqual(@as(u64, 0), writer.flushed_upto);
+    try testing.expectEqual(snapshot.Serve.stopped, frame.snap.serve);
+    try testing.expect(frame.ring.slots.get(task_idx) == null);
+}
+
+test "a WAL read completion through the view lands a block and arms the next" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = try file.testConfig(dir, 1, 1, .{});
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+    try ctrl.initRing(1, 1);
+    defer ctrl.rings[1].deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer file.dropTestLogger(&ctrl, logger);
+
+    var sets = [_]state.IndexState{undefined};
+    try ctrl.initIndexState(&sets[0]);
+    defer ctrl.deinitIndexState(&sets[0]);
+
+    var read: WalReadFixture = undefined;
+    try read.init(dir, cfg.wal);
+    defer read.deinit();
+
+    var frame = file.testFrame(&ctrl, 1, logger, &sets);
+
+    var count = ReadCount{};
+    const process = try read.reader.beginRead(testing.allocator, .read_all, .{
+        .ctx = &count,
+        .apply = ReadCount.apply,
+    });
+    defer read.reader.endRead(testing.allocator, process);
+
+    // The first block the walk asks for, loaded the way the device would load
+    // it: the completion carries only the count.
+    const request = (try process.advance()) orelse return error.NoBlockArmed;
+    try testing.expectEqual(@as(u64, 0), request.offset);
+    try testing.expectEqual(wal.BLOCK, request.dst.len);
+    try res_handle.readFully(read.fd, request.dst, request.offset);
+
+    const task_idx = try frame.ring.slots.add(.{ .file_read = .{
+        .file_process = process,
+        .offset = request.offset,
+        .buf = request.dst,
+    } });
+    file.stepCQE(&frame, .{ .user_data = task_idx, .res = @intCast(request.dst.len), .flags = 0 });
+
+    // The block landed and the next one armed on the index the leaf retired.
+    try testing.expectEqual(@as(usize, 16), count.applied);
+    try testing.expectEqual(@as(u64, 1), process.block);
+    const armed = frame.ring.slots.get(task_idx) orelse return error.NextBlockMissing;
+    try testing.expectEqual(slots.TaskCtx.file_read, std.meta.activeTag(armed));
+    try testing.expectEqual(wal.BLOCK, armed.file_read.offset);
+    try testing.expectEqual(@as(usize, 2 * 65536), armed.file_read.buf.len);
+
+    // That arm is a real read on the ring: its own completion ends the walk.
+    const next = file.cqeBefore(&ctrl.rings[1].ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
+        return error.WalReadCqeTimeout;
+    try testing.expectEqual(task_idx, next.taskIdx());
+    file.stepCQE(&frame, next);
+
+    try testing.expect(process.done);
+    try testing.expectEqual(@as(usize, WalReadFixture.records), count.applied);
+    try testing.expect(frame.ring.slots.get(task_idx) == null);
+}
+
+test "a WAL read fault through the view stops the thread" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = try file.testConfig(dir, 1, 1, .{});
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+    try ctrl.initRing(1, 1);
+    defer ctrl.rings[1].deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer file.dropTestLogger(&ctrl, logger);
+
+    var sets = [_]state.IndexState{undefined};
+    try ctrl.initIndexState(&sets[0]);
+    defer ctrl.deinitIndexState(&sets[0]);
+
+    var read: WalReadFixture = undefined;
+    try read.init(dir, cfg.wal);
+    defer read.deinit();
+
+    var frame = file.testFrame(&ctrl, 1, logger, &sets);
+
+    var count = ReadCount{};
+    const process = try read.reader.beginRead(testing.allocator, .read_all, .{
+        .ctx = &count,
+        .apply = ReadCount.apply,
+    });
+    defer read.reader.endRead(testing.allocator, process);
+
+    // The slot a block read holds; a refused completion retires it and stops
+    // the walk before a byte is delivered.
+    var block: [1024]u8 = undefined;
+    const task_idx = try frame.ring.slots.add(.{ .file_read = .{
+        .file_process = process,
+        .offset = 0,
+        .buf = &block,
+    } });
+
+    const errno: i32 = @intCast(@backingInt(std.os.linux.E.IO));
+    file.stepCQE(&frame, .{ .user_data = task_idx, .res = -errno, .flags = 0 });
+
+    try testing.expectEqual(@as(usize, 0), count.applied);
+    try testing.expectEqual(snapshot.Serve.stopped, frame.snap.serve);
+    try testing.expect(frame.ring.slots.get(task_idx) == null);
+}
+
+test "consecutive WAL completions never alias a slot" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = try file.testConfig(dir, 1, 1, .{});
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+    try ctrl.initRing(1, 1);
+    defer ctrl.rings[1].deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer file.dropTestLogger(&ctrl, logger);
+
+    var sets = [_]state.IndexState{undefined};
+    try ctrl.initIndexState(&sets[0]);
+    defer ctrl.deinitIndexState(&sets[0]);
+
+    const writer = try openPairWriter(&ctrl, 0, 0, 0x4400);
+    writer.attachStream(&ctrl.rings[1].sqstream, &ctrl.rings[1].slots);
+
+    var frame = file.testFrame(&ctrl, 1, logger, &sets);
+
+    // Four ops fill two buffers: the first flush leaves while the second buffer
+    // waits filled, so the first completion arms the second flush.
+    var op: [file.e2e_op_len]u8 = undefined;
+    @memset(&op, 0x44);
+    try writer.write(0x4401, 0x4400, &op);
+    try writer.write(0x4402, 0x4401, &op);
+    try writer.write(0x4403, 0x4402, &op);
+    try writer.write(0x4404, 0x4403, &op);
+
+    const first_task = writer.ring_sink.inflight.?;
+    const first_wrote = @as(u64, writer.ring_sink.inflight_count) * @as(u64, writer.lba);
+    file.stepCQE(&frame, .{ .user_data = first_task, .res = @intCast(first_wrote), .flags = 0 });
+
+    // The completion retired its slot once and the writer re-armed on it, so
+    // the table is whole; but a second `del` would also have left the index on
+    // the free list, and these two probes would then receive it while a live
+    // flush still owns it.
+    try testing.expect(writer.flush_in_flight);
+    try testing.expectEqual(first_task, writer.ring_sink.inflight.?);
+    var probes: [2]u64 = undefined;
+    for (&probes) |*probe| probe.* = try frame.ring.slots.add(.idle);
+    try testing.expect(probes[0] != probes[1]);
+    for (probes) |probe| {
+        try testing.expect(probe != first_task);
+        frame.ring.slots.del(probe);
+    }
+
+    // The second flush completes on the same index: freed exactly once, it is
+    // the next index the table hands out.
+    const second_task = writer.ring_sink.inflight.?;
+    const second_wrote = @as(u64, writer.ring_sink.inflight_count) * @as(u64, writer.lba);
+    file.stepCQE(&frame, .{ .user_data = second_task, .res = @intCast(second_wrote), .flags = 0 });
+
+    try testing.expect(!writer.flush_in_flight);
+    try testing.expectEqual(@as(u64, 2), writer.flushed_upto);
+    const back = try frame.ring.slots.add(.idle);
+    defer frame.ring.slots.del(back);
+    try testing.expectEqual(second_task, back);
+    const other = try frame.ring.slots.add(.idle);
+    frame.ring.slots.del(other);
+    try testing.expect(other != second_task);
 }

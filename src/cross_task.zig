@@ -22,6 +22,67 @@ const messages = @import("messages.zig");
 /// runs a destructor, so every variant must be plain data.
 pub const CrossTaskPlaceholder = struct {};
 
+/// Named payloads of the cross-task variants that have a struct body. Naming
+/// them lets the CQE view refer to a payload type by name instead of looking
+/// the field type up.
+pub const Payload = struct {
+    /// Index -> front: dial one address of a compensator name on the index's
+    /// behalf (§9.1 of the client protocol). The index names the exact
+    /// `addr_idx` because it already holds the rest of the name's addresses;
+    /// the front refuses a number its registry does not have.
+    pub const CompensationRequest = struct {
+        compensator_id: u16,
+        index_idx: u16,
+        addr_idx: u8,
+    };
+
+    /// Front -> index: an accepted client socket. The front hands the
+    /// descriptor over once and never touches it again; `index_idx` is the
+    /// receiver's self-check, because the message is addressed to ring
+    /// `1 + index_idx` and a miss would silently start the session elsewhere.
+    ///
+    /// `compensator_id` is the name the connection declared, `0` when it
+    /// declared none, and the two timeouts are the ones the greeting settled.
+    pub const ClientLink = struct {
+        fd: posix.fd_t,
+        index_idx: u16,
+        compensator_id: u16 = 0,
+        ping_timeout_s: u16 = 0,
+        pulse_refresh_ms: u16 = 0,
+    };
+
+    /// Front -> index: the dial and the reverse greeting succeeded. The
+    /// descriptor is handed over once; the two timeouts are the compensator's
+    /// own values, which the index keeps the link alive with.
+    pub const CompensationLink = struct {
+        fd: posix.fd_t,
+        index_idx: u16,
+        compensator_id: u16,
+        ping_timeout_s: u16,
+        pulse_refresh_ms: u16,
+    };
+
+    /// Front -> index: the dial failed for one address. The reason stays in the
+    /// front's log; the index only needs to know it must not expect the link.
+    pub const CompensationLinkFailed = struct {
+        index_idx: u16,
+        compensator_id: u16,
+        addr_idx: u8,
+    };
+
+    /// Front -> index: a promoted peer socket. The front hands the descriptor
+    /// over once and never touches it again; `source_ok` is the reduced
+    /// `getpeername` verdict, since the four address bytes do not fit the slot.
+    pub const PeerLink = struct {
+        fd: posix.fd_t,
+        host_idx: u8,
+        index_idx: u16,
+        version: u16,
+        ring_ops_exponent: u8,
+        source_ok: bool,
+    };
+};
+
 /// CrossTask descriptor for tasks that travel between different OS threads.
 pub const CrossTask = union(enum) {
     /// Process -> worker: the listening socket. The skeleton sends it in the
@@ -71,61 +132,20 @@ pub const CrossTask = union(enum) {
     /// Elephant -> index: terminal reply; the in-flight flag clears on it.
     SnapshotDone: struct {},
 
-    /// Index -> front: dial one address of a compensator name on the index's
-    /// behalf (§9.1 of the client protocol). The index names the exact
-    /// `addr_idx` because it already holds the rest of the name's addresses;
-    /// the front refuses a number its registry does not have.
-    CompensationRequest: struct {
-        compensator_id: u16,
-        index_idx: u16,
-        addr_idx: u8,
-    },
+    /// Index -> front: dial one address of a compensator name.
+    CompensationRequest: Payload.CompensationRequest,
 
-    /// Front -> index: an accepted client socket. The front hands the
-    /// descriptor over once and never touches it again; `index_idx` is the
-    /// receiver's self-check, because the message is addressed to ring
-    /// `1 + index_idx` and a miss would silently start the session elsewhere.
-    ///
-    /// `compensator_id` is the name the connection declared, `0` when it
-    /// declared none, and the two timeouts are the ones the greeting settled.
-    ClientLink: struct {
-        fd: posix.fd_t,
-        index_idx: u16,
-        compensator_id: u16 = 0,
-        ping_timeout_s: u16 = 0,
-        pulse_refresh_ms: u16 = 0,
-    },
+    /// Front -> index: an accepted client socket.
+    ClientLink: Payload.ClientLink,
 
-    /// Front -> index: the dial and the reverse greeting succeeded. The
-    /// descriptor is handed over once; the two timeouts are the compensator's
-    /// own values, which the index keeps the link alive with.
-    CompensationLink: struct {
-        fd: posix.fd_t,
-        index_idx: u16,
-        compensator_id: u16,
-        ping_timeout_s: u16,
-        pulse_refresh_ms: u16,
-    },
+    /// Front -> index: the dial and the reverse greeting succeeded.
+    CompensationLink: Payload.CompensationLink,
 
-    /// Front -> index: the dial failed for one address. The reason stays in the
-    /// front's log; the index only needs to know it must not expect the link.
-    CompensationLinkFailed: struct {
-        index_idx: u16,
-        compensator_id: u16,
-        addr_idx: u8,
-    },
+    /// Front -> index: the dial failed for one address.
+    CompensationLinkFailed: Payload.CompensationLinkFailed,
 
-    /// Front -> index: a promoted peer socket. The front hands the descriptor
-    /// over once and never touches it again; `source_ok` is the reduced
-    /// `getpeername` verdict, since the four address bytes do not fit the slot.
-    PeerLink: struct {
-        fd: posix.fd_t,
-        host_idx: u8,
-        index_idx: u16,
-        version: u16,
-        ring_ops_exponent: u8,
-        source_ok: bool,
-    },
+    /// Front -> index: a promoted peer socket.
+    PeerLink: Payload.PeerLink,
 
     /// Process -> front: the shared peer listener. The client listener travels
     /// in the `START_WORK` broadcast `res` word; the peer listener is posted
@@ -162,12 +182,12 @@ comptime {
     // Both client-side payloads are three words each: the descriptor (or the
     // address number) plus the fields a pool keys or arms a link with. The tag
     // still fits the same sixteen bytes as the peer payload.
-    std.debug.assert(@sizeOf(@FieldType(CrossTask, "ClientLink")) == 12);
-    std.debug.assert(@sizeOf(@FieldType(CrossTask, "CompensationLink")) == 12);
+    std.debug.assert(@sizeOf(Payload.ClientLink) == 12);
+    std.debug.assert(@sizeOf(Payload.CompensationLink) == 12);
     // The request and the failure report are two `u16` fields and one `u8`:
     // six bytes once the pair's alignment pads the tail.
-    std.debug.assert(@sizeOf(@FieldType(CrossTask, "CompensationRequest")) == 6);
-    std.debug.assert(@sizeOf(@FieldType(CrossTask, "CompensationLinkFailed")) == 6);
+    std.debug.assert(@sizeOf(Payload.CompensationRequest) == 6);
+    std.debug.assert(@sizeOf(Payload.CompensationLinkFailed) == 6);
 }
 
 const expect = std.testing.expect;
