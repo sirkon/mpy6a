@@ -40,16 +40,16 @@
             .hash = "jsonescape-0.0.2-AjQcMAgsAQDGi9rSvRrEsll7y0WlaIM6XcPTNC8Cd6kv",
         },
         .zigring = .{
-            .url = "git+https://github.com/sirkon/zigring.git?ref=master#65acccabf9eece0f91d2a71d8f1a61132e565f18",
-            .hash = "zigring-0.0.17-Srja33jYAwCDhcwsXlBR_2ok-Iupk1we8g3i1ZZkAF4Z",
+            .url = "git+https://github.com/sirkon/zigring.git?ref=master#8c7b5b1be46021322eeebbcd6de571a29cc959d9",
+            .hash = "zigring-0.0.18-Srja3wPXAwDNHh6NrCTg3u7Z4zsUzkZaZ-wUcISTfwFd",
         },
         .blog = .{
             .url = "git+https://github.com/sirkon/blog.git?ref=master#1d66a408a8347a579870485dbe2db1bf9cfa1c6e",
             .hash = "blog-0.0.19-IN2Y32S7BQCPQWaX4KcHK0YOnVk3u7GOK3WaFB-pwWMc",
         },
         .dap = .{
-            .url = "git+https://github.com/sirkon/dap.git?ref=master#06f620d44af45e4482c3c40c71a2d7d4db000ab9",
-            .hash = "dap-0.1.0-XZkAIkzsEgBt0Xj9wyI-sIhjxS9FS4YL59PI2VWkweF_",
+            .url = "git+https://github.com/sirkon/dap.git?ref=master#79cbe8c33ecb297fe16d4d899567c86259106eb2",
+            .hash = "dap-0.2.2-XZkAIobGFACTAP3Cs9XCN532XTVZKDGKC7cXrOcyRJeK",
         },
         .siggy = .{
             .url = "git+https://github.com/sirkon/siggy.git?ref=master#9933fec6d2088d57e01e3c067e95eef53b96e705",

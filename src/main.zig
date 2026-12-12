@@ -336,16 +336,19 @@ fn postPeerListener(ctrl: *resources.Controller, total: u16, peer_fd: posix.fd_t
         // The front's ring is live: a full SQ is the spin-retry the house rule
         // reserves for the process thread.
         while (true) {
-            if (ctrl.init_ring.ring.pushMsgRingFd(
+            ctrl.init_ring.ring.pushMsgRingFd(
                 ctrl.rings[ring_idx].ring.fd,
                 messages.CrossTaskMessageIdx,
                 slot_idx,
                 .{},
-            )) |_| {
-                break;
-            } else |err| switch (err) {
-                error.RingFull => std.atomic.spinLoopHint(),
-            }
+            ) catch |err| switch (err) {
+                error.RingFull => {
+                    std.atomic.spinLoopHint();
+                    continue;
+                },
+                error.Unexpected => {},
+            };
+            break;
         }
     }
 }

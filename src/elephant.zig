@@ -82,13 +82,16 @@ fn handleOther(
 
 fn reportDone(ring: *resources.RingStuff, ctrl: *resources.Controller, ring_idx: u16) void {
     while (true) {
-        if (ring.ring.pushMsgRingFd(ctrl.init_ring.ring.fd, messages.ShutdownDoneIdx, ring_idx, .{})) |_| {
-            // The thread exits right after the report, so a push left waiting
-            // for the poller has to be submitted here.
-            ring.submitPending();
-            return;
-        } else |err| switch (err) {
-            error.RingFull => std.atomic.spinLoopHint(),
-        }
+        ring.ring.pushMsgRingFd(ctrl.init_ring.ring.fd, messages.ShutdownDoneIdx, ring_idx, .{}) catch |err| switch (err) {
+            error.RingFull => {
+                std.atomic.spinLoopHint();
+                continue;
+            },
+            error.Unexpected => {},
+        };
+        // The thread exits right after the report, so a push left waiting
+        // for the poller has to be submitted here.
+        ring.submitPending();
+        return;
     }
 }

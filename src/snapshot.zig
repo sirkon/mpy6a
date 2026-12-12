@@ -399,6 +399,7 @@ pub const State = struct {
                 self.pending_push = .{ .slot_idx = slot_idx, .target_ring_idx = target_ring_idx };
                 return;
             },
+            error.Unexpected => {},
         };
         self.resync(host);
     }
@@ -956,16 +957,19 @@ pub const Elephant = struct {
     fn requestProcessStop(self: *Elephant) void {
         self.log.err("snapshot procedure requests a process stop", .{ .ring_idx = self.ring_idx });
         while (true) {
-            if (self.ctrl.init_ring.ring.pushMsgRingFd(
+            self.ctrl.init_ring.ring.pushMsgRingFd(
                 self.ctrl.init_ring.ring.fd,
                 messages.ProcessStopRequestIdx,
                 self.ring_idx,
                 .{},
-            )) |_| {
-                return;
-            } else |err| switch (err) {
-                error.RingFull => std.atomic.spinLoopHint(),
-            }
+            ) catch |err| switch (err) {
+                error.RingFull => {
+                    std.atomic.spinLoopHint();
+                    continue;
+                },
+                error.Unexpected => {},
+            };
+            return;
         }
     }
 
@@ -986,16 +990,19 @@ pub const Elephant = struct {
         ctrl.cross_slots.at(slot_idx).* = payload;
 
         while (true) {
-            if (ctrl.rings[ring_idx].ring.pushMsgRingFd(
+            ctrl.rings[ring_idx].ring.pushMsgRingFd(
                 ctrl.rings[ring_idx].ring.fd,
                 messages.CrossTaskMessageIdx,
                 slot_idx,
                 .{},
-            )) |_| {
-                return;
-            } else |err| switch (err) {
-                error.RingFull => std.atomic.spinLoopHint(),
-            }
+            ) catch |err| switch (err) {
+                error.RingFull => {
+                    std.atomic.spinLoopHint();
+                    continue;
+                },
+                error.Unexpected => {},
+            };
+            return;
         }
     }
 };

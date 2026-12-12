@@ -2287,7 +2287,7 @@ test "a reply-triggered drain waits for the committed batch cursor" {
     const reply = batch.popCQE() orelse return error.MissingCqe;
     try testing.expectEqual(messages.CrossTaskMessageIdx, reply.taskIdx());
     file.stepCQE(&frame, reply);
-    try batch.commit();
+    batch.commit();
 
     // The reply armed the continuation and was handled once: the head moved
     // exactly one completion forward, and the swap waits for the pump.

@@ -278,13 +278,7 @@ pub fn run(ctrl: *resources.Controller, role: resources.Role, logger: *resources
 pub fn drainWindow(frame: *Frame) void {
     var batch = frame.ring.ring.batchedCQ(queue_batch_k) orelse return;
     while (batch.popCQE()) |cqe| stepCQE(frame, cqe);
-    batch.commit() catch |err| {
-        frame.logger.logger.err("index CQ commit failed", .{
-            .ring_idx = frame.ring_idx,
-            .err = @errorName(err),
-        });
-        std.process.exit(1);
-    };
+    batch.commit();
 }
 
 /// Whether an otherwise idle pass may park the ring.
@@ -4293,14 +4287,17 @@ pub fn requestAddress(frame: *Frame, compensator_id: u16, addr_idx: u8) void {
 /// submission paths cannot diverge here. The WAL never takes this route.
 pub fn reportDone(ctrl: *resources.Controller, ring: *resources.RingStuff, ring_idx: u16) void {
     while (true) {
-        if (ring.ring.pushMsgRingFd(ctrl.init_ring.ring.fd, messages.ShutdownDoneIdx, ring_idx, .{})) |_| {
-            // The thread exits right after the report, so the closes and
-            // cancels the drain left in the SQ must go out here or not at all.
-            ring.submitPending();
-            return;
-        } else |err| switch (err) {
-            error.RingFull => std.atomic.spinLoopHint(),
-        }
+        ring.ring.pushMsgRingFd(ctrl.init_ring.ring.fd, messages.ShutdownDoneIdx, ring_idx, .{}) catch |err| switch (err) {
+            error.RingFull => {
+                std.atomic.spinLoopHint();
+                continue;
+            },
+            error.Unexpected => {},
+        };
+        // The thread exits right after the report, so the closes and
+        // cancels the drain left in the SQ must go out here or not at all.
+        ring.submitPending();
+        return;
     }
 }
 
@@ -4414,14 +4411,19 @@ pub fn postQuietCompletions(ctrl: *resources.Controller, count: u32) !void {
     var i: u32 = 0;
     while (i < count) : (i += 1) {
         while (true) {
-            if (ctrl.rings[0].ring.pushMsgRingFd(
+            ctrl.rings[0].ring.pushMsgRingFd(
                 ctrl.rings[1].ring.fd,
                 messages.StartWorkIdx,
                 i,
                 .{},
-            )) |_| break else |err| switch (err) {
-                error.RingFull => std.atomic.spinLoopHint(),
-            }
+            ) catch |err| switch (err) {
+                error.RingFull => {
+                    std.atomic.spinLoopHint();
+                    continue;
+                },
+                error.Unexpected => {},
+            };
+            break;
         }
     }
 }

@@ -870,6 +870,7 @@ fn tryPost(ctx: *Ctx, entry_idx: u32) void {
         .{},
     ) catch |err| switch (err) {
         error.RingFull => return,
+        error.Unexpected => {},
     };
 
     // A direct submission moves this ring's SQ tail past the stream window's
@@ -2305,15 +2306,18 @@ pub fn routeAccepted(ctx: *Ctx, accepted: *res_handle.SocketHandle) void {
 
 fn reportDone(ctx: *Ctx) void {
     while (true) {
-        if (ctx.ring.ring.pushMsgRingFd(ctx.ctrl.init_ring.ring.fd, messages.ShutdownDoneIdx, ctx.front().ring_idx, .{})) |_| {
-            // The loop ends right here, so the report has to leave the SQ on
-            // its own: the accept cancellations still in flight would
-            // otherwise die with the thread, taking the report with them.
-            ctx.ring.submitPending();
-            return;
-        } else |err| switch (err) {
-            error.RingFull => std.atomic.spinLoopHint(),
-        }
+        ctx.ring.ring.pushMsgRingFd(ctx.ctrl.init_ring.ring.fd, messages.ShutdownDoneIdx, ctx.front().ring_idx, .{}) catch |err| switch (err) {
+            error.RingFull => {
+                std.atomic.spinLoopHint();
+                continue;
+            },
+            error.Unexpected => {},
+        };
+        // The loop ends right here, so the report has to leave the SQ on
+        // its own: the accept cancellations still in flight would
+        // otherwise die with the thread, taking the report with them.
+        ctx.ring.submitPending();
+        return;
     }
 }
 
