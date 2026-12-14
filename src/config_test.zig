@@ -615,6 +615,23 @@ test "consensus keys default to the documented values" {
     try testing.expectEqual(@as(u32, 1024), config.base_interval);
     try testing.expectEqual(2000 * std.time.ns_per_ms, config.isolation_window_ms.value());
     try testing.expectEqual(10 * std.time.ns_per_s, config.compensation_delay.value());
+    try testing.expectEqual(@as(u64, 20), config.inflight_timeout_ticks);
+}
+
+test "config parses and bounds inflight timeout ticks" {
+    var manager = file.testManager();
+    defer manager.deinit();
+
+    try testing.expectError(
+        error.InvalidInflightTimeoutTicks,
+        manager.fromText(file.wal_doc ++ "inflight_timeout_ticks = 0"),
+    );
+
+    const one = try manager.fromText(file.wal_doc ++ "inflight_timeout_ticks = 1");
+    try testing.expectEqual(@as(u64, 1), one.inflight_timeout_ticks);
+
+    const custom = try manager.fromText(file.wal_doc ++ "inflight_timeout_ticks = 7");
+    try testing.expectEqual(@as(u64, 7), custom.inflight_timeout_ticks);
 }
 
 test "config rejects an exponent outside 4..14" {
@@ -968,6 +985,7 @@ test "the rendered default document re-parses" {
     try testing.expect(std.mem.indexOf(u8, text, "lba = 4KiB") != null);
     try testing.expect(std.mem.indexOf(u8, text, "pool_frame_size = 512") != null);
     try testing.expect(std.mem.indexOf(u8, text, "size_barrier = 256MiB") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "inflight_timeout_ticks = 20") != null);
     // `index_cores` stays in the rendered document even though it has a
     // default, while the removed keys are gone.
     try testing.expect(std.mem.indexOf(u8, text, "index_cores = { 4..7 }") != null);

@@ -46,6 +46,9 @@ pub const Frame = struct {
     /// The consensus driver, once `run` has wired it. Without it no record can
     /// be authored, so the wheel ticker has nothing to plan.
     logic: ?*consensus_driver.IndexLogic = null,
+    /// The thread's in-flight expiry tick counter. Runtime-only; the ticker
+    /// stamps each new position with it.
+    inflight_tick: u64 = 0,
     /// This index's client connections: the dense pool whose slot numbers are
     /// the ring's fixed-file table indices. Null for a frame that never takes a
     /// client connection.
@@ -216,6 +219,7 @@ pub fn run(ctrl: *resources.Controller, role: resources.Role, logger: *resources
 
     snapshot.armTicker(frame.host());
     armWheelTicker(&frame);
+    armInflightTicker(&frame);
     dialPeers(&frame);
     frame.ring.ring.streamedSQ(&frame.ring.sqstream);
 
@@ -375,6 +379,7 @@ pub fn dispatch(frame: *Frame, view: cqe_view.CQEView) void {
             // into a kind; the value itself is only worth a log.
             .shutdown_demand => |demand| onShutdownDemand(frame, demand.kind, demand.res),
             .wheel_tick => onWheelTick(frame),
+            .inflight_tick => onInflightTick(frame),
         },
         .snapshot => |snapshot_event| switch (snapshot_event) {
             // The repeating snapshot ticker's own timeout completion (§1.1).
@@ -3587,7 +3592,7 @@ fn onRecordFrame(
     }
     @memcpy(buffer[0..view.payload.len], view.payload);
 
-    const pushed = log.pushSlot();
+    const pushed = log.pushSlot(frame.inflight_tick);
     log.entry(pushed.pos).* = .{
         .slice = view.state_id,
         .body = buffer[0..view.payload.len],
@@ -3749,7 +3754,7 @@ pub fn commitPlans(frame: *Frame, host: u8, plans: []const consensus_driver.Plan
         }
     }
 
-    logic.commitMutation(plans, placed);
+    logic.commitMutation(plans, placed, frame.inflight_tick);
     for (plans) |plan| publish(frame, host, plan, links);
 }
 
@@ -4132,6 +4137,10 @@ pub fn recordFits(lba: u32, op_len: usize) bool {
 /// tick decides, so it is fixed rather than a config key.
 const wheel_tick_ns: i64 = 500 * std.time.ns_per_ms;
 
+/// The in-flight expiry ticker's period: the timeout is counted in these ticks,
+/// so the period is fixed the same way as the wheel's.
+const inflight_tick_ns: i64 = 500 * std.time.ns_per_us;
+
 /// Arms the compensation ticker: one timeout CQE every 500 ms on this index's
 /// own ring, for the life of the thread. The spec lives on the ring because the
 /// kernel keeps reading it asynchronously.
@@ -4146,6 +4155,21 @@ fn armWheelTicker(frame: *Frame) void {
     };
 }
 
+/// Arms the in-flight expiry ticker: one timeout CQE every 500 µs on this
+/// index's own ring, for the life of the thread. Without a connected driver
+/// there is no log to expire, so the timer is not armed at all.
+pub fn armInflightTicker(frame: *Frame) void {
+    if (frame.logic == null or frame.ctrl.cfg.cluster == null) return;
+    const ring = frame.ring;
+    ring.inflight_tick_spec = .{ .sec = 0, .nsec = inflight_tick_ns };
+    ring.ring.pushTicker(messages.InflightTickIdx, &ring.inflight_tick_spec, 0, .{}) catch |err| {
+        frame.logger.logger.err("inflight ticker arm failed", .{
+            .ring_idx = frame.ring_idx,
+            .err = @errorName(err),
+        });
+    };
+}
+
 /// One period of the 500 ms ticker: the connection and session liveness
 /// sweeps, then one pass of the compensation ticker.
 pub fn onWheelTick(frame: *Frame) void {
@@ -4153,6 +4177,16 @@ pub fn onWheelTick(frame: *Frame) void {
     sweepClientConns(frame, now);
     tickSessionWheel(frame, now);
     compensationTick(frame);
+}
+
+/// One period of the in-flight expiry ticker: the thread counts its own tick,
+/// then the driver expires what has been waiting past the limit. The count
+/// comes first so a position placed in this tick is never expired by it.
+pub fn onInflightTick(frame: *Frame) void {
+    const logic = frame.logic orelse return;
+    frame.inflight_tick +%= 1;
+    const rejected = logic.expireInflight(frame.inflight_tick);
+    if (rejected != 0) finishBatch(frame, ownHost(frame));
 }
 
 /// The ticker pass an applied record triggers: the queue head changed, so it is

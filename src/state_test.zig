@@ -113,15 +113,38 @@ test "ring keeps tail minus head at most N" {
     var i: u64 = 0;
     while (i < window - 1) : (i += 1) {
         try std.testing.expect(log.canAccept());
-        _ = log.pushSlot();
+        _ = log.pushSlot(0);
     }
     try std.testing.expectEqual(window - 1, log.status.len());
     try std.testing.expect(!log.canAccept());
 
     // The carrier reserve takes the last slot without widening the window.
-    _ = log.pushSlot();
+    _ = log.pushSlot(0);
     try std.testing.expectEqual(window, log.status.len());
     try std.testing.expect(!log.canAccept());
+}
+
+test "status and counters default to a zero tick and no timeout" {
+    const slot: file.StatusSlot = .{};
+    try std.testing.expectEqual(file.OpStatus.none, slot.status);
+    try std.testing.expectEqual(@as(u64, 0), slot.placed_tick);
+
+    const counters: file.Counters = .{};
+    try std.testing.expectEqual(@as(u64, 0), counters.rejected_by_timeout);
+}
+
+test "pushSlot stamps the placement tick" {
+    var fixture: file.ConsensusFixture = .{};
+    try fixture.init();
+    defer fixture.deinit();
+
+    const log = &fixture.log;
+    const first = log.pushSlot(7);
+    try std.testing.expectEqual(@as(u64, 7), first.slot.placed_tick);
+
+    const second = log.pushSlot(8);
+    try std.testing.expectEqual(@as(u64, 8), second.slot.placed_tick);
+    try std.testing.expect(second.slot.placed_tick >= first.slot.placed_tick);
 }
 
 test "a bit is set once" {
@@ -157,9 +180,9 @@ test "none never enters an envelope" {
     defer fixture.deinit();
 
     const log = &fixture.log;
-    const first = log.pushSlot();
-    _ = log.pushSlot();
-    const third = log.pushSlot();
+    const first = log.pushSlot(0);
+    _ = log.pushSlot(0);
+    const third = log.pushSlot(0);
 
     log.statusAt(first.pos).decide(.committed);
     log.noteSolved(first.pos);
@@ -205,7 +228,7 @@ test "random accept vote and loss scripts match the reference model" {
                 const mutating = random.boolean();
                 const placed = random.uintLessThan(u16, 3);
 
-                const pushed = log.pushSlot();
+                const pushed = log.pushSlot(0);
                 try std.testing.expectEqual(pos, pushed.pos);
                 log.entry(pos).kind = if (mutating) .append else .nop;
                 pushed.slot.notePlaced(placed, q);
@@ -328,7 +351,7 @@ test "beginEpoch restarts the cursors and clears the slots" {
     defer fixture.deinit();
 
     const log = &fixture.log;
-    const first = log.pushSlot();
+    const first = log.pushSlot(9);
     first.slot.decide(.committed);
     log.noteDecided(first.pos);
     log.entry(first.pos).body = &.{};
@@ -343,5 +366,6 @@ test "beginEpoch restarts the cursors and clears the slots" {
     try std.testing.expectEqual(@as(u64, 0), log.last_covered);
     const slot = 1 & log.status.mask;
     try std.testing.expectEqual(file.OpStatus.none, log.status.slots[@intCast(slot)].status);
+    try std.testing.expectEqual(@as(u64, 0), log.status.slots[@intCast(slot)].placed_tick);
     try std.testing.expectEqual(file.LogOpTag.nop, log.ring.slots[@intCast(slot)].kind);
 }

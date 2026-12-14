@@ -176,11 +176,213 @@ test "an unknown compensator is recorded and rejected on every replica" {
     // every replica rejects it with the same code, so the reply is an answer
     // from the apply, not a local guess.
     const seq = try fixture.logic.onMutation(0, .{ .create = .{ .compensator = "ghost", .payload = "x" } });
-    fixture.logic.commitMutation(seq.slice(), 0);
+    fixture.logic.commitMutation(seq.slice(), 0, 0);
 
     try testing.expectEqual(@as(u64, 2), log.status.tail);
     try testing.expectEqual(@as(usize, 0), fixture.set.sessions.count());
     try testing.expectEqual(@as(u128, 1), fixture.set.state);
+}
+
+test "commitMutation stamps the author's positions with the frame tick" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const seq = try fixture.logic.onMutation(0, .{
+        .create = .{ .compensator = "marker", .payload = "x" },
+    });
+    fixture.logic.commitMutation(seq.slice(), 0, 13);
+
+    const log = &fixture.logic.logs[0];
+    for (seq.slice()) |plan| {
+        try testing.expectEqual(@as(u64, 13), log.statusAt(plan.position).placed_tick);
+    }
+}
+
+test "recover stamps restored positions with tick zero and a terminal status" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    var frontier = [_]u128{ 42, 42, 42 };
+    for (fixture.logic.logs) |*log| try fixture.ctrl.installBase(log, 42, &frontier);
+
+    var body: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const committed = [_]u8{1};
+    const records = [_]file.RecoveryRecord{
+        try file.recoveryRecord(
+            .{ .create = .{ .compensator = "marker", .payload = "x" } },
+            1,
+            .{ .start_state_idx = 1, .no_of_decisions = 1, .decisions = &committed },
+            &body,
+        ),
+    };
+    try fixture.logic.recover(&[_]file.RecoveryTail{.{ .host = 0, .records = &records }});
+
+    const log = &fixture.logic.logs[0];
+    try testing.expect(log.status.tail > log.status.head);
+    var pos = log.status.head;
+    while (pos < log.status.tail) : (pos += 1) {
+        const slot = log.statusAt(pos);
+        try testing.expectEqual(@as(u64, 0), slot.placed_tick);
+        try testing.expect(slot.status != .none);
+    }
+}
+
+test "expireInflight rejects only past the tick limit" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try fixture.placeAt(0, .nop, 1, .none, 0);
+    const log = &fixture.logic.logs[0];
+    const pos = log.status.head;
+
+    try testing.expectEqual(@as(u16, 0), fixture.logic.expireInflight(20));
+    try testing.expectEqual(state.OpStatus.none, log.statusAt(pos).status);
+    try testing.expectEqual(@as(u64, 0), log.counters.rejected_by_timeout);
+    try testing.expectEqual(@as(u64, 0), log.decided_head);
+
+    try testing.expectEqual(@as(u16, 1), fixture.logic.expireInflight(21));
+    try testing.expectEqual(state.OpStatus.rejected, log.statusAt(pos).status);
+    try testing.expectEqual(@as(u64, 1), log.counters.rejected_by_timeout);
+    try testing.expectEqual(pos, log.decided_head);
+}
+
+test "expireInflight skips old decisions and stops at a young one" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try fixture.placeAt(0, .nop, 1, .committed, 0);
+    try fixture.placeAt(0, .nop, 2, .none, 0);
+    try fixture.placeAt(0, .nop, 3, .committed, 21);
+    try fixture.placeAt(0, .nop, 4, .none, 0);
+
+    const log = &fixture.logic.logs[0];
+    try testing.expectEqual(@as(u16, 1), fixture.logic.expireInflight(21));
+    try testing.expectEqual(state.OpStatus.committed, log.statusAt(1).status);
+    try testing.expectEqual(state.OpStatus.rejected, log.statusAt(2).status);
+    try testing.expectEqual(state.OpStatus.committed, log.statusAt(3).status);
+    try testing.expectEqual(state.OpStatus.none, log.statusAt(4).status);
+    try testing.expectEqual(@as(u64, 1), log.counters.rejected_by_timeout);
+}
+
+test "expireInflight leaves foreign logs alone" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try fixture.placeAt(1, .nop, 1, .none, 0);
+    try testing.expectEqual(@as(u16, 0), fixture.logic.expireInflight(1000));
+    try testing.expectEqual(state.OpStatus.none, fixture.logic.logs[1].statusAt(1).status);
+    try testing.expectEqual(@as(u64, 0), fixture.logic.logs[1].counters.rejected_by_timeout);
+}
+
+test "expireInflight counts one timeout rejection per position" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try fixture.placeAt(0, .nop, 1, .none, 0);
+    try fixture.placeAt(0, .nop, 2, .none, 5);
+
+    try testing.expectEqual(@as(u16, 2), fixture.logic.expireInflight(30));
+    try testing.expectEqual(@as(u64, 2), fixture.logic.counters(0).rejected_by_timeout);
+}
+
+test "a late confirmation does not undo a timeout rejection" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try fixture.placeAt(0, .nop, 1, .none, 0);
+    try testing.expectEqual(@as(u16, 1), fixture.logic.expireInflight(21));
+
+    fixture.logic.onDecision(0, 1, .{ .state_id = 1, .decision = .confirmed });
+
+    const log = &fixture.logic.logs[0];
+    try testing.expectEqual(state.OpStatus.rejected, log.statusAt(1).status);
+    try testing.expectEqual(@as(u64, 1), log.counters.rejected_by_timeout);
+    try testing.expectEqual(@as(u64, 0), log.counters.rejected_by_explicit_vote);
+}
+
+test "the timeout counter is emitted to the log" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try fixture.placeAt(0, .nop, 1, .none, 0);
+    try testing.expectEqual(@as(u16, 1), fixture.logic.expireInflight(21));
+
+    var log = file.CounterLog{};
+    fixture.logic.logCounters(&log);
+
+    try testing.expectEqual(@as(usize, file.CLUSTER_HOSTS), log.records);
+    try testing.expectEqual(@as(u64, 1), log.timeout);
+}
+
+test "a late envelope bit does not undo a timeout rejection" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try fixture.placeAt(0, .nop, 1, .none, 0);
+    try testing.expectEqual(@as(u16, 1), fixture.logic.expireInflight(21));
+
+    // A carrier that arrives after the timeout still calls the position
+    // committed: a terminal verdict is never replaced.
+    var bits = [_]u8{0b1};
+    fixture.logic.onEnvelope(0, .{
+        .start_state_idx = 1,
+        .no_of_decisions = 1,
+        .decisions = &bits,
+    });
+
+    const log = &fixture.logic.logs[0];
+    try testing.expectEqual(state.OpStatus.rejected, log.statusAt(1).status);
+    try testing.expectEqual(@as(u64, 1), log.counters.rejected_by_timeout);
+    try testing.expectEqual(@as(u64, 0), log.counters.rejected_by_explicit_vote);
+}
+
+test "recover after a timeout restores tick-zero terminal positions" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    // A position the ticker rejects before the restart.
+    try fixture.placeAt(0, .nop, 1, .none, 0);
+    try testing.expectEqual(@as(u16, 1), fixture.logic.expireInflight(21));
+    try testing.expectEqual(state.OpStatus.rejected, fixture.logic.logs[0].statusAt(1).status);
+
+    var frontier = [_]u128{ 42, 42, 42 };
+    for (fixture.logic.logs) |*log| try fixture.ctrl.installBase(log, 42, &frontier);
+
+    // The restart reads the record back from the WAL tail. With no envelope
+    // the standard cold start still rejects it, whatever the ticker decided
+    // before the restart.
+    var body: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const records = [_]file.RecoveryRecord{
+        try file.recoveryRecord(
+            .{ .create = .{ .compensator = "marker", .payload = "x" } },
+            1,
+            null,
+            &body,
+        ),
+    };
+    try fixture.logic.recover(&[_]file.RecoveryTail{.{ .host = 0, .records = &records }});
+
+    const log = &fixture.logic.logs[0];
+    // The applied prefix left the status ring, so its physical slot is what
+    // still names the restored position.
+    const restored = log.status.retainedAt(1) orelse return error.LostRestoredSlot;
+    try testing.expectEqual(@as(u64, 0), restored.placed_tick);
+    try testing.expectEqual(state.OpStatus.rejected, restored.status);
+
+    // A terminal position is never expired, and the restart does not reset
+    // the counter of the run before it.
+    try testing.expectEqual(@as(u16, 0), fixture.logic.expireInflight(10_000));
+    try testing.expectEqual(@as(u64, 1), fixture.logic.counters(0).rejected_by_timeout);
 }
 
 test "the ring boundary refuses with Backpressured and writes nothing" {
@@ -193,7 +395,7 @@ test "the ring boundary refuses with Backpressured and writes nothing" {
     try testing.expectEqual(writer, try fixture.ctrl.walWriterFor(0, 0));
 
     const log = &fixture.logic.logs[0];
-    while (log.canAccept()) _ = log.pushSlot();
+    while (log.canAccept()) _ = log.pushSlot(0);
     try testing.expect(!log.canAccept());
 
     const status_len = log.status.len();
@@ -219,13 +421,13 @@ test "a refused op can be retried in the same session" {
     const created = try fixture.logic.onMutation(0, .{
         .create = .{ .compensator = "marker", .payload = "hello" },
     });
-    fixture.logic.commitMutation(created.slice(), 0);
+    fixture.logic.commitMutation(created.slice(), 0, 0);
 
     const session_id = fixture.set.state;
     const session = fixture.set.sessions.get(session_id).?;
     const payload_len = session.data.data.len;
 
-    while (log.canAccept()) _ = log.pushSlot();
+    while (log.canAccept()) _ = log.pushSlot(0);
     const refused_tail = log.status.tail;
     const free_before = fixture.consensus.free_len;
 
@@ -247,7 +449,7 @@ test "a refused op can be retried in the same session" {
         .append = .{ .session_id = session_id, .payload = " world" },
     });
     try testing.expectEqual(refused_tail, retried.items[0].position);
-    fixture.logic.commitMutation(retried.slice(), 0);
+    fixture.logic.commitMutation(retried.slice(), 0, 0);
 
     const after = fixture.set.sessions.get(session_id).?;
     try testing.expect(after.data.data.len > payload_len);
@@ -314,7 +516,7 @@ test "dev create append overwrite close repeat matches a WAL replay" {
         try writeSyncToFile(writer, plan.slice, plan.floor, plan.body);
         try testing.expectEqual(plan.slice, writer.head);
         stream_len += wal.framedLen(plan.body.len);
-        fixture.logic.commitMutation(seq.slice(), 0);
+        fixture.logic.commitMutation(seq.slice(), 0, 0);
         applied += 1;
     }
 
@@ -336,7 +538,7 @@ test "dev create append overwrite close repeat matches a WAL replay" {
         .create = .{ .compensator = "marker", .payload = pad_storage[0..chosen.?] },
     });
     try writeSyncToFile(writer, last.items[0].slice, last.items[0].floor, last.items[0].body);
-    fixture.logic.commitMutation(last.slice(), 0);
+    fixture.logic.commitMutation(last.slice(), 0, 0);
     applied += 1;
 
     fixture.ctrl.closeWalWrite(0, writer);
@@ -1191,13 +1393,13 @@ test "compensation mints the new id at apply, not at proposal" {
     const created = try fixture.logic.onMutation(0, .{
         .create = .{ .compensator = "marker", .payload = "hello" },
     });
-    fixture.logic.commitMutation(created.slice(), 0);
+    fixture.logic.commitMutation(created.slice(), 0, 0);
 
     const original_id = fixture.set.state;
     const queued = try fixture.logic.onMutation(0, .{
         .repeat = .{ .session_id = original_id, .retry_time = 0 },
     });
-    fixture.logic.commitMutation(queued.slice(), 0);
+    fixture.logic.commitMutation(queued.slice(), 0, 0);
 
     try testing.expectEqual(@as(usize, 0), fixture.set.sessions.count());
     try testing.expectEqual(@as(usize, 1), fixture.set.replay_queue.count());
@@ -1213,7 +1415,7 @@ test "compensation mints the new id at apply, not at proposal" {
     try testing.expectEqual(@as(usize, 1), fixture.set.replay_queue.count());
     try testing.expect(fixture.set.sessions.get(plan.slice) == null);
 
-    fixture.logic.commitMutation(seq.slice(), 0);
+    fixture.logic.commitMutation(seq.slice(), 0, 0);
 
     const session = fixture.set.sessions.get(plan.slice) orelse return error.MissingSession;
     try testing.expectEqual(original_id, session.data.original_id);
@@ -1228,12 +1430,12 @@ test "compensation resumes on the wheel ticker" {
     const created = try fixture.logic.onMutation(0, .{
         .create = .{ .compensator = "marker", .payload = "hello" },
     });
-    fixture.logic.commitMutation(created.slice(), 0);
+    fixture.logic.commitMutation(created.slice(), 0, 0);
     const original_id = fixture.set.state;
     const queued = try fixture.logic.onMutation(0, .{
         .repeat = .{ .session_id = original_id, .retry_time = 0 },
     });
-    fixture.logic.commitMutation(queued.slice(), 0);
+    fixture.logic.commitMutation(queued.slice(), 0, 0);
 
     // A full ring defers the proposal; the queue keeps the blob.
     const log = &fixture.logic.logs[0];
@@ -1242,7 +1444,7 @@ test "compensation resumes on the wheel ticker" {
         .session_id = original_id,
         .now_ns = resources.nowRealtimeNs(),
     };
-    while (log.canAccept()) _ = log.pushSlot();
+    while (log.canAccept()) _ = log.pushSlot(0);
     try testing.expectError(error.Backpressured, fixture.logic.onWheelTicker(0, head, .suitable));
     try testing.expectEqual(@as(usize, 1), fixture.set.replay_queue.count());
 
@@ -1273,7 +1475,7 @@ test "a free address delays the head by the compensator interval" {
     try testing.expectEqual(@as(u8, 1), seq.len);
     try testing.expectEqual(state.LogOpTag.delay, seq.items[0].kind);
 
-    fixture.logic.commitMutation(seq.slice(), 0);
+    fixture.logic.commitMutation(seq.slice(), 0, 0);
 
     const due = (try fixture.set.replay_queue.peekRetryTime()).?;
     const delay: u64 = @intCast(fixture.ctrl.cfg.compensator_delay.value());
@@ -1295,7 +1497,7 @@ test "the ticker parks the head when the name has no free address" {
     try testing.expectEqual(@as(u8, 1), seq.len);
     try testing.expectEqual(state.LogOpTag.delay, seq.items[0].kind);
 
-    fixture.logic.commitMutation(seq.slice(), 0);
+    fixture.logic.commitMutation(seq.slice(), 0, 0);
 
     const due = (try fixture.set.replay_queue.peekRetryTime()).?;
     const delay: u64 = @intCast(fixture.ctrl.cfg.compensation_delay.value());
@@ -1313,7 +1515,7 @@ test "backpressure leaves the queue and the head untouched and asks for nothing"
     defer testing.allocator.free(before);
 
     const log = &fixture.logic.logs[0];
-    while (log.canAccept()) _ = log.pushSlot();
+    while (log.canAccept()) _ = log.pushSlot(0);
 
     const head = file.DueHead{
         .compensator_id = 1,
@@ -1367,7 +1569,7 @@ test "a second pass before the record applies plans nothing" {
 
     // One link took the delivery task, so the record is on the log and its
     // verdict is still open: the guard blocks another plan.
-    fixture.logic.commitMutation(seq.slice(), 1);
+    fixture.logic.commitMutation(seq.slice(), 1, 0);
     try testing.expect(fixture.logic.tickerGuarded(0, 1));
     try testing.expectEqual(@as(usize, 1), fixture.sets[0].replay_queue.count());
 }
@@ -1387,7 +1589,7 @@ test "a decided record lets the ticker plan again" {
     };
     const seq = (try fixture.logic.onWheelTicker(0, head, .suitable)).?;
     const position = seq.items[0].position;
-    fixture.logic.commitMutation(seq.slice(), 1);
+    fixture.logic.commitMutation(seq.slice(), 1, 0);
 
     // The verdict arrives and the record applies as a rejected no-op, so the
     // head did not move and the ticker may consider it again.
@@ -1419,7 +1621,7 @@ test "an applied delay wakes the ticker without waiting for the tick" {
     const seq = (try fixture.logic.onWheelTicker(0, head, .unavailable)).?;
     const position = seq.items[0].position;
     try testing.expectEqual(state.LogOpTag.delay, seq.items[0].kind);
-    fixture.logic.commitMutation(seq.slice(), 1);
+    fixture.logic.commitMutation(seq.slice(), 1, 0);
 
     const log = &fixture.logic.logs[0];
     log.statusAt(position).decide(.committed);
@@ -1466,7 +1668,7 @@ test "a head without a known compensator is closed" {
         else => return error.CorruptInput,
     }
 
-    fixture.logic.commitMutation(seq.slice(), 0);
+    fixture.logic.commitMutation(seq.slice(), 0, 0);
     try testing.expectEqual(@as(usize, 0), fixture.set.replay_queue.count());
 }
 
@@ -1653,7 +1855,7 @@ test "a cold start equals continuous operation" {
     var i: usize = 0;
     while (i < 2) : (i += 1) {
         const seq = try fixture.logic.onMutation(0, ops[i]);
-        fixture.logic.commitMutation(seq.slice(), 0);
+        fixture.logic.commitMutation(seq.slice(), 0, 0);
     }
 
     var dump: std.ArrayList(u8) = .empty;
@@ -1684,7 +1886,7 @@ test "a cold start equals continuous operation" {
     i = 2;
     while (i < ops.len) : (i += 1) {
         const seq = try fixture.logic.onMutation(0, ops[i]);
-        fixture.logic.commitMutation(seq.slice(), 0);
+        fixture.logic.commitMutation(seq.slice(), 0, 0);
     }
 
     try file.expectSameState(&fixture.ctrl, &fixture.set, &loaded.st);
@@ -1874,7 +2076,7 @@ test "counters are emitted to the log" {
     const explicit = try fixture.logic.onMutation(0, .{
         .create = .{ .compensator = "marker", .payload = "explicit" },
     });
-    fixture.logic.commitMutation(explicit.slice(), 2);
+    fixture.logic.commitMutation(explicit.slice(), 2, 0);
     fixture.logic.onDecision(0, 1, .{
         .state_id = explicit.items[0].slice,
         .decision = .rejected_you_are_late,
@@ -1883,7 +2085,7 @@ test "counters are emitted to the log" {
     const lost = try fixture.logic.onMutation(0, .{
         .create = .{ .compensator = "marker", .payload = "lost" },
     });
-    fixture.logic.commitMutation(lost.slice(), 2);
+    fixture.logic.commitMutation(lost.slice(), 2, 0);
     fixture.logic.onLostTask(0, lost.items[0].position, 1);
     fixture.logic.onLostTask(0, lost.items[0].position, 2);
 
@@ -1904,7 +2106,7 @@ test "a link death in flight rejects by delivery loss" {
     const seq = try fixture.logic.onMutation(0, .{
         .create = .{ .compensator = "marker", .payload = "x" },
     });
-    fixture.logic.commitMutation(seq.slice(), 2);
+    fixture.logic.commitMutation(seq.slice(), 2, 0);
 
     try testing.expectEqual(state.OpStatus.none, fixture.logic.logs[0].statusAt(1).status);
     try testing.expectEqual(@as(u64, 1), fixture.logic.counters(0).positions_awaiting_quorum);
@@ -1935,9 +2137,9 @@ test "a slow quorum holds the applied head" {
     const create = try fixture.logic.onMutation(0, .{
         .create = .{ .compensator = "marker", .payload = "x" },
     });
-    fixture.logic.commitMutation(create.slice(), 2);
+    fixture.logic.commitMutation(create.slice(), 2, 0);
     const nop = try fixture.logic.onMutation(0, .nop);
-    fixture.logic.commitMutation(nop.slice(), 0);
+    fixture.logic.commitMutation(nop.slice(), 0, 0);
 
     try testing.expect((try fixture.logic.onBatchEnd(0)) == null);
     try testing.expectEqual(@as(u64, 0), fixture.logic.logs[0].applied_head);
@@ -1966,11 +2168,11 @@ test "duplicate and reordered decisions converge" {
         const seq = try fixture.logic.onMutation(0, .{
             .create = .{ .compensator = "marker", .payload = "x" },
         });
-        fixture.logic.commitMutation(seq.slice(), 2);
+        fixture.logic.commitMutation(seq.slice(), 2, 0);
         slices[i] = seq.items[0].slice;
     }
     const nop = try fixture.logic.onMutation(0, .nop);
-    fixture.logic.commitMutation(nop.slice(), 0);
+    fixture.logic.commitMutation(nop.slice(), 0, 0);
 
     fixture.logic.onDecision(0, 1, .{ .state_id = slices[2], .decision = .confirmed });
     fixture.logic.onDecision(0, 1, .{ .state_id = slices[0], .decision = .confirmed });
@@ -2003,7 +2205,7 @@ test "a full ring refuses before writing and keeps the accepted positions" {
         const seq = try fixture.logic.onMutation(0, .{
             .create = .{ .compensator = "marker", .payload = "x" },
         });
-        fixture.logic.commitMutation(seq.slice(), 2);
+        fixture.logic.commitMutation(seq.slice(), 2, 0);
     }
 
     const tail_before = log.status.tail;
@@ -2022,7 +2224,7 @@ test "a full ring refuses before writing and keeps the accepted positions" {
 
     const carrier = (try fixture.logic.onBatchEnd(0)).?;
     try testing.expectEqual(state.LogOpTag.nop, carrier.kind);
-    fixture.logic.commitMutation(&.{carrier}, 0);
+    fixture.logic.commitMutation(&.{carrier}, 0, 0);
     try testing.expectEqual(@as(u64, 14), log.status.head);
 
     const next = try fixture.logic.onMutation(0, .nop);
@@ -2037,7 +2239,7 @@ test "a host restart drops the old epoch's in-flight positions" {
     const seq = try fixture.logic.onMutation(0, .{
         .create = .{ .compensator = "marker", .payload = "old" },
     });
-    fixture.logic.commitMutation(seq.slice(), 2);
+    fixture.logic.commitMutation(seq.slice(), 2, 0);
 
     fixture.logic.beginRestart(0);
     try testing.expectError(error.Backpressured, fixture.logic.admit(0, .{
@@ -2065,7 +2267,7 @@ test "a host restart drops the old epoch's in-flight positions" {
     const fresh = try fixture.logic.onMutation(0, .{
         .create = .{ .compensator = "marker", .payload = "fresh" },
     });
-    fixture.logic.commitMutation(fresh.slice(), 2);
+    fixture.logic.commitMutation(fresh.slice(), 2, 0);
 
     try testing.expectEqual(@as(u64, 2), log.status.tail);
     try testing.expectEqual(state.OpStatus.none, log.statusAt(1).status);
@@ -2080,7 +2282,7 @@ test "a base appears under a continuous stream" {
         .create = .{ .compensator = "marker", .payload = "a" },
     });
     try testing.expectEqual(@as(u8, 1), first.len);
-    fixture.logic.commitMutation(first.slice(), 0);
+    fixture.logic.commitMutation(first.slice(), 0, 0);
 
     const second = try fixture.logic.onMutation(0, .{
         .create = .{ .compensator = "marker", .payload = "b" },
@@ -2093,7 +2295,7 @@ test "a base appears under a continuous stream" {
     try testing.expectEqual(@as(u128, 3), second.items[1].slice);
     try testing.expectEqual(@as(u64, 3), second.items[1].position);
 
-    fixture.logic.commitMutation(second.slice(), 0);
+    fixture.logic.commitMutation(second.slice(), 0, 0);
 
     const base = fixture.logic.logs[0].base.?;
     try testing.expectEqual(@as(u128, 2), base.slice);
@@ -2113,7 +2315,7 @@ test "a cluster base applies without waiting for a quorum" {
     try testing.expectEqual(@as(u8, 2), seq.len);
     try testing.expectEqual(state.LogOpTag.base, seq.items[0].kind);
     try testing.expectEqual(state.LogOpTag.create, seq.items[1].kind);
-    fixture.logic.commitMutation(seq.slice(), 2);
+    fixture.logic.commitMutation(seq.slice(), 2, 0);
 
     const log = &fixture.logic.logs[0];
     try testing.expectEqual(@as(u128, 1), log.base_seq);
@@ -2179,7 +2381,7 @@ test "an explicit terminal verdict rejects the position" {
     const seq = try fixture.logic.onMutation(0, .{
         .create = .{ .compensator = "marker", .payload = "x" },
     });
-    fixture.logic.commitMutation(seq.slice(), 2);
+    fixture.logic.commitMutation(seq.slice(), 2, 0);
 
     fixture.logic.onDecision(0, 1, .{
         .state_id = seq.items[0].slice,
@@ -2206,7 +2408,7 @@ test "a non-terminal update keeps the task alive" {
     const seq = try fixture.logic.onMutation(0, .{
         .create = .{ .compensator = "marker", .payload = "x" },
     });
-    fixture.logic.commitMutation(seq.slice(), 2);
+    fixture.logic.commitMutation(seq.slice(), 2, 0);
 
     fixture.logic.onDecision(0, 1, .{
         .state_id = seq.items[0].slice,
@@ -2230,7 +2432,7 @@ test "a placement below the quorum is counted as delivery loss" {
     const seq = try fixture.logic.onMutation(0, .{
         .create = .{ .compensator = "marker", .payload = "x" },
     });
-    fixture.logic.commitMutation(seq.slice(), 0);
+    fixture.logic.commitMutation(seq.slice(), 0, 0);
 
     const counters = fixture.logic.counters(0);
     try testing.expectEqual(@as(u64, 0), counters.positions_awaiting_quorum);
@@ -2252,11 +2454,11 @@ test "an envelope applies its bits in slice order" {
         const seq = try fixture.logic.onMutation(0, .{
             .create = .{ .compensator = "marker", .payload = "x" },
         });
-        fixture.logic.commitMutation(seq.slice(), 2);
+        fixture.logic.commitMutation(seq.slice(), 2, 0);
         slices[i] = seq.items[0].slice;
     }
     const nop = try fixture.logic.onMutation(0, .nop);
-    fixture.logic.commitMutation(nop.slice(), 0);
+    fixture.logic.commitMutation(nop.slice(), 0, 0);
     slices[3] = nop.items[0].slice;
 
     var bits = [_]u8{0b0000_1101};

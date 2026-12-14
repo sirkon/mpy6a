@@ -62,3 +62,11 @@ test "the wheel ticker is its own reserved index" {
     try std.testing.expect(file.WheelTickIdx != file.ProcessStopRequestIdx);
     try std.testing.expect(file.isReserved(file.WheelTickIdx));
 }
+
+test "the in-flight ticker is its own reserved index" {
+    try std.testing.expectEqual(std.math.maxInt(u64) - 12, file.InflightTickIdx);
+    try std.testing.expect(file.isReserved(file.InflightTickIdx));
+    try std.testing.expect(file.InflightTickIdx != file.WheelTickIdx);
+    try std.testing.expect(file.InflightTickIdx != file.SnapshotTickIdx);
+    try std.testing.expect(file.InflightTickIdx != file.ProcessStopRequestIdx);
+}

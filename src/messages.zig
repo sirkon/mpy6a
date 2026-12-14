@@ -23,6 +23,7 @@
 //! | `InitTimeoutIdx`        | n/a                        | the init deadline  |
 //! | `SnapshotTickIdx`       | tick number                | the snapshot ticker|
 //! | `WheelTickIdx`          | tick number                | the wheel ticker   |
+//! | `InflightTickIdx`       | n/a                        | the in-flight ticker|
 //! | `ProcessStopRequestIdx` | n/a                        | elephant -> init   |
 //!
 //! Payloads that do not fit into the two words a `MSG_RING` CQE carries go
@@ -88,6 +89,11 @@ pub const WheelTickIdx: u64 = std.math.maxInt(u64) - 10;
 /// Payload-free: the request is the whole signal.
 pub const ProcessStopRequestIdx: u64 = std.math.maxInt(u64) - 11;
 
+/// Index ring: the repeating in-flight expiry ticker, one timeout CQE every
+/// 500 microseconds. `res` is `-ETIME` and is ignored; the thread counts its
+/// own ticks and reads nothing from the completion.
+pub const InflightTickIdx: u64 = std.math.maxInt(u64) - 12;
+
 /// Every reserved `taskIdx`, in one place so the comptime block below can
 /// prove they are pairwise distinct and out of reach of `Slots`.
 pub const reserved_task_indices = [_]u64{
@@ -100,6 +106,7 @@ pub const reserved_task_indices = [_]u64{
     InitTimeoutIdx,
     SnapshotTickIdx,
     WheelTickIdx,
+    InflightTickIdx,
     ProcessStopRequestIdx,
 };
 

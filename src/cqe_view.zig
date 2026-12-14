@@ -88,6 +88,7 @@ pub const CQEView = union(enum) {
         start_work: void,
         shutdown_demand: ShutdownDemand,
         wheel_tick: void,
+        inflight_tick: void,
     },
 
     /// This index's client connections: fixed-file completions and the
@@ -393,6 +394,7 @@ fn reservedView(ctx: Context, cqe: zigring.CQE) CQEView {
             .res = cqe.res,
         } } },
         messages.WheelTickIdx => .{ .control = .{ .wheel_tick = {} } },
+        messages.InflightTickIdx => .{ .control = .{ .inflight_tick = {} } },
         messages.SnapshotTickIdx => .{ .snapshot = .{ .tick = {} } },
         messages.CrossTaskMessageIdx => crossTaskView(ctx, cqe),
         else => .{ .ignored = .{ .task_idx = cqe.taskIdx() } },

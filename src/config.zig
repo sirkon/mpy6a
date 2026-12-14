@@ -539,6 +539,7 @@ pub const Config = struct {
     base_interval: u32 = 1024,
     isolation_window_ms: Milliseconds = milliseconds(2000),
     compensation_delay: Seconds = seconds(10),
+    inflight_timeout_ticks: u64 = 20,
 
     /// Client protocol parameters. `client_handshake_timeout` bounds the direct
     /// and the reverse greetings; `shard_ping_timeout` and
@@ -895,6 +896,7 @@ pub const ParseError = error{
     InvalidBaseInterval,
     InvalidIsolationWindow,
     InvalidCompensationDelay,
+    InvalidInflightTimeoutTicks,
     InvalidIndexCoresMask,
     InvalidLba,
     InvalidBuffers,
@@ -988,6 +990,7 @@ pub const test_cpu_count: u16 = check_cpu_cores;
 /// - `base_interval >= 1`
 /// - `isolation_window_ms > 0`
 /// - `compensation_delay > 0`
+/// - `inflight_timeout_ticks >= 1`
 /// - `client_handshake_timeout > 0`
 /// - `shard_ping_timeout > 0`
 /// - `shard_pulse_timeout > 0`
@@ -1179,6 +1182,7 @@ fn validate(config: Config, cpu_cores: u16) ParseError!void {
     if (config.base_interval < 1) return error.InvalidBaseInterval;
     if (config.isolation_window_ms.value() <= 0) return error.InvalidIsolationWindow;
     if (config.compensation_delay.value() <= 0) return error.InvalidCompensationDelay;
+    if (config.inflight_timeout_ticks < 1) return error.InvalidInflightTimeoutTicks;
 
     if (config.client_handshake_timeout.value() <= 0) {
         return error.InvalidClientHandshakeTimeout;

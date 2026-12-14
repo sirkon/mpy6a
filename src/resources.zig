@@ -4085,6 +4085,10 @@ pub const RingStuff = struct {
     /// because `tick_spec` already carries the snapshot period, and the kernel
     /// keeps reading whichever spec a timer was armed with.
     wheel_tick_spec: std.os.linux.kernel_timespec = .{ .sec = 0, .nsec = 0 },
+    /// Timer argument of the in-flight expiry ticker. It needs its own spec for
+    /// the same reason as above: the kernel keeps reading whichever spec a
+    /// timer was armed with, and this ticker runs at 500 µs.
+    inflight_tick_spec: std.os.linux.kernel_timespec = .{ .sec = 0, .nsec = 0 },
     /// The session pulse wheel: one entry per active session, one stripe per
     /// 500 ms tick. Owned here because the index thread only borrows it from
     /// the ring.

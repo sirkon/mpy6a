@@ -4342,7 +4342,7 @@ test "a refused frame send loses its record and kills the link" {
     var logic = consensus_driver.IndexLogic.init(&f.ctrl, &consensus, &states, 0);
     f.frame.logic = &logic;
 
-    const placed = logic.logs[0].pushSlot();
+    const placed = logic.logs[0].pushSlot(0);
     placed.slot.notePlaced(1, 2);
 
     const task = try f.ctrl.rings[1].slots.add(.{ .frame_send = .{
@@ -4666,6 +4666,44 @@ test "a duplicate consensus record is placed once and voted once" {
     try testing.expectEqual(votes_before, to_author.seq_abs);
 }
 
+test "a replica stamps a foreign record with the frame tick" {
+    const testing = std.testing;
+
+    var author: file.ReplicaFixture = undefined;
+    try author.init(0);
+    defer author.deinit();
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(1);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const to_replica = try author.attach(1, outward);
+
+    const inward = try socketPair();
+    defer _ = std.os.linux.close(inward[1]);
+    const to_author = try replica.attach(0, inward);
+
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    file.recordClientOp(&author.frame, author.frame.pool.?, 0, .{
+        .op = .create,
+        .args = .{ .create = .{ .correlation_id = 5, .compensator = "marker", .payload = "x" } },
+    });
+
+    var record: [cluster_transport.FRAME_CAP]u8 = undefined;
+    var successor: [cluster_transport.FRAME_CAP]u8 = undefined;
+    try testing.expect(file.pumpSends(&author.frame, to_replica, deadline));
+    const record_len = try file.readFrame(outward[1], &record);
+    _ = try file.readFrame(outward[1], &successor);
+
+    replica.frame.inflight_tick = 42;
+    try to_author.reorder.push(0, record[0..record_len]);
+    file.drainFrames(&replica.frame, to_author);
+
+    try testing.expectEqual(@as(u64, 42), replica.logic.logs[0].statusAt(1).placed_tick);
+}
+
 test "a create is answered only once its record applied" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4757,7 +4795,7 @@ test "an op on a session that is not active is recorded and rejected" {
     // The record path reads the same answer from the same bits: the record is
     // written and the apply refuses it.
     const seq = try fx.logic.onMutation(0, .{ .append = .{ .session_id = 40, .payload = "lost" } });
-    fx.logic.commitMutation(seq.slice(), 0);
+    fx.logic.commitMutation(seq.slice(), 0, 0);
     try std.testing.expectEqual(@as(u64, 2), fx.logic.logs[0].status.tail);
     try std.testing.expectEqual(@as(u128, 41), fx.set.state);
     try std.testing.expectEqual(@as(usize, 0), fx.set.sessions.count());
@@ -5539,7 +5577,7 @@ test "peekDueHead returns null for empty, future, and guarded heads" {
 
     const log = &fx.logic.logs[0];
     const pos = log.status.tail;
-    _ = log.pushSlot();
+    _ = log.pushSlot(0);
     fx.logic.ticker_last = .{ .position = pos, .session_id = 77 };
     try std.testing.expect(fx.logic.tickerGuarded(0, 77));
     try std.testing.expect((try fx.frame.peekDueHead(0)) == null);
@@ -5588,7 +5626,7 @@ test "a failed ticker plan requests no address" {
 
     try queueSession(&fx, "marker", 77, 1);
     const log = &fx.logic.logs[0];
-    while (log.canAccept()) _ = log.pushSlot();
+    while (log.canAccept()) _ = log.pushSlot(0);
 
     const free_before = fx.ctrl.cross_slots.freeCount();
     const pending_before = fx.frame.pool.?.pending_len;
@@ -5736,6 +5774,259 @@ test "the control arms and the snapshot tick take no completion slot" {
     try testing.expect(ctrl.rings[1].slots.get(live) != null);
     try testing.expect(!frame.soft_draining);
     try testing.expect(!frame.stopping);
+}
+
+test "the in-flight tick CQE counts one tick per completion" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    try testing.expectEqual(@as(u64, 0), replica.frame.inflight_tick);
+    file.stepCQE(&replica.frame, .{ .user_data = messages.InflightTickIdx, .res = 0, .flags = 0 });
+    try testing.expectEqual(@as(u64, 1), replica.frame.inflight_tick);
+    file.stepCQE(&replica.frame, .{ .user_data = messages.InflightTickIdx, .res = 0, .flags = 0 });
+    try testing.expectEqual(@as(u64, 2), replica.frame.inflight_tick);
+}
+
+test "the in-flight tick does nothing without a driver" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = try file.testConfig(dir, 1, 0, .{});
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+    try ctrl.initRing(1, 1);
+    defer ctrl.rings[1].deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer file.dropTestLogger(&ctrl, logger);
+
+    var frame = file.testFrame(&ctrl, 1, logger, &.{});
+    try testing.expect(frame.logic == null);
+
+    file.stepCQE(&frame, .{ .user_data = messages.InflightTickIdx, .res = 0, .flags = 0 });
+
+    try testing.expectEqual(@as(u64, 0), frame.inflight_tick);
+}
+
+/// The `user_data` of the submission the ring queued last, read back from the
+/// SQE array the tail names.
+fn lastSQEUserData(ring: *zigring.Ring) u64 {
+    const tail = ring.sq_tail.*;
+    return ring.sq_entries[(tail -% 1) & ring.sq_mask].user_data;
+}
+
+test "the in-flight ticker is not armed in dev" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+
+    // The driver is attached, but `dev` has no cluster to replicate to.
+    try testing.expect(fx.frame.logic != null);
+    try testing.expect(fx.frame.ctrl.cfg.cluster == null);
+
+    const tail_before = fx.frame.ring.ring.sq_tail.*;
+    file.armInflightTicker(&fx.frame);
+    try testing.expectEqual(tail_before, fx.frame.ring.ring.sq_tail.*);
+}
+
+test "the in-flight ticker is not armed without a driver" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    // A cluster is configured, but nothing to expire.
+    try testing.expect(replica.frame.ctrl.cfg.cluster != null);
+    replica.frame.logic = null;
+
+    const tail_before = replica.frame.ring.ring.sq_tail.*;
+    file.armInflightTicker(&replica.frame);
+    try testing.expectEqual(tail_before, replica.frame.ring.ring.sq_tail.*);
+}
+
+test "the in-flight ticker is armed once consensus is connected" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    try testing.expect(replica.frame.logic != null);
+    try testing.expect(replica.frame.ctrl.cfg.cluster != null);
+
+    const tail_before = replica.frame.ring.ring.sq_tail.*;
+    file.armInflightTicker(&replica.frame);
+
+    // One unlimited timeout SQE on the reserved index, with its own spec.
+    try testing.expectEqual(tail_before +% 1, replica.frame.ring.ring.sq_tail.*);
+    try testing.expectEqual(messages.InflightTickIdx, lastSQEUserData(&replica.frame.ring.ring));
+    try testing.expectEqual(@as(i64, 0), replica.frame.ring.inflight_tick_spec.sec);
+    try testing.expectEqual(@as(i64, 500 * std.time.ns_per_us), replica.frame.ring.inflight_tick_spec.nsec);
+}
+
+test "the in-flight tick expires a waiting position and ends the batch" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const logic = &replica.logic;
+    const log = &logic.logs[0];
+
+    // A `Nop` the type decides, then a mutating record whose quorum is still
+    // out of reach: the second position stays `.none` and is what the tick
+    // expires.
+    const nop = try logic.onMutation(0, .nop);
+    logic.commitMutation(nop.slice(), 1, 0);
+    const create = try logic.onMutation(0, .{ .create = .{ .compensator = "marker", .payload = "x" } });
+    logic.commitMutation(create.slice(), 1, 0);
+    const target = log.statusAt(2);
+    try testing.expectEqual(state.OpStatus.none, target.status);
+    try testing.expectEqual(@as(u64, 0), target.placed_tick);
+
+    // The handler counts first: a position placed at `N` is rejected only by
+    // the tick after `N + limit`.
+    replica.frame.inflight_tick = replica.cfg.inflight_timeout_ticks;
+    file.stepCQE(&replica.frame, .{ .user_data = messages.InflightTickIdx, .res = 0, .flags = 0 });
+
+    // The slot may already have been covered by the carrier this batch wrote,
+    // so the captured pointer is what still names the rejected position.
+    try testing.expectEqual(state.OpStatus.rejected, target.status);
+    try testing.expectEqual(@as(u64, 1), log.counters.rejected_by_timeout);
+    // `finishBatch` ran: the depth-one queue applied past the rejected
+    // position and a successor `Nop` followed it.
+    try testing.expect(log.applied_head >= 2);
+    try testing.expect(log.status.tail > 3);
+    try testing.expect(replica.frame.wheel_due);
+}
+
+test "the in-flight tick refuses the client op and the replica takes the bit zero" {
+    const testing = std.testing;
+
+    var author: file.ReplicaFixture = undefined;
+    try author.init(0);
+    defer author.deinit();
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(1);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const to_replica = try author.attach(1, outward);
+
+    const inward = try socketPair();
+    defer _ = std.os.linux.close(inward[1]);
+    const to_author = try replica.attach(0, inward);
+
+    // A client connection needs the author's fixed-file table, which a plain
+    // replication fixture does not otherwise use.
+    try author.ctrl.registerClientFiles(&author.ctrl.rings[1]);
+    defer author.ctrl.unregisterClientFiles(&author.ctrl.rings[1]);
+    const client = try socketPair();
+    defer _ = std.os.linux.close(client[1]);
+    var own = author.ctrl.adoptSocket(client[0]);
+    file.installClientConn(&author.frame, &own, 1, null, 4, 1800);
+
+    const pool = author.frame.pool.?;
+    var conn_slot: u16 = 0;
+    while (conn_slot < pool.conns.len) : (conn_slot += 1) {
+        if (pool.at(conn_slot).?.live) break;
+    }
+    try testing.expect(conn_slot < pool.conns.len);
+
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    const etime = -@as(i32, @backingInt(std.os.linux.E.TIME));
+
+    // The client's create is recorded under the tick the thread has already
+    // counted; its successor `Nop` is decided by its type.
+    author.frame.inflight_tick = 5;
+    file.recordClientOp(&author.frame, pool, conn_slot, .{
+        .op = .create,
+        .args = .{ .create = .{ .correlation_id = 21, .compensator = "marker", .payload = "hello" } },
+    });
+
+    const log = &author.logic.logs[0];
+    try testing.expectEqual(@as(u64, 3), log.status.tail);
+    const target = log.statusAt(1);
+    try testing.expectEqual(state.OpStatus.none, target.status);
+    try testing.expectEqual(@as(u64, 5), target.placed_tick);
+    try testing.expectEqual(state.OpStatus.committed, log.statusAt(2).status);
+    try testing.expectEqual(@as(u64, 1), log.counters.positions_awaiting_quorum);
+
+    var record: [cluster_transport.FRAME_CAP]u8 = undefined;
+    var successor: [cluster_transport.FRAME_CAP]u8 = undefined;
+    try testing.expect(file.pumpSends(&author.frame, to_replica, deadline));
+    const record_len = try file.readFrame(outward[1], &record);
+    const successor_len = try file.readFrame(outward[1], &successor);
+
+    // The replica places both, but its vote never reaches the author, so the
+    // position stays in flight there.
+    try to_author.reorder.push(0, record[0..record_len]);
+    file.drainFrames(&replica.frame, to_author);
+    try to_author.reorder.push(1, successor[0..successor_len]);
+    file.drainFrames(&replica.frame, to_author);
+
+    const replica_log = &replica.logic.logs[0];
+    const replica_target = replica_log.statusAt(1);
+    try testing.expectEqual(state.OpStatus.none, replica_target.status);
+    try testing.expectEqual(@as(u64, 0), replica_target.placed_tick);
+
+    // A replica never expires the author's log by its own count: only the
+    // author's envelope can decide a foreign position.
+    replica.frame.inflight_tick = 1000;
+    file.stepCQE(&replica.frame, .{ .user_data = messages.InflightTickIdx, .res = etime, .flags = 0 });
+    try testing.expectEqual(state.OpStatus.none, replica_target.status);
+    try testing.expectEqual(@as(u64, 0), replica_log.counters.rejected_by_timeout);
+
+    // One tick past the limit the author rejects its own waiting position.
+    author.frame.inflight_tick = 5 + author.cfg.inflight_timeout_ticks;
+    file.stepCQE(&author.frame, .{ .user_data = messages.InflightTickIdx, .res = etime, .flags = 0 });
+
+    try testing.expectEqual(state.OpStatus.rejected, target.status);
+    try testing.expectEqual(@as(u64, 1), log.counters.rejected_by_timeout);
+    // `positions_awaiting_quorum` counts placements and never shrinks.
+    try testing.expectEqual(@as(u64, 1), log.counters.positions_awaiting_quorum);
+    // The batch applied the refused record and wrote its carrier.
+    try testing.expectEqual(@as(u64, 2), log.applied_head);
+    try testing.expectEqual(@as(usize, 0), author.frame.data_sets[0].sessions.count());
+
+    // The client hears the refusal on the operation it recorded.
+    try testing.expect(file.pumpSends(&author.frame, to_replica, deadline));
+    var body: [client_protocol.FRAME_CAP]u8 = undefined;
+    const answer_len = try file.readAnswer(client[1], &body, deadline);
+    const answer = try client_protocol.decode(body[0..answer_len]);
+    try testing.expectEqual(client_protocol.Op.commit_create, answer.op);
+    try testing.expectEqual(client_protocol.Code.consensus_refused, answer.args.commit_create.err.?.known().?);
+    try testing.expectEqual(@as(u64, 21), answer.args.commit_create.correlation_id);
+
+    // The carrier the batch wrote carries bit zero for the rejected position,
+    // so the replica applies the same refusal without deciding anything.
+    var carrier: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const carrier_len = try file.readFrame(outward[1], &carrier);
+    try testing.expectEqual(cluster_transport.OP_NOP, carrier[21]);
+    try to_author.reorder.push(2, carrier[0..carrier_len]);
+    file.drainFrames(&replica.frame, to_author);
+
+    try testing.expectEqual(state.OpStatus.rejected, replica_target.status);
+    try testing.expectEqual(@as(u64, 0), replica_log.counters.rejected_by_timeout);
+    try testing.expectEqual(@as(usize, 0), replica.frame.data_sets[0].sessions.count());
 }
 
 test "an unknown shutdown demand is only a log line" {

@@ -708,7 +708,7 @@ pub const IndexLogic = struct {
     /// Puts the planned positions on both rings. In `dev` the record applies
     /// immediately and its slot leaves the ring; otherwise the status is
     /// settled by `placed` and application waits for the decision path.
-    pub fn commitMutation(self: *IndexLogic, plans: []const Plan, placed: u16) void {
+    pub fn commitMutation(self: *IndexLogic, plans: []const Plan, placed: u16, tick: u64) void {
         const dev = self.isDev();
         const q = self.quorum();
 
@@ -716,7 +716,7 @@ pub const IndexLogic = struct {
             const log = &self.logs[plan.host];
             std.debug.assert(log.status.tail == plan.position);
 
-            const pushed = log.pushSlot();
+            const pushed = log.pushSlot(tick);
             const entry = log.entry(plan.position);
             entry.* = .{ .slice = plan.slice, .body = plan.body, .kind = plan.kind };
 
@@ -754,6 +754,23 @@ pub const IndexLogic = struct {
             entry.body = &.{};
             _ = log.ring.popFront();
         }
+    }
+
+    pub fn expireInflight(self: *IndexLogic, tick: u64) u16 {
+        const log = &self.logs[self.ownHost()];
+        const limit = self.ctrl.cfg.inflight_timeout_ticks;
+        var pos = @max(log.ring.head, log.status.head);
+        var rejected: u16 = 0;
+        while (pos < log.status.tail) : (pos += 1) {
+            const slot = log.statusAt(pos);
+            if (tick -% slot.placed_tick <= limit) break;
+            if (slot.status != .none) continue;
+            slot.decide(.rejected);
+            log.counters.rejected_by_timeout += 1;
+            log.noteDecided(pos);
+            rejected += 1;
+        }
+        return rejected;
     }
 
     fn applyPlan(self: *IndexLogic, plan: Plan) ApplyError!void {
@@ -1181,6 +1198,7 @@ pub const IndexLogic = struct {
                 .positions_awaiting_quorum = values.positions_awaiting_quorum,
                 .rejected_by_explicit_vote = values.rejected_by_explicit_vote,
                 .rejected_by_delivery_loss = values.rejected_by_delivery_loss,
+                .rejected_by_timeout = values.rejected_by_timeout,
             });
         }
     }
@@ -1776,7 +1794,7 @@ pub const IndexLogic = struct {
 
             for (rest[cut..]) |record| {
                 const tag = tagOfRecord(record.body) catch return error.CorruptInput;
-                const pushed = log.pushSlot();
+                const pushed = log.pushSlot(0);
                 const entry = log.entry(pushed.pos);
 
                 var copy = try self.ctrl.allocOpBuffer(self.consensus);
@@ -2083,14 +2101,14 @@ pub fn devCreate(fixture: *Fixture, payload: []const u8) !u128 {
     const seq = try fixture.logic.onMutation(0, .{
         .create = .{ .compensator = "marker", .payload = payload },
     });
-    fixture.logic.commitMutation(seq.slice(), 0);
+    fixture.logic.commitMutation(seq.slice(), 0, 0);
     return fixture.set.state;
 }
 
 /// Plans and commits one record through the dev apply path.
 pub fn devApply(fixture: *Fixture, op: LogOp) !void {
     const seq = try fixture.logic.onMutation(0, op);
-    fixture.logic.commitMutation(seq.slice(), 0);
+    fixture.logic.commitMutation(seq.slice(), 0, 0);
 }
 
 pub fn encodedBodyLen(op: LogOp) !usize {
@@ -2240,8 +2258,20 @@ pub const ClusterFixture = struct {
         slice: u128,
         status: state.OpStatus,
     ) !void {
+        try self.placeAt(host, op, slice, status, 0);
+    }
+
+    /// `place` with an explicit placement tick, for the timeout tests.
+    pub fn placeAt(
+        self: *ClusterFixture,
+        host: u8,
+        op: LogOp,
+        slice: u128,
+        status: state.OpStatus,
+        tick: u64,
+    ) !void {
         const log = &self.logic.logs[host];
-        const pushed = log.pushSlot();
+        const pushed = log.pushSlot(tick);
         pushed.slot.status = status;
         if (status != .none) log.noteDecided(pushed.pos);
 
@@ -2311,6 +2341,7 @@ pub const CounterLog = struct {
     awaiting: u64 = 0,
     explicit: u64 = 0,
     loss: u64 = 0,
+    timeout: u64 = 0,
 
     fn info(self: *CounterLog, message: []const u8, args: anytype) void {
         _ = message;
@@ -2323,6 +2354,8 @@ pub const CounterLog = struct {
                 self.explicit = @max(self.explicit, @field(args, name));
             } else if (comptime std.mem.eql(u8, name, "rejected_by_delivery_loss")) {
                 self.loss = @max(self.loss, @field(args, name));
+            } else if (comptime std.mem.eql(u8, name, "rejected_by_timeout")) {
+                self.timeout = @max(self.timeout, @field(args, name));
             }
         }
     }

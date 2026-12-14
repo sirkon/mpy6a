@@ -271,6 +271,7 @@ pub const OpStatus = enum(u2) {
 /// votes can still arrive. The owner's own vote is implicit and takes no bit.
 pub const StatusSlot = struct {
     status: OpStatus = .none,
+    placed_tick: u64 = 0,
     confirmed: u256 = 0,
     hopes: u16 = 0,
 
@@ -553,6 +554,7 @@ pub const Counters = struct {
     positions_awaiting_quorum: u64 = 0,
     rejected_by_explicit_vote: u64 = 0,
     rejected_by_delivery_loss: u64 = 0,
+    rejected_by_timeout: u64 = 0,
 };
 
 /// One consensus log `(host, index)`: the operation ring, the status ring, the
@@ -590,10 +592,10 @@ pub const Log = struct {
     }
 
     /// Pushes one position on both rings and returns its fresh status slot.
-    pub fn pushSlot(self: *Log) SlotRef {
+    pub fn pushSlot(self: *Log, tick: u64) SlotRef {
         const pos = self.status.tail;
         const status = self.status.push();
-        status.* = .{};
+        status.* = .{ .placed_tick = tick };
         const op = self.ring.push();
         op.* = .{};
         return .{ .pos = pos, .slot = status };

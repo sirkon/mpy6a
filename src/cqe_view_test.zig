@@ -148,6 +148,13 @@ test "reserved indices project to their control events" {
     const wheel = file.of(context, cqe(messages.WheelTickIdx, 3, 0));
     try expectEqualStrings("wheel_tick", innerTag(wheel).?);
 
+    // A repeating ticker completes with `-ETIME`: the reserved check runs
+    // before the negative-`res` reject branch, so the tick stays a control
+    // event rather than an I/O rejection.
+    const etime = -@as(i32, @backingInt(std.os.linux.E.TIME));
+    const inflight = file.of(context, cqe(messages.InflightTickIdx, etime, 0));
+    try expectEqualStrings("inflight_tick", innerTag(inflight).?);
+
     const tick = file.of(context, cqe(messages.SnapshotTickIdx, 4, 0));
     try expectEqualStrings("tick", innerTag(tick).?);
 }
