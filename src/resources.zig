@@ -1634,15 +1634,15 @@ pub const Controller = struct {
         return writer;
     }
 
-    /// Retires a writer: drains its queue, releases the descriptor and
-    /// destroys the object.
+    /// Retires a quiet writer: releases the descriptor and destroys the
+    /// object.
     ///
     /// `pair` names the registry slot to clear when this writer still occupies
     /// it; `null` means the writer was never registered — the adopted writer of
     /// a rollback, for instance. The close's errno was never observed here, so
     /// it is not returned.
     pub fn closeWalWrite(self: *Self, pair: ?usize, writer: *wal.WalWriteFile) void {
-        writer.drain();
+        std.debug.assert(writer.isQuiet());
         _ = self.closeHeld(&writer.fd);
         if (pair) |idx| {
             if (self.wal_writers[idx] == writer) self.wal_writers[idx] = null;
@@ -1662,6 +1662,7 @@ pub const Controller = struct {
         writer: *wal.WalWriteFile,
         replacement: ?*wal.WalWriteFile,
     ) res_handle.FileHandle {
+        std.debug.assert(writer.isQuiet());
         const held = writer.fd;
         self.wal_writers[pair] = replacement;
         self.allocator.destroy(writer);
@@ -1803,8 +1804,8 @@ pub const Controller = struct {
     /// The bring-tail's collection: the abandoned pair's surplus records, held
     /// until the old writer's un-flushed tail is on disk (§3.6).
     ///
-    /// The read sink borrows the op for its call only, so every record is
-    /// copied into the collector; `deinit` releases them.
+    /// The record's op is borrowed for its pull only, so every record is copied
+    /// into the collector; `deinit` releases them.
     pub const TailSink = struct {
         allocator: std.mem.Allocator,
         records: std.ArrayList(Record) = .empty,
@@ -1819,18 +1820,44 @@ pub const Controller = struct {
         }
 
         pub fn deinit(self: *TailSink) void {
-            for (self.records.items) |record| self.allocator.free(record.op);
+            for (self.records.items) |entry| self.allocator.free(entry.op);
             self.records.deinit(self.allocator);
         }
 
-        /// The read sink's `apply`.
-        pub fn apply(ctx: ?*anyopaque, state_idx: u128, op: []const u8) anyerror!void {
-            const self: *TailSink = @ptrCast(@alignCast(ctx.?));
+        pub fn record(self: *TailSink, state_idx: u128, op: []const u8) anyerror!void {
             const owned = try self.allocator.dupe(u8, op);
             errdefer self.allocator.free(owned);
             try self.records.append(self.allocator, .{ .state_idx = state_idx, .op = owned });
         }
     };
+
+    /// Drains `writer`'s fills to its own file synchronously, one flush batch
+    /// at a time, answering each completion on the spot.
+    fn flushWriterSync(writer: *wal.WalWriteFile) void {
+        while (writer.nextFlush()) |op| {
+            var done: usize = 0;
+            while (done < op.data.len) {
+                const at: posix.off_t = @intCast(op.offset + done);
+                const res = std.os.linux.pwrite(
+                    res_handle.borrow(&writer.fd),
+                    op.data[done..].ptr,
+                    op.data.len - done,
+                    at,
+                );
+                const errno = std.os.linux.errno(res);
+                if (errno != .SUCCESS) {
+                    writer.onFlushDone(.{ .err = errno });
+                    return;
+                }
+                if (res == 0) {
+                    writer.onFlushDone(.{ .err = .IO });
+                    return;
+                }
+                done += res;
+            }
+            writer.onFlushDone(.{ .ok = op.data.len });
+        }
+    }
 
     /// The abort branch's second act, PMEM only (§3.6): finds the one record
     /// the inter-write cut left new-side and brings it home.
@@ -1871,12 +1898,25 @@ pub const Controller = struct {
             self.cfg.wal.lba(),
         );
         var reader = wal.WalReadFile.init(fd, self.cfg.wal, temp, host_idx, index_idx, tag);
-        const process = try reader.beginRead(self.allocator, .{ .seek_then_read = head_before }, .{
-            .ctx = sink,
-            .apply = TailSink.apply,
-        });
+        const process = try reader.beginRead(self.allocator, .{ .seek_then_read = head_before });
         defer reader.endRead(self.allocator, process);
-        try process.drive(null);
+
+        var pending = try process.advance();
+        while (!process.done) {
+            if (pending) |request| {
+                const at: posix.off_t = @intCast(request.offset);
+                const res = std.os.linux.pread(fd, request.dst.ptr, request.dst.len, at);
+                const errno = std.os.linux.errno(res);
+                if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
+                process.consume(res);
+                pending = null;
+            }
+            while (try process.nextRecord()) |record| {
+                try sink.record(record.state_idx, record.op);
+            }
+            if (process.done) break;
+            pending = try process.advance();
+        }
 
         // The seek is inclusive, so its floor's own record comes back with the
         // surplus; that record is already old-side (the composite wrote new
@@ -1887,12 +1927,12 @@ pub const Controller = struct {
         }
         if (surplus == 0) return;
 
-        old_writer.flushAndWait();
+        flushWriterSync(old_writer);
         for (sink.records.items) |record| {
             if (record.state_idx <= old_writer.head) continue;
             try old_writer.write(record.state_idx, old_writer.head, record.op);
         }
-        old_writer.flushAndWait();
+        flushWriterSync(old_writer);
     }
 
     /// Opens the WAL of one data set for reading: the fd wrapper plus the
@@ -4157,10 +4197,11 @@ pub fn testShmFor(dir: []const u8) ?[:0]const u8 {
 
     const base = if (std.mem.lastIndexOfScalar(u8, dir, '/')) |at| dir[at + 1 ..] else dir;
     var buf: [192]u8 = undefined;
+    const pid: u32 = @intCast(std.os.linux.getpid());
     const name = std.fmt.bufPrint(
         &buf,
-        "{s}{s}-{d}.battery",
-        .{ fixture_battery_prefix, base, test_shm_used },
+        "{s}{s}-{d}-{d}.battery",
+        .{ fixture_battery_prefix, base, pid, test_shm_used },
     ) catch return null;
     const slot = &test_shm_pool[test_shm_used];
     test_shm_used += 1;
@@ -4569,41 +4610,8 @@ pub fn isAdopted(result: Controller.AdoptionResult) bool {
     return std.meta.activeTag(result) == .adopted;
 }
 
-/// A synchronous sink that also writes the run into the file: the battery and
-/// the file advance together, as a PMEM flush does with `RWF.DSYNC`.
-/// `flushComplete` then publishes the resume terminators exactly as a real
-/// completion would.
-pub const FileSink = struct {
-    fn room(ctx: ?*anyopaque, writer: *wal.WalWriteFile) wal.WalError!void {
-        _ = ctx;
-        _ = writer;
-    }
-
-    fn submit(ctx: ?*anyopaque, writer: *wal.WalWriteFile, ordinal: u64, count: u32) void {
-        _ = ctx;
-        const data = writer.runData(ordinal, count);
-        const base: posix.off_t = @intCast(ordinal * @as(u64, writer.lba));
-        var done: usize = 0;
-        while (done < data.len) {
-            const at = base + @as(posix.off_t, @intCast(done));
-            const res = std.os.linux.pwrite(res_handle.borrow(&writer.fd), data[done..].ptr, data.len - done, at);
-            const errno = std.os.linux.errno(res);
-            if (errno != .SUCCESS) {
-                writer.fault(errno);
-                return;
-            }
-            done += res;
-        }
-        writer.flushComplete(count);
-    }
-
-    pub fn install(writer: *wal.WalWriteFile) void {
-        writer.sink = .{ .room = room, .submit = submit };
-    }
-};
-
 /// One 494-byte op frames to exactly one 512-byte buffer, so every record
-/// fills and flushes immediately under the synchronous sink.
+/// fills and flushes immediately when flushed synchronously.
 const tail_op_len: usize = 494;
 
 pub fn tailOp(seed: u8) [tail_op_len]u8 {

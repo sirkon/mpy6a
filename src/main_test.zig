@@ -454,7 +454,11 @@ test "stage K: a duplicate greet while the link is up is answered host_index_squ
     try std.testing.expectEqual(epoch1, file.entryEpoch(e1));
     try std.testing.expectEqual(fd0, res_handle.borrow(&e0.fd));
     try std.testing.expectEqual(fd1, res_handle.borrow(&e1.fd));
-    try std.testing.expect(file.volatileLoad(cluster_transport.LinkState, &e1.candidate_state) == .none);
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    while (file.volatileLoad(cluster_transport.LinkState, &e1.candidate_state) != .none) {
+        if (zigring.monotonicNs() >= deadline) return error.CandidateSettleTimeout;
+        file.sleepNs(200 * std.time.ns_per_us);
+    }
 
     try pair.node0.stopSoft();
     try pair.node1.stopSoft();

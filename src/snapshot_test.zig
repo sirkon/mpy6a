@@ -59,6 +59,7 @@ pub fn testWriter(
     var i: u32 = 0;
     while (i < records) : (i += 1) {
         try writer.write(tag + 1 + i, tag + i, data);
+        while (writer.nextFlush()) |op| writer.onFlushDone(.{ .ok = op.data.len });
     }
 }
 
@@ -603,7 +604,7 @@ test "the handler pass marks, clones, adopts, composites and re-dispatches the d
 
     const job = st.procedure orelse return error.SnapshotNotStarted;
     defer {
-        if (st.window != null) file.dropWindow(&ctrl, &st);
+        if (st.window != null) file.dropWindow(host, &st);
         file.dropTestJob(&ctrl, job);
         st.procedure = null;
     }
@@ -642,7 +643,6 @@ test "the handler pass marks, clones, adopts, composites and re-dispatches the d
     try testing.expectEqual(ctrl.wal_writers[0].?, window.old);
     // Both sides flush through the thread's ring, so the assertion below reads
     // what the composite's flushes actually committed.
-    window.old.attachStream(&ctrl.rings[1].sqstream, &ctrl.rings[1].slots);
     const temp_start = wal.tempAreaIdx(job.k, ctrl.wal_pairs) * ctrl.wal_area_stride;
     const temp = wal.Area.init(
         ctrl.wal_battery.?[temp_start..][0..ctrl.wal_area_stride],
@@ -655,7 +655,7 @@ test "the handler pass marks, clones, adopts, composites and re-dispatches the d
     // A write through the composite lands on both sides, new first.
     var op: [1006]u8 = undefined;
     for (&op, 0..) |*byte, i| byte.* = @truncate(i *% 17 +% 3);
-    try window.write(0x103, &op);
+    try window.write(host, 0x103, &op);
     const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
     while (!window.quiet()) {
         if (zigring.monotonicNs() >= deadline) return error.SnapshotFlushTimeout;
@@ -722,7 +722,7 @@ test "a clone allocation failure unwinds A, clears the mark and dispatches clean
 
     const job = st.procedure orelse return error.SnapshotNotStarted;
     defer {
-        if (st.window != null) file.dropWindow(&ctrl, &st);
+        if (st.window != null) file.dropWindow(host, &st);
         file.dropTestJob(&ctrl, job);
         st.procedure = null;
     }
@@ -794,7 +794,7 @@ test "an adopt allocation failure unwinds A and the descriptor is already closed
 
     const job = st.procedure orelse return error.SnapshotNotStarted;
     defer {
-        if (st.window != null) file.dropWindow(&ctrl, &st);
+        if (st.window != null) file.dropWindow(host, &st);
         file.dropTestJob(&ctrl, job);
         st.procedure = null;
     }
@@ -840,6 +840,11 @@ test "a composite event completes only when both sides' flushes cover it" {
     var ctrl: resources.Controller = undefined;
     try ctrl.init(testing.allocator, &cfg);
     defer ctrl.deinit();
+    try ctrl.initRing(1, 1);
+    defer ctrl.rings[1].deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer file.dropTestLogger(&ctrl, logger);
 
     // The pair has history: the old writer chains from the file's tag.
     const old = try openPairWriter(&ctrl, 0, 0, 0x100);
@@ -852,9 +857,7 @@ test "a composite event completes only when both sides' flushes cover it" {
         ctrl.snapshot_slots.release(k);
     }
 
-    file.HoldFlush.install(old);
-    file.HoldFlush.install(new);
-
+    const host = file.testHost(&ctrl, 1, logger, &.{});
     var composite = file.CompositeWriter{
         .new = new,
         .old = old,
@@ -862,25 +865,60 @@ test "a composite event completes only when both sides' flushes cover it" {
     };
     defer composite.pending.deinit(std.testing.allocator);
 
+    const Wait = struct {
+        fn pair(c: *resources.Controller) ![2]zigring.CQE {
+            const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+            var got: [2]zigring.CQE = undefined;
+            for (&got) |*slot| {
+                while (true) {
+                    if (c.rings[1].ring.popCQE()) |cqe| {
+                        slot.* = cqe;
+                        break;
+                    }
+                    if (zigring.monotonicNs() >= deadline) return error.SnapshotFlushTimeout;
+                    std.atomic.spinLoopHint();
+                }
+            }
+            return got;
+        }
+    };
+
     // 1006 op bytes frame to exactly one 1 KiB buffer on both sides.
     var op: [1006]u8 = undefined;
     for (&op, 0..) |*byte, i| byte.* = @truncate(i *% 31 +% 1);
 
-    try composite.write(0x101, &op);
+    try composite.write(host, 0x101, &op);
     try testing.expectEqual(@as(usize, 1), composite.pending.items.len);
     try testing.expect(old.flush_in_flight and new.flush_in_flight);
     try testing.expect(!composite.quiet());
 
+    const first = try Wait.pair(&ctrl);
+    var old_cqe: zigring.CQE = undefined;
+    var new_cqe: zigring.CQE = undefined;
+    for (first) |cqe| {
+        const ctx = ctrl.rings[1].slots.get(cqe.taskIdx()).?;
+        switch (ctx) {
+            .wal_flush => |flush| if (flush.writer == old) {
+                old_cqe = cqe;
+            } else {
+                new_cqe = cqe;
+            },
+            else => return error.TestUnexpectedResult,
+        }
+    }
+
     // Old-side coverage alone completes nothing: the event must be durable in
     // both files or either crash outcome loses it.
-    old.flushResult(.{ .user_data = 0, .res = 1024, .flags = 0 });
+    ctrl.rings[1].slots.del(old_cqe.taskIdx());
+    old.onFlushDone(.{ .ok = 1024 });
     const old_only = composite.noteFlush(old);
     try testing.expectEqual(@as(usize, 0), old_only.count);
     try testing.expect(old_only.last_end == null);
     try testing.expectEqual(@as(usize, 1), composite.pending.items.len);
 
     // The new side's flush lands on the same buffer: now it is complete.
-    new.flushResult(.{ .user_data = 0, .res = 1024, .flags = 0 });
+    ctrl.rings[1].slots.del(new_cqe.taskIdx());
+    new.onFlushDone(.{ .ok = 1024 });
     const both = composite.noteFlush(new);
     try testing.expectEqual(@as(usize, 1), both.count);
     try testing.expectEqual(@as(u64, 1024), both.last_end.?);
@@ -891,30 +929,175 @@ test "a composite event completes only when both sides' flushes cover it" {
     // buffer it ends in fills and both sides flush it.
     var tail: [100]u8 = undefined;
     @memset(&tail, 0x5a);
-    try composite.write(0x102, &tail);
+    try composite.write(host, 0x102, &tail);
     try testing.expectEqual(@as(usize, 1), composite.pending.items.len);
     try testing.expect(composite.quiet());
 
     // 889 op bytes frame to 907: 117 + 907 fills the open buffer exactly.
     var filler: [889]u8 = undefined;
     @memset(&filler, 0xa5);
-    try composite.write(0x103, &filler);
+    try composite.write(host, 0x103, &filler);
     try testing.expectEqual(@as(usize, 2), composite.pending.items.len);
     try testing.expect(old.flush_in_flight and new.flush_in_flight);
 
+    const second = try Wait.pair(&ctrl);
+    for (second) |cqe| {
+        const ctx = ctrl.rings[1].slots.get(cqe.taskIdx()).?;
+        switch (ctx) {
+            .wal_flush => |flush| if (flush.writer == old) {
+                old_cqe = cqe;
+            } else {
+                new_cqe = cqe;
+            },
+            else => return error.TestUnexpectedResult,
+        }
+    }
+
     // New-side coverage alone still completes nothing.
-    new.flushResult(.{ .user_data = 0, .res = 1024, .flags = 0 });
+    ctrl.rings[1].slots.del(new_cqe.taskIdx());
+    new.onFlushDone(.{ .ok = 1024 });
     const new_only = composite.noteFlush(new);
     try testing.expectEqual(@as(usize, 0), new_only.count);
 
     // The old side's covering flush completes both, in write order; the last
     // completed event's pair-side end is the filler's.
-    old.flushResult(.{ .user_data = 0, .res = 1024, .flags = 0 });
+    ctrl.rings[1].slots.del(old_cqe.taskIdx());
+    old.onFlushDone(.{ .ok = 1024 });
     const rest = composite.noteFlush(old);
     try testing.expectEqual(@as(usize, 2), rest.count);
     try testing.expectEqual(@as(u64, 2048), rest.last_end.?);
     try testing.expectEqual(@as(usize, 0), composite.pending.items.len);
     try testing.expect(composite.quiet());
+}
+
+test "the composite checks each side's ring resources before writing" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = try file.testConfig(dir, 1, 1, .{ .slots = 2 });
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+    try ctrl.initRing(1, 1);
+    defer ctrl.rings[1].deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer file.dropTestLogger(&ctrl, logger);
+
+    const old = try openPairWriter(&ctrl, 0, 0, 0x100);
+    const k = try ctrl.snapshot_slots.acquire();
+    const new = try adoptWindowWriter(&ctrl, 0, 0, k, 0x101, 0x100);
+    defer {
+        std.debug.assert(new.isQuiet());
+        ctrl.closeWalWrite(null, new);
+        ctrl.snapshot_slots.release(k);
+    }
+
+    const host = file.testHost(&ctrl, 1, logger, &.{});
+    var composite = file.CompositeWriter{
+        .new = new,
+        .old = old,
+        .allocator = testing.allocator,
+    };
+    defer composite.pending.deinit(testing.allocator);
+
+    // 1006 op bytes frame to exactly one 1 KiB buffer on both sides.
+    var op: [1006]u8 = undefined;
+    @memset(&op, 0x55);
+
+    // A full stream window refuses the new side with RingFull before writing.
+    while (host.ring.sqstream.pushAccept(-1, 0, .{}) != null) {}
+    try testing.expect(!host.ring.sqstream.hasRoom());
+    try testing.expectError(error.RingFull, composite.write(host, 0x101, &op));
+    try testing.expectEqual(file.CompositeWriter.Side.new, composite.failed_side.?);
+    try testing.expectEqual(@as(u128, 0x100), new.head);
+    try testing.expectEqual(@as(u128, 0x100), old.head);
+    try testing.expectEqual(@as(usize, 0), composite.pending.items.len);
+    try testing.expect(new.isQuiet() and old.isQuiet());
+    host.ring.sqstream.tail = host.ring.sqstream.head;
+
+    // A full slot table refuses the new side with NoFreeSlots, nothing written.
+    const cap: usize = @intCast(host.ring.slots.capacity);
+    const taken = try testing.allocator.alloc(u64, cap);
+    defer testing.allocator.free(taken);
+    for (taken) |*slot| slot.* = try host.ring.slots.add(.idle);
+    try testing.expectError(error.NoFreeSlots, composite.write(host, 0x101, &op));
+    try testing.expectEqual(file.CompositeWriter.Side.new, composite.failed_side.?);
+    try testing.expectEqual(@as(u128, 0x100), new.head);
+    try testing.expectEqual(@as(u128, 0x100), old.head);
+    try testing.expectEqual(@as(usize, 0), composite.pending.items.len);
+
+    // One free slot lets the new side write and pump its flush, then the old
+    // side refuses: the event is not queued and the side reports `.old`.
+    const freed = taken[cap - 1];
+    host.ring.slots.del(freed);
+    try testing.expectError(error.NoFreeSlots, composite.write(host, 0x101, &op));
+    try testing.expectEqual(file.CompositeWriter.Side.old, composite.failed_side.?);
+    try testing.expectEqual(@as(u128, 0x101), new.head);
+    try testing.expectEqual(@as(u128, 0x100), old.head);
+    try testing.expectEqual(@as(usize, 0), composite.pending.items.len);
+    try testing.expect(new.flush_in_flight);
+    try testing.expect(old.isQuiet());
+    try testing.expectEqual(new, host.ring.slots.get(freed).?.wal_flush.writer);
+
+    // Release the placeholders; the new side's flush completes and retires.
+    for (taken[0 .. cap - 1]) |slot| host.ring.slots.del(slot);
+    file.flushWriterOnRing(host.ring, new);
+    try testing.expect(new.isQuiet());
+    try testing.expectEqual(@as(u64, 1), new.flushed_upto);
+    try testing.expectEqual(@as(u64, 0), host.ring.slots.used);
+    try testing.expect(new.isQuiet() and old.isQuiet());
+}
+
+test "pumpWalFlush parks on a full table and flushWriterOnRing recovers" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = try file.testConfig(dir, 1, 1, .{ .slots = 2 });
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+    try ctrl.initRing(1, 1);
+    defer ctrl.rings[1].deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer file.dropTestLogger(&ctrl, logger);
+
+    const writer = try openPairWriter(&ctrl, 0, 0, 0x100);
+    const host = file.testHost(&ctrl, 1, logger, &.{});
+
+    // One 1006-byte op fills exactly one 1 KiB buffer.
+    var op: [1006]u8 = undefined;
+    @memset(&op, 0x66);
+    try writer.write(0x101, 0x100, &op);
+
+    const cap: usize = @intCast(host.ring.slots.capacity);
+    const taken = try testing.allocator.alloc(u64, cap);
+    defer testing.allocator.free(taken);
+    for (taken) |*slot| slot.* = try host.ring.slots.add(.idle);
+
+    file.pumpWalFlush(host, writer);
+    try testing.expect(writer.flush_pending);
+    try testing.expect(!writer.flush_in_flight);
+    try testing.expectEqual(@as(u64, @intCast(cap)), host.ring.slots.used);
+
+    // Room again: the synchronous runner submits the parked run and retires it.
+    for (taken) |slot| host.ring.slots.del(slot);
+    file.flushWriterOnRing(host.ring, writer);
+    try testing.expect(writer.isQuiet());
+    try testing.expectEqual(@as(u64, 1), writer.flushed_upto);
+    try testing.expectEqual(@as(u64, 0), host.ring.slots.used);
+
+    std.debug.assert(writer.isQuiet());
+    ctrl.closeWalWrite(0, writer);
 }
 
 test "unwind B reverts to the old writer, closes the new one and dispatches cleanup" {
@@ -1018,7 +1201,7 @@ test "an old-side flush fault freezes the front and a new-side fault stops it" {
     var st: file.State = .{};
     st.window = .{ .new = new, .old = old, .allocator = ctrl.allocator };
     defer {
-        file.dropWindow(&ctrl, &st);
+        file.dropWindow(host, &st);
         ctrl.snapshot_slots.release(k);
     }
 
@@ -1107,7 +1290,7 @@ test "the gate stays closed after revival" {
     var st: file.State = .{};
     st.window = .{ .new = new, .old = old, .allocator = ctrl.allocator };
     defer {
-        file.dropWindow(&ctrl, &st);
+        file.dropWindow(host, &st);
         ctrl.snapshot_slots.release(k);
     }
 
@@ -1151,7 +1334,6 @@ test "the window's old side hitting capacity freezes the front" {
     // Fill the old pair up to its one-free-buffer floor: held completions keep
     // the ring the file's.
     const old = try openPairWriter(&ctrl, 0, 0, 0x100);
-    file.HoldFlush.install(old);
     var op: [1006]u8 = undefined;
     @memset(&op, 0x33);
     var pair_state: u128 = 0x100;
@@ -1171,14 +1353,15 @@ test "the window's old side hitting capacity freezes the front" {
     var st: file.State = .{};
     st.window = .{ .new = new, .old = old, .allocator = ctrl.allocator };
     defer {
-        file.dropWindow(&ctrl, &st);
+        file.dropWindow(host, &st);
         ctrl.snapshot_slots.release(k);
     }
 
-    try testing.expectError(error.WalFull, st.window.?.write(pair_state + 1, &op));
+    try testing.expectError(error.WalFull, st.window.?.write(host, pair_state + 1, &op));
     try testing.expectEqual(file.CompositeWriter.Side.old, st.window.?.failed_side.?);
     try testing.expectEqual(pair_state + 1, st.window.?.new.head);
     try testing.expectEqual(pair_state, st.window.?.old.head);
+    file.flushWriterOnRing(&ctrl.rings[1], new);
 
     st.onWriteError(host, error.WalFull);
     try testing.expectEqual(file.Serve.frozen, st.serve);

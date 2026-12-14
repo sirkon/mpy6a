@@ -11,9 +11,11 @@ const resources = @import("resources.zig");
 const state = @import("state.zig");
 const config = @import("config.zig");
 const wal = @import("wal.zig");
+const res_handle = @import("resources_handle.zig");
 
 const file = @import("consensus_driver.zig");
 const Envelope = cluster_transport.CommitEnvelope;
+const posix = std.posix;
 const testing = std.testing;
 
 /// Pulls every test in this file into the binary that compiles the file
@@ -35,6 +37,44 @@ pub fn createWalFile(ctrl: *resources.Controller, host: u8, index: u16, tag: u12
     const errno = std.os.linux.errno(fd_raw);
     if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
     _ = std.os.linux.close(@intCast(fd_raw));
+}
+
+const ReplaySink = struct {
+    ctrl: *resources.Controller,
+    st: *state.IndexState,
+    applied: usize = 0,
+
+    fn record(self: *ReplaySink, state_idx: u128, body: []const u8) anyerror!void {
+        var r = binary.Reader.init(body);
+        const decoded = try file.decodeLogBody(&r, &.{});
+        switch (decoded.op) {
+            .delay => |delay_record| {
+                if (state_idx > self.st.state) self.st.state = state_idx;
+                _ = try self.st.replay_queue.delayHead(delay_record.retry_time);
+            },
+            else => _ = try file.applyDecoded(self.ctrl, self.st, state_idx, decoded.op),
+        }
+        self.applied += 1;
+    }
+};
+
+fn driveReplaySync(reader: *wal.WalReadFile, process: *wal.FileReadProcess, replay: *ReplaySink) !void {
+    var pending = try process.advance();
+    while (!process.done) {
+        if (pending) |request| {
+            const at: posix.off_t = @intCast(request.offset);
+            const res = std.os.linux.pread(reader.fd, request.dst.ptr, request.dst.len, at);
+            const errno = std.os.linux.errno(res);
+            if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
+            process.consume(res);
+            pending = null;
+        }
+        while (try process.nextRecord()) |record| {
+            try replay.record(record.state_idx, record.op);
+        }
+        if (process.done) break;
+        pending = try process.advance();
+    }
 }
 
 test "log body roundtrips every op kind" {
@@ -213,6 +253,38 @@ test "a refused op can be retried in the same session" {
     try testing.expect(after.data.data.len > payload_len);
 }
 
+/// Drains a writer's flush batches into its own file synchronously.
+fn flushSyncToFile(writer: *wal.WalWriteFile) void {
+    while (writer.nextFlush()) |op| {
+        var done: usize = 0;
+        while (done < op.data.len) {
+            const at: std.posix.off_t = @intCast(op.offset + done);
+            const res = std.os.linux.pwrite(
+                res_handle.borrow(&writer.fd),
+                op.data[done..].ptr,
+                op.data.len - done,
+                at,
+            );
+            const errno = std.os.linux.errno(res);
+            if (errno != .SUCCESS) {
+                writer.onFlushDone(.{ .err = errno });
+                return;
+            }
+            if (res == 0) {
+                writer.onFlushDone(.{ .err = .IO });
+                return;
+            }
+            done += res;
+        }
+        writer.onFlushDone(.{ .ok = op.data.len });
+    }
+}
+
+fn writeSyncToFile(writer: *wal.WalWriteFile, state_idx: u128, floor: u128, op: []u8) !void {
+    try writer.write(state_idx, floor, op);
+    flushSyncToFile(writer);
+}
+
 test "dev create append overwrite close repeat matches a WAL replay" {
     var fixture: file.Fixture = undefined;
     try fixture.init();
@@ -224,7 +296,6 @@ test "dev create append overwrite close repeat matches a WAL replay" {
     try createWalFile(&fixture.ctrl, 0, 0, 0);
     const writer = try fixture.ctrl.walOpenWrite(0, 0, 0);
     try testing.expectEqual(writer, try fixture.ctrl.walWriterFor(0, 0));
-    writer.attachStream(&fixture.ctrl.rings[0].sqstream, &fixture.ctrl.rings[0].slots);
 
     const ops = [_]file.LogOp{
         .{ .create = .{ .compensator = "marker", .payload = "hello" } },
@@ -240,7 +311,7 @@ test "dev create append overwrite close repeat matches a WAL replay" {
     for (ops) |op| {
         const seq = try fixture.logic.onMutation(0, op);
         const plan = seq.items[0];
-        try writer.write(plan.slice, plan.floor, plan.body);
+        try writeSyncToFile(writer, plan.slice, plan.floor, plan.body);
         try testing.expectEqual(plan.slice, writer.head);
         stream_len += wal.framedLen(plan.body.len);
         fixture.logic.commitMutation(seq.slice(), 0);
@@ -264,7 +335,7 @@ test "dev create append overwrite close repeat matches a WAL replay" {
     const last = try fixture.logic.onMutation(0, .{
         .create = .{ .compensator = "marker", .payload = pad_storage[0..chosen.?] },
     });
-    try writer.write(last.items[0].slice, last.items[0].floor, last.items[0].body);
+    try writeSyncToFile(writer, last.items[0].slice, last.items[0].floor, last.items[0].body);
     fixture.logic.commitMutation(last.slice(), 0);
     applied += 1;
 
@@ -274,20 +345,13 @@ test "dev create append overwrite close repeat matches a WAL replay" {
     try fixture.ctrl.initIndexState(&fresh);
     defer fixture.ctrl.deinitIndexState(&fresh);
 
-    var replay = file.ReplaySink{ .ctrl = &fixture.ctrl, .st = &fresh };
+    var replay = ReplaySink{ .ctrl = &fixture.ctrl, .st = &fresh };
     {
         const reader = try fixture.ctrl.walOpenRead(0, 0, 0);
         defer fixture.ctrl.walCloseRead(reader);
-        const process = try reader.beginRead(
-            testing.allocator,
-            .read_all,
-            .{ .ctx = &replay, .apply = file.ReplaySink.apply },
-        );
+        const process = try reader.beginRead(testing.allocator, .read_all);
         defer reader.endRead(testing.allocator, process);
-        try process.drive(.{
-            .stream = &fixture.ctrl.rings[0].sqstream,
-            .slots = &fixture.ctrl.rings[0].slots,
-        });
+        try driveReplaySync(reader, process, &replay);
         try testing.expect(process.done);
     }
 
@@ -1138,8 +1202,12 @@ test "compensation mints the new id at apply, not at proposal" {
     try testing.expectEqual(@as(usize, 0), fixture.set.sessions.count());
     try testing.expectEqual(@as(usize, 1), fixture.set.replay_queue.count());
 
-    var pool = file.PoolView{ .suitable = true };
-    const seq = (try fixture.logic.onWheelTicker(0, pool.view())).?;
+    const head = file.DueHead{
+        .compensator_id = 1,
+        .session_id = original_id,
+        .now_ns = resources.nowRealtimeNs(),
+    };
+    const seq = (try fixture.logic.onWheelTicker(0, head, .suitable)).?;
     const plan = seq.items[seq.len - 1];
     try testing.expectEqual(state.LogOpTag.compensate, plan.kind);
     try testing.expectEqual(@as(usize, 1), fixture.set.replay_queue.count());
@@ -1161,16 +1229,21 @@ test "compensation resumes on the wheel ticker" {
         .create = .{ .compensator = "marker", .payload = "hello" },
     });
     fixture.logic.commitMutation(created.slice(), 0);
+    const original_id = fixture.set.state;
     const queued = try fixture.logic.onMutation(0, .{
-        .repeat = .{ .session_id = fixture.set.state, .retry_time = 0 },
+        .repeat = .{ .session_id = original_id, .retry_time = 0 },
     });
     fixture.logic.commitMutation(queued.slice(), 0);
 
     // A full ring defers the proposal; the queue keeps the blob.
     const log = &fixture.logic.logs[0];
-    var pool = file.PoolView{ .suitable = true };
+    const head = file.DueHead{
+        .compensator_id = 1,
+        .session_id = original_id,
+        .now_ns = resources.nowRealtimeNs(),
+    };
     while (log.canAccept()) _ = log.pushSlot();
-    try testing.expectError(error.Backpressured, fixture.logic.onWheelTicker(0, pool.view()));
+    try testing.expectError(error.Backpressured, fixture.logic.onWheelTicker(0, head, .suitable));
     try testing.expectEqual(@as(usize, 1), fixture.set.replay_queue.count());
 
     while (log.status.len() > 0) {
@@ -1179,13 +1252,13 @@ test "compensation resumes on the wheel ticker" {
     }
     try testing.expect(log.canAccept());
 
-    const seq = (try fixture.logic.onWheelTicker(0, pool.view())).?;
+    const seq = (try fixture.logic.onWheelTicker(0, head, .suitable)).?;
     const plan = seq.items[seq.len - 1];
     try testing.expectEqual(state.LogOpTag.compensate, plan.kind);
     try testing.expectEqual(@as(usize, 1), fixture.set.replay_queue.count());
 }
 
-test "the ticker asks for an address before it compensates" {
+test "a free address delays the head by the compensator interval" {
     var fixture: file.Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -1193,25 +1266,18 @@ test "the ticker asks for an address before it compensates" {
     const id = try file.devCreate(&fixture, "x");
     try file.devApply(&fixture, .{ .park = .{ .session_id = id, .retry_time = 1, .bump = false } });
 
-    var pool = file.PoolView{ .suitable = false, .free = 2 };
-    const before = resources.nowRealtimeNs();
-    const seq = (try fixture.logic.onWheelTicker(0, pool.view())).?;
-    const after = resources.nowRealtimeNs();
+    const now = resources.nowRealtimeNs();
+    const head = file.DueHead{ .compensator_id = 1, .session_id = id, .now_ns = now };
+    const seq = (try fixture.logic.onWheelTicker(0, head, .{ .free_addr = 2 })).?;
 
-    // No connection yet: the head is delayed and the front is asked for the
-    // one free address of the name.
     try testing.expectEqual(@as(u8, 1), seq.len);
     try testing.expectEqual(state.LogOpTag.delay, seq.items[0].kind);
-    try testing.expectEqual(@as(usize, 1), pool.request_count);
-    try testing.expectEqual(@as(u16, 1), pool.requested_id);
-    try testing.expectEqual(@as(u8, 2), pool.requests[0]);
 
     fixture.logic.commitMutation(seq.slice(), 0);
 
     const due = (try fixture.set.replay_queue.peekRetryTime()).?;
     const delay: u64 = @intCast(fixture.ctrl.cfg.compensator_delay.value());
-    try testing.expect(due >= before + delay);
-    try testing.expect(due <= after + delay);
+    try testing.expectEqual(now + delay, due);
 }
 
 test "the ticker parks the head when the name has no free address" {
@@ -1222,21 +1288,18 @@ test "the ticker parks the head when the name has no free address" {
     const id = try file.devCreate(&fixture, "x");
     try file.devApply(&fixture, .{ .park = .{ .session_id = id, .retry_time = 1, .bump = false } });
 
-    var pool = file.PoolView{ .suitable = false, .free = null };
-    const before = resources.nowRealtimeNs();
-    const seq = (try fixture.logic.onWheelTicker(0, pool.view())).?;
-    const after = resources.nowRealtimeNs();
+    const now = resources.nowRealtimeNs();
+    const head = file.DueHead{ .compensator_id = 1, .session_id = id, .now_ns = now };
+    const seq = (try fixture.logic.onWheelTicker(0, head, .unavailable)).?;
 
     try testing.expectEqual(@as(u8, 1), seq.len);
     try testing.expectEqual(state.LogOpTag.delay, seq.items[0].kind);
-    try testing.expectEqual(@as(usize, 0), pool.request_count);
 
     fixture.logic.commitMutation(seq.slice(), 0);
 
     const due = (try fixture.set.replay_queue.peekRetryTime()).?;
     const delay: u64 = @intCast(fixture.ctrl.cfg.compensation_delay.value());
-    try testing.expect(due >= before + delay);
-    try testing.expect(due <= after + delay);
+    try testing.expectEqual(now + delay, due);
 }
 
 test "backpressure leaves the queue and the head untouched and asks for nothing" {
@@ -1252,14 +1315,16 @@ test "backpressure leaves the queue and the head untouched and asks for nothing"
     const log = &fixture.logic.logs[0];
     while (log.canAccept()) _ = log.pushSlot();
 
-    var pool = file.PoolView{ .suitable = false, .free = 0 };
-    try testing.expectError(error.Backpressured, fixture.logic.onWheelTicker(0, pool.view()));
+    const head = file.DueHead{
+        .compensator_id = 1,
+        .session_id = id,
+        .now_ns = resources.nowRealtimeNs(),
+    };
+    try testing.expectError(error.Backpressured, fixture.logic.onWheelTicker(0, head, .{ .free_addr = 0 }));
 
     try testing.expectEqual(@as(usize, 1), fixture.set.replay_queue.count());
     try testing.expectEqual(@as(?u64, 1), try fixture.set.replay_queue.peekRetryTime());
     try testing.expectEqualSlices(u8, before, (try fixture.set.replay_queue.peek()).?);
-    // A dial request without a delayed head would only multiply duplicates.
-    try testing.expectEqual(@as(usize, 0), pool.request_count);
 }
 
 test "the ticker plans at most one record per pass" {
@@ -1273,8 +1338,12 @@ test "the ticker plans at most one record per pass" {
     try file.devApply(&fixture, .{ .park = .{ .session_id = second, .retry_time = 1, .bump = false } });
     try testing.expectEqual(@as(usize, 2), fixture.set.replay_queue.count());
 
-    var pool = file.PoolView{ .suitable = true };
-    const seq = (try fixture.logic.onWheelTicker(0, pool.view())).?;
+    const head = file.DueHead{
+        .compensator_id = 1,
+        .session_id = first,
+        .now_ns = resources.nowRealtimeNs(),
+    };
+    const seq = (try fixture.logic.onWheelTicker(0, head, .suitable)).?;
     try testing.expectEqual(@as(u8, 1), seq.len);
     try testing.expectEqual(state.LogOpTag.compensate, seq.items[0].kind);
 }
@@ -1288,14 +1357,18 @@ test "a second pass before the record applies plans nothing" {
     try fixture.apply(0, .{ .park = .{ .session_id = 1, .retry_time = 1, .bump = false } }, 3);
     try testing.expectEqual(@as(usize, 1), fixture.sets[0].replay_queue.count());
 
-    var pool = file.PoolView{ .suitable = true };
-    const seq = (try fixture.logic.onWheelTicker(0, pool.view())).?;
+    const head = file.DueHead{
+        .compensator_id = 1,
+        .session_id = 1,
+        .now_ns = resources.nowRealtimeNs(),
+    };
+    const seq = (try fixture.logic.onWheelTicker(0, head, .suitable)).?;
     try testing.expectEqual(state.LogOpTag.compensate, seq.items[0].kind);
 
     // One link took the delivery task, so the record is on the log and its
-    // verdict is still open: the next pass must not plan another one.
+    // verdict is still open: the guard blocks another plan.
     fixture.logic.commitMutation(seq.slice(), 1);
-    try testing.expect((try fixture.logic.onWheelTicker(0, pool.view())) == null);
+    try testing.expect(fixture.logic.tickerGuarded(0, 1));
     try testing.expectEqual(@as(usize, 1), fixture.sets[0].replay_queue.count());
 }
 
@@ -1307,8 +1380,12 @@ test "a decided record lets the ticker plan again" {
     try file.seedSessions(&fixture, 0, 1);
     try fixture.apply(0, .{ .park = .{ .session_id = 1, .retry_time = 1, .bump = false } }, 3);
 
-    var pool = file.PoolView{ .suitable = true };
-    const seq = (try fixture.logic.onWheelTicker(0, pool.view())).?;
+    const head = file.DueHead{
+        .compensator_id = 1,
+        .session_id = 1,
+        .now_ns = resources.nowRealtimeNs(),
+    };
+    const seq = (try fixture.logic.onWheelTicker(0, head, .suitable)).?;
     const position = seq.items[0].position;
     fixture.logic.commitMutation(seq.slice(), 1);
 
@@ -1322,7 +1399,7 @@ test "a decided record lets the ticker plan again" {
 
     try testing.expect(!fixture.logic.tickerGuarded(0, 1));
     try testing.expectEqual(@as(usize, 1), fixture.sets[0].replay_queue.count());
-    const again = (try fixture.logic.onWheelTicker(0, pool.view())).?;
+    const again = (try fixture.logic.onWheelTicker(0, head, .suitable)).?;
     try testing.expectEqual(state.LogOpTag.compensate, again.items[again.len - 1].kind);
 }
 
@@ -1334,8 +1411,12 @@ test "an applied delay wakes the ticker without waiting for the tick" {
     try file.seedSessions(&fixture, 0, 1);
     try fixture.apply(0, .{ .park = .{ .session_id = 1, .retry_time = 1, .bump = false } }, 3);
 
-    var pool = file.PoolView{ .suitable = false, .free = null };
-    const seq = (try fixture.logic.onWheelTicker(0, pool.view())).?;
+    const head = file.DueHead{
+        .compensator_id = 1,
+        .session_id = 1,
+        .now_ns = resources.nowRealtimeNs(),
+    };
+    const seq = (try fixture.logic.onWheelTicker(0, head, .unavailable)).?;
     const position = seq.items[0].position;
     try testing.expectEqual(state.LogOpTag.delay, seq.items[0].kind);
     fixture.logic.commitMutation(seq.slice(), 1);
@@ -1346,11 +1427,9 @@ test "an applied delay wakes the ticker without waiting for the tick" {
     try fixture.place(0, .nop, seq.items[0].slice + 1, .committed);
     _ = try fixture.logic.onBatchEnd(0);
 
-    // The applied record released the guard and moved the head's due time, so
-    // the very next pass sees the new time instead of the old one.
+    // The applied record released the guard and moved the head's due time.
     try testing.expect(!fixture.logic.tickerGuarded(0, 1));
     try testing.expect((try fixture.sets[0].replay_queue.peekRetryTime()).? > resources.nowRealtimeNs());
-    try testing.expect((try fixture.logic.onWheelTicker(0, pool.view())) == null);
 }
 
 test "a head without a known compensator is closed" {
@@ -1371,8 +1450,12 @@ test "a head without a known compensator is closed" {
     defer testing.allocator.free(blob);
     try fixture.set.replay_queue.push(blob);
 
-    var pool = file.PoolView{ .suitable = true };
-    const seq = (try fixture.logic.onWheelTicker(0, pool.view())).?;
+    const head = file.DueHead{
+        .compensator_id = 0,
+        .session_id = 77,
+        .now_ns = resources.nowRealtimeNs(),
+    };
+    const seq = (try fixture.logic.onWheelTicker(0, head, .suitable)).?;
     const plan = seq.items[seq.len - 1];
     try testing.expectEqual(state.LogOpTag.close, plan.kind);
 
@@ -1385,6 +1468,23 @@ test "a head without a known compensator is closed" {
 
     fixture.logic.commitMutation(seq.slice(), 0);
     try testing.expectEqual(@as(usize, 0), fixture.set.replay_queue.count());
+}
+
+test "a missing compensator closes whatever the connection state" {
+    const conns = [_]file.WheelConn{ .suitable, .{ .free_addr = 4 }, .unavailable };
+    for (conns) |conn| {
+        var fixture: file.Fixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+
+        const head = file.DueHead{
+            .compensator_id = 0,
+            .session_id = 77,
+            .now_ns = resources.nowRealtimeNs(),
+        };
+        const seq = (try fixture.logic.onWheelTicker(0, head, conn)).?;
+        try testing.expectEqual(state.LogOpTag.close, seq.items[0].kind);
+    }
 }
 
 test "repeat parks with the record's due time, not with now" {

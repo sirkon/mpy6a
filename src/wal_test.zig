@@ -6,11 +6,9 @@
 const std = @import("std");
 const blog = @import("blog");
 const binary = @import("binary.zig");
-const zigring = @import("zigring");
 const config = @import("config.zig");
 const resources = @import("resources.zig");
 const res_handle = @import("resources_handle.zig");
-const slots = @import("slots.zig");
 const barrier = @import("barrier.zig");
 
 const file = @import("wal.zig");
@@ -241,7 +239,6 @@ pub const Synth = struct {
         else
             try Pair.acquire(buffers, lba, tag);
         self.pair.writer.fd = res_handle.adopt(self.fd);
-        self.pair.writer.sink = .{ .ctx = self, .room = room, .submit = submit };
     }
 
     pub fn deinit(self: *Synth) void {
@@ -265,13 +262,8 @@ pub const Synth = struct {
         return createFile(scratch_path);
     }
 
-    fn room(ctx: ?*anyopaque, writer: *file.WalWriteFile) file.WalError!void {
-        _ = ctx;
-        _ = writer;
-    }
-
-    /// Writes the completed run at its own offset and completes the flush, so
-    /// the file sees exactly the bytes a live flush would have written.
+    /// Writes one flush run at its own offset and completes it, so the file
+    /// sees exactly the bytes a live flush would have written.
     ///
     /// The descriptor is direct: the write takes the slice as it lies. That
     /// works because the run starts on an LBA multiple of the area's granule
@@ -282,19 +274,21 @@ pub const Synth = struct {
     /// A run reaching a held ordinal is neither written nor completed at all:
     /// the hold means "these buffers are still only in the battery", and the
     /// kernel cannot cut one submission into two writes.
-    fn submit(ctx: ?*anyopaque, writer: *file.WalWriteFile, ordinal: u64, count: u32) void {
-        const self: *Synth = @ptrCast(@alignCast(ctx.?));
-        if (ordinal + count > self.hold_from) return;
-        const data = writer.runData(ordinal, count);
-        const at: posix.off_t = @intCast(ordinal * @as(u64, writer.lba));
-        const res = std.os.linux.pwrite(self.fd, data.ptr, data.len, at);
-        std.debug.assert(std.os.linux.errno(res) == .SUCCESS);
-        writer.flushComplete(count);
+    fn pumpFlush(self: *Synth) void {
+        while (self.pair.writer.nextFlush()) |op| {
+            const count: u32 = @intCast(op.data.len / self.pair.writer.lba);
+            if (op.ordinal + count > self.hold_from) return;
+            const at: posix.off_t = @intCast(op.offset);
+            const res = std.os.linux.pwrite(self.fd, op.data.ptr, op.data.len, at);
+            std.debug.assert(std.os.linux.errno(res) == .SUCCESS);
+            self.pair.writer.onFlushDone(.{ .ok = @intCast(res) });
+        }
     }
 
     /// Appends one record, chaining from the writer's own head.
     pub fn write(self: *Synth, state: u128, op: []u8) !void {
         try self.pair.writer.write(state, self.pair.writer.head, op);
+        self.pumpFlush();
     }
 
     /// The read side over the file: `O_DIRECT`, the way a live leaf is read. A
@@ -310,6 +304,45 @@ pub const Synth = struct {
         const errno = std.os.linux.errno(fd_raw);
         if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
         return file.WalReadFile.init(@intCast(fd_raw), self.pair.wal_cfg, area, 0, 0, self.pair.writer.tag);
+    }
+};
+
+/// Drives a writer's flush state machine by hand: `hold` leaves a submitted
+/// run in flight for the test to complete, while a synchronous harness retires
+/// every run inside `pump`.
+const FlushHarness = struct {
+    writer: *file.WalWriteFile,
+    submits: usize = 0,
+    retired: usize = 0,
+    last_ordinal: u64 = 0,
+    last_count: u32 = 0,
+    hold: bool = true,
+
+    fn init(writer: *file.WalWriteFile, hold: bool) FlushHarness {
+        return .{ .writer = writer, .hold = hold };
+    }
+
+    fn pump(self: *FlushHarness) void {
+        while (true) {
+            const op = self.writer.nextFlush() orelse return;
+            const count: u32 = @intCast(op.data.len / self.writer.lba);
+            self.submits += 1;
+            self.last_ordinal = op.ordinal;
+            self.last_count = count;
+            if (self.hold) return;
+            self.complete();
+        }
+    }
+
+    fn complete(self: *FlushHarness) void {
+        const count = self.writer.inflight_count;
+        self.writer.onFlushDone(.{ .ok = @as(u64, count) * self.writer.lba });
+        self.retired += count;
+    }
+
+    fn write(self: *FlushHarness, new_state: u128, floor: u128, data: []u8) !void {
+        try self.writer.write(new_state, floor, data);
+        self.pump();
     }
 };
 
@@ -880,17 +913,16 @@ test "a record lands in the current buffer and commits last" {
     var pair = try Pair.acquire(4, 512, 0x100);
     defer pair.release();
 
-    file.TestSink.reset(true);
-    file.TestSink.install(&pair.writer);
-    file.PublishLog.reset();
-    file.PublishLog.install(&pair.writer);
+    var harness = FlushHarness.init(&pair.writer, true);
+    var log = file.PublishLog{};
+    pair.writer.publish_log = &log;
 
     const data = try file.payload(testing.allocator, 5, 1);
     defer testing.allocator.free(data);
     const framed = try file.encodeRecord(testing.allocator, 0x101, data);
     defer testing.allocator.free(framed);
 
-    try pair.writer.write(0x101, 0x100, data);
+    try harness.write(0x101, 0x100, data);
     try testing.expectEqual(@as(u128, 0x101), pair.writer.head);
 
     // The op-start buffer's control line is the commit: the record's length,
@@ -905,23 +937,22 @@ test "a record lands in the current buffer and commits last" {
     try testing.expectEqualSlices(u8, framed, pair.writer.bufferData(0)[0..framed.len]);
 
     // Nothing else was published, and that publish was the last one.
-    try testing.expectEqual(@as(usize, 1), file.PublishLog.len);
-    try testing.expectEqual(@as(u64, 0), file.PublishLog.entries[0].seq);
-    try testing.expectEqual(@as(u32, @intCast(framed.len)), file.PublishLog.entries[0].data_len);
+    try testing.expectEqual(@as(usize, 1), log.len);
+    try testing.expectEqual(@as(u64, 0), log.entries[0].seq);
+    try testing.expectEqual(@as(u32, @intCast(framed.len)), log.entries[0].data_len);
 }
 
 test "trackedExtent counts the buffered tail" {
     var pair = try Pair.acquire(8, 512, 0x100);
     defer pair.release();
 
-    file.TestSink.reset(false);
-    file.TestSink.install(&pair.writer);
+    var harness = FlushHarness.init(&pair.writer, false);
 
     try testing.expectEqual(@as(u64, 0), pair.writer.trackedExtent());
 
     const small = try file.payload(testing.allocator, 5, 1);
     defer testing.allocator.free(small);
-    try pair.writer.write(0x101, 0x100, small);
+    try harness.write(0x101, 0x100, small);
     try testing.expectEqual(
         @as(u64, @intCast(file.framedLen(small.len))),
         pair.writer.trackedExtent(),
@@ -930,7 +961,7 @@ test "trackedExtent counts the buffered tail" {
     // A record spanning into the next buffer moves the extent with it.
     const big = try file.payload(testing.allocator, 700, 2);
     defer testing.allocator.free(big);
-    try pair.writer.write(0x102, 0x101, big);
+    try harness.write(0x102, 0x101, big);
     try testing.expectEqual(
         pair.writer.current * pair.writer.lba + pair.writer.cursor,
         pair.writer.trackedExtent(),
@@ -945,10 +976,9 @@ test "a record spanning buffers publishes the successors first" {
     var pair = try Pair.acquire(4, 512, 0x10);
     defer pair.release();
 
-    file.TestSink.reset(true);
-    file.TestSink.install(&pair.writer);
-    file.PublishLog.reset();
-    file.PublishLog.install(&pair.writer);
+    var harness = FlushHarness.init(&pair.writer, true);
+    var log = file.PublishLog{};
+    pair.writer.publish_log = &log;
 
     const data = try file.payload(testing.allocator, 700, 3);
     defer testing.allocator.free(data);
@@ -958,7 +988,7 @@ test "a record spanning buffers publishes the successors first" {
     // fills the first buffer and leaves 206 bytes in the second.
     try testing.expectEqual(@as(usize, 718), framed.len);
 
-    try pair.writer.write(0x11, 0x10, data);
+    try harness.write(0x11, 0x10, data);
 
     // The predecessor is a whole buffer holding no record end, so it carries
     // the state the write started from.
@@ -979,30 +1009,29 @@ test "a record spanning buffers publishes the successors first" {
 
     // The successor's terminator was persisted before its own bytes were
     // committed, and the op-start buffer's commit came last.
-    try testing.expectEqual(@as(usize, 3), file.PublishLog.len);
-    try testing.expectEqual(@as(u64, 1), file.PublishLog.entries[0].seq);
-    try testing.expectEqual(@as(u32, 0), file.PublishLog.entries[0].data_len);
-    try testing.expectEqual(blog.crc32c.hardwareCrc32C(framed[0..512]), file.PublishLog.entries[0].crc);
-    try testing.expectEqual(@as(u64, 1), file.PublishLog.entries[1].seq);
-    try testing.expectEqual(@as(u32, 206), file.PublishLog.entries[1].data_len);
-    try testing.expectEqual(@as(u64, 0), file.PublishLog.entries[2].seq);
-    try testing.expectEqual(@as(u32, 512), file.PublishLog.entries[2].data_len);
-    try testing.expect(file.PublishLog.entries[2].filled);
+    try testing.expectEqual(@as(usize, 3), log.len);
+    try testing.expectEqual(@as(u64, 1), log.entries[0].seq);
+    try testing.expectEqual(@as(u32, 0), log.entries[0].data_len);
+    try testing.expectEqual(blog.crc32c.hardwareCrc32C(framed[0..512]), log.entries[0].crc);
+    try testing.expectEqual(@as(u64, 1), log.entries[1].seq);
+    try testing.expectEqual(@as(u32, 206), log.entries[1].data_len);
+    try testing.expectEqual(@as(u64, 0), log.entries[2].seq);
+    try testing.expectEqual(@as(u32, 512), log.entries[2].data_len);
+    try testing.expect(log.entries[2].filled);
 }
 
 test "the headers carry the head a recovery resumes from" {
     var pair = try Pair.acquire(16, 512, 0x50);
     defer pair.release();
 
-    file.TestSink.reset(true);
-    file.TestSink.install(&pair.writer);
+    var harness = FlushHarness.init(&pair.writer, true);
 
     const data = try file.payload(testing.allocator, 1800, 5);
     defer testing.allocator.free(data);
 
     var state: u128 = 0x50;
     for (0..3) |_| {
-        try pair.writer.write(state + 1, state, data);
+        try harness.write(state + 1, state, data);
         state += 1;
     }
     try testing.expectEqual(state, pair.writer.head);
@@ -1025,8 +1054,7 @@ test "a block's tail is padded and closed with its CRC" {
     var pair = try Pair.acquire(32, 65536, 0x200);
     defer pair.release();
 
-    file.TestSink.reset(true);
-    file.TestSink.install(&pair.writer);
+    var harness = FlushHarness.init(&pair.writer, true);
 
     const data = try file.payload(testing.allocator, 60000, 9);
     defer testing.allocator.free(data);
@@ -1036,7 +1064,7 @@ test "a block's tail is padded and closed with its CRC" {
     var state: u128 = 0x200;
     // Records while they still fit the open block's content remainder.
     while (file.blockRemain(pair.writer.current * 65536 + pair.writer.cursor) >= framed_len) {
-        try pair.writer.write(state + 1, state, data);
+        try harness.write(state + 1, state, data);
         state += 1;
     }
     try testing.expectEqual(@as(u128, 0x200 + 17), pair.writer.head);
@@ -1052,7 +1080,7 @@ test "a block's tail is padded and closed with its CRC" {
     // block's first buffer.
     const before_pad = try testing.allocator.dupe(u8, pair.writer.data[pad_start..][0 .. file.BLOCK - file.CRC_LEN - pad_start]);
     defer testing.allocator.free(before_pad);
-    try pair.writer.write(state + 1, state, data);
+    try harness.write(state + 1, state, data);
     state += 1;
 
     try testing.expectEqual(@as(u64, 16), pair.writer.current);
@@ -1087,19 +1115,18 @@ test "a completed flush publishes the reclaiming terminator" {
     var pair = try Pair.acquire(4, 512, 0x20);
     defer pair.release();
 
-    file.TestSink.reset(false);
-    file.TestSink.install(&pair.writer);
-    file.PublishLog.reset();
-    file.PublishLog.install(&pair.writer);
+    var harness = FlushHarness.init(&pair.writer, false);
+    var log = file.PublishLog{};
+    pair.writer.publish_log = &log;
 
     // 494 op bytes frame to exactly one buffer.
     const data = try file.payload(testing.allocator, 494, 7);
     defer testing.allocator.free(data);
     try testing.expectEqual(@as(usize, 512), file.framedLen(data.len));
 
-    try pair.writer.write(0x21, 0x20, data);
-    try testing.expectEqual(@as(usize, 1), file.TestSink.submits);
-    try testing.expectEqual(@as(u64, 0), file.TestSink.last_ordinal);
+    try harness.write(0x21, 0x20, data);
+    try testing.expectEqual(@as(usize, 1), harness.submits);
+    try testing.expectEqual(@as(u64, 0), harness.last_ordinal);
     try testing.expectEqual(@as(u64, 1), pair.writer.flushed_upto);
     try testing.expect(!pair.writer.flush_in_flight);
     try testing.expect(!pair.writer.flush_pending);
@@ -1116,10 +1143,10 @@ test "a completed flush publishes the reclaiming terminator" {
     // Fill the ring until the writer laps back onto the reclaimed slot.
     var state: u128 = 0x21;
     while (pair.writer.current < 4) : (state += 1) {
-        try pair.writer.write(state + 1, state, data);
+        try harness.write(state + 1, state, data);
     }
     // The next write lands on the ring's first slot again, at ordinal 4.
-    try pair.writer.write(state + 1, state, data);
+    try harness.write(state + 1, state, data);
     const frame = try file.encodeRecord(testing.allocator, state + 1, data);
     defer testing.allocator.free(frame);
     try testing.expectEqual(@as(u64, 5), pair.writer.current);
@@ -1127,66 +1154,78 @@ test "a completed flush publishes the reclaiming terminator" {
     try testing.expectEqualSlices(u8, frame, pair.writer.bufferData(4)[0..frame.len]);
 }
 
-test "a submission the sink cannot take yet is parked and retried" {
+test "a parked flush is retried by the next pump" {
     var pair = try Pair.acquire(4, 512, 0x60);
     defer pair.release();
 
-    file.TestSink.reset(true);
-    file.TestSink.install(&pair.writer);
+    var harness = FlushHarness.init(&pair.writer, true);
 
-    const data = try file.payload(testing.allocator, 1100, 6);
+    const data = try file.payload(testing.allocator, 494, 6);
     defer testing.allocator.free(data);
+    const tail = try file.payload(testing.allocator, 494, 7);
+    defer testing.allocator.free(tail);
 
-    // The write fills the first buffer, submits it and leaves it in flight.
-    try pair.writer.write(0x61, 0x60, data);
-    try testing.expectEqual(@as(usize, 1), file.TestSink.submits);
+    // Two records fill two buffers; the first flush stays in flight.
+    try harness.write(0x61, 0x60, data);
+    try harness.write(0x62, 0x61, tail);
+    try testing.expectEqual(@as(usize, 1), harness.submits);
     try testing.expect(pair.writer.flush_in_flight);
     try testing.expect(!pair.writer.flush_pending);
 
-    // Its completion would submit the next filled buffer, and the sink has no
-    // room for it: backpressure, not an error, so the submission parks.
-    file.TestSink.refusal = error.NoFreeSlots;
-    pair.writer.flushComplete(1);
+    // Its completion leaves the second run ready, and a full window refuses
+    // the next submission: backpressure parks it instead of losing it.
+    harness.complete();
     try testing.expectEqual(@as(u64, 1), pair.writer.flushed_upto);
     try testing.expect(!pair.writer.flush_in_flight);
+    const op = pair.writer.nextFlush().?;
+    try testing.expectEqual(@as(u64, 1), op.ordinal);
+    pair.writer.parkFlush();
     try testing.expect(pair.writer.flush_pending);
+    try testing.expect(!pair.writer.flush_in_flight);
+    try testing.expect(!pair.writer.isQuiet());
 
-    // Room again: the next write's drain retries the parked submission.
-    file.TestSink.refusal = null;
-    const small = try file.payload(testing.allocator, 10, 2);
-    defer testing.allocator.free(small);
-    try pair.writer.write(0x62, 0x61, small);
-    try testing.expectEqual(@as(usize, 2), file.TestSink.submits);
-    try testing.expectEqual(@as(u64, 1), file.TestSink.last_ordinal);
+    // Room again: the next pump retries the parked submission.
+    harness.pump();
+    try testing.expectEqual(@as(usize, 2), harness.submits);
+    try testing.expectEqual(@as(u64, 1), harness.last_ordinal);
     try testing.expect(!pair.writer.flush_pending);
     try testing.expect(pair.writer.flush_in_flight);
 }
 
-test "a refused flush pre-check leaves the writer untouched" {
+test "wouldFlush is a pure guarded predicate" {
     var pair = try Pair.acquire(4, 512, 0x30);
     defer pair.release();
 
-    file.TestSink.reset(true);
-    file.TestSink.install(&pair.writer);
-
-    // 494 op bytes frame to exactly one buffer, so this write will submit.
-    const data = try file.payload(testing.allocator, 494, 1);
-    defer testing.allocator.free(data);
+    // 494 op bytes frame to exactly one buffer, so this write fills buffer 0.
+    const big = try file.payload(testing.allocator, 494, 1);
+    defer testing.allocator.free(big);
+    const small = try file.payload(testing.allocator, 10, 2);
+    defer testing.allocator.free(small);
 
     var snapshot = try file.Snapshot.take(&pair.writer);
     defer snapshot.deinit();
 
-    file.TestSink.refusal = error.NoFreeSlots;
-    try testing.expectError(error.NoFreeSlots, pair.writer.write(0x31, 0x30, data));
+    try testing.expect(pair.writer.wouldFlush(big.len));
+    try testing.expect(!pair.writer.wouldFlush(small.len));
     try snapshot.expectUnchanged(&pair.writer);
 
-    file.TestSink.refusal = error.RingFull;
-    try testing.expectError(error.RingFull, pair.writer.write(0x31, 0x30, data));
-    try snapshot.expectUnchanged(&pair.writer);
+    pair.writer.faulted = true;
+    try testing.expect(!pair.writer.wouldFlush(big.len));
+    pair.writer.faulted = false;
 
-    file.TestSink.refusal = null;
-    try pair.writer.write(0x31, 0x30, data);
-    try testing.expectEqual(@as(u128, 0x31), pair.writer.head);
+    pair.writer.closed = true;
+    try testing.expect(!pair.writer.wouldFlush(big.len));
+    pair.writer.closed = false;
+
+    pair.writer.flush_in_flight = true;
+    try testing.expect(!pair.writer.wouldFlush(big.len));
+    pair.writer.flush_in_flight = false;
+
+    pair.writer.flush_pending = true;
+    try testing.expect(!pair.writer.wouldFlush(big.len));
+    pair.writer.flush_pending = false;
+
+    try snapshot.expectUnchanged(&pair.writer);
 }
 
 test "the cost and capacity refusals change nothing" {
@@ -1194,12 +1233,11 @@ test "the cost and capacity refusals change nothing" {
     var pair = try Pair.acquire(2, 512, 0x40);
     defer pair.release();
 
-    file.TestSink.reset(true);
-    file.TestSink.install(&pair.writer);
+    var harness = FlushHarness.init(&pair.writer, true);
 
     const filler = try file.payload(testing.allocator, 494, 2);
     defer testing.allocator.free(filler);
-    try pair.writer.write(0x41, 0x40, filler);
+    try harness.write(0x41, 0x40, filler);
 
     var snapshot = try file.Snapshot.take(&pair.writer);
     defer snapshot.deinit();
@@ -1207,19 +1245,19 @@ test "the cost and capacity refusals change nothing" {
     // The next record would take the last free buffer.
     const more = try file.payload(testing.allocator, 100, 3);
     defer testing.allocator.free(more);
-    try testing.expectError(error.WalFull, pair.writer.write(0x42, 0x41, more));
+    try testing.expectError(error.WalFull, harness.write(0x42, 0x41, more));
     try snapshot.expectUnchanged(&pair.writer);
 
     // A record that cannot fill a fresh block.
     const huge = try file.payload(testing.allocator, file.BLOCK_CONTENT, 4);
     defer testing.allocator.free(huge);
-    try testing.expectError(error.RecordTooLarge, pair.writer.write(0x42, 0x41, huge));
+    try testing.expectError(error.RecordTooLarge, harness.write(0x42, 0x41, huge));
     try snapshot.expectUnchanged(&pair.writer);
 
     // The chain guards.
-    try testing.expectError(error.WalGap, pair.writer.write(0x42, 0x40, more));
+    try testing.expectError(error.WalGap, harness.write(0x42, 0x40, more));
     try snapshot.expectUnchanged(&pair.writer);
-    try testing.expectError(error.InvalidStateIdx, pair.writer.write(0, 0x41, more));
+    try testing.expectError(error.InvalidStateIdx, harness.write(0, 0x41, more));
     try snapshot.expectUnchanged(&pair.writer);
     try testing.expectEqual(@as(u64, 0), pair.writer.flushed_upto);
 }
@@ -1228,10 +1266,9 @@ test "writes keep the chain and the terminator invariant" {
     var pair = try Pair.acquire(8, 512, 0x1000);
     defer pair.release();
 
-    file.TestSink.reset(false);
-    file.TestSink.install(&pair.writer);
-    file.PublishLog.reset();
-    file.PublishLog.install(&pair.writer);
+    var harness = FlushHarness.init(&pair.writer, false);
+    var log = file.PublishLog{};
+    pair.writer.publish_log = &log;
 
     var prng = std.Random.DefaultPrng.init(0x5EED_1234);
     const random = prng.random();
@@ -1244,10 +1281,10 @@ test "writes keep the chain and the terminator invariant" {
         for (data[0..len], 0..) |*byte, i| byte.* = @truncate(i *% 13 +% @as(usize, @intCast(state & 0xff)));
 
         const start_ordinal = pair.writer.current;
-        const published = file.PublishLog.len;
-        const retired = file.TestSink.retired;
+        const published = log.len;
+        const retired = harness.retired;
 
-        try pair.writer.write(state + 1, state, data[0..len]);
+        try harness.write(state + 1, state, data[0..len]);
         state += 1;
 
         // The record was accepted and its chain closed.
@@ -1268,9 +1305,9 @@ test "writes keep the chain and the terminator invariant" {
         // Commit-last: the write's own publishes end with the commit of the
         // buffer that was current at its start — the reclamation publishes that
         // follow every completed flush excluded, one per retired buffer.
-        const reclaimed = file.TestSink.retired - retired;
-        try testing.expect(file.PublishLog.len - reclaimed > published);
-        try testing.expectEqual(start_ordinal, file.PublishLog.entries[file.PublishLog.len - 1 - reclaimed].seq);
+        const reclaimed = harness.retired - retired;
+        try testing.expect(log.len - reclaimed > published);
+        try testing.expectEqual(start_ordinal, log.entries[log.len - 1 - reclaimed].seq);
     }
 
     // The first publish of an ordinal is its zero-terminator: a data area only
@@ -1278,12 +1315,12 @@ test "writes keep the chain and the terminator invariant" {
     // rule). Ordinal 0's terminator was published by the fixture, before this
     // log began.
     var checked: usize = 0;
-    for (file.PublishLog.entries[0..file.PublishLog.len], 0..) |entry, i| {
+    for (log.entries[0..log.len], 0..) |entry, i| {
         var j = i;
         var seen = false;
         while (j > 0) {
             j -= 1;
-            if (file.PublishLog.entries[j].seq == entry.seq) {
+            if (log.entries[j].seq == entry.seq) {
                 seen = true;
                 break;
             }
@@ -1299,15 +1336,14 @@ test "a record ending at a block's content end closes it next" {
     var pair = try Pair.acquire(32, 65536, 0x300);
     defer pair.release();
 
-    file.TestSink.reset(true);
-    file.TestSink.install(&pair.writer);
+    var harness = FlushHarness.init(&pair.writer, true);
 
     // The largest record a block holds frames to exactly `1 MiB - 4`, leaving
     // the block's last four bytes for its CRC.
     const data = try file.payload(testing.allocator, file.BLOCK_CONTENT - 16 - 3, 11);
     defer testing.allocator.free(data);
     try testing.expectEqual(file.BLOCK_CONTENT, file.framedLen(data.len));
-    try pair.writer.write(0x301, 0x300, data);
+    try harness.write(0x301, 0x300, data);
 
     try testing.expectEqual(@as(u64, 15), pair.writer.current);
     try testing.expectEqual(@as(u32, 65532), pair.writer.cursor);
@@ -1317,7 +1353,7 @@ test "a record ending at a block's content end closes it next" {
     // is left to write, in the block's last buffer.
     const small = try file.payload(testing.allocator, 8, 12);
     defer testing.allocator.free(small);
-    try pair.writer.write(0x302, 0x301, small);
+    try harness.write(0x302, 0x301, small);
 
     const stored = std.mem.readInt(u32, pair.writer.data[file.BLOCK - file.CRC_LEN ..][0..file.CRC_LEN], .little);
     const content = pair.writer.data[0 .. file.BLOCK - file.CRC_LEN];
@@ -1338,8 +1374,7 @@ test "never two flushes in flight" {
     var pair = try Pair.acquire(4, 512, 0x70);
     defer pair.release();
 
-    file.TestSink.reset(true);
-    file.TestSink.install(&pair.writer);
+    var harness = FlushHarness.init(&pair.writer, true);
 
     // 494 op bytes frame to exactly one buffer, so every write fills one.
     const data = try file.payload(testing.allocator, 494, 3);
@@ -1347,28 +1382,31 @@ test "never two flushes in flight" {
 
     var state: u128 = 0x70;
     for (0..3) |_| {
-        try pair.writer.write(state + 1, state, data);
+        try harness.write(state + 1, state, data);
         state += 1;
         // The completion is held, so the first flush stays the only one
         // submitted: the queue waits for it instead of overtaking it.
         try testing.expect(pair.writer.flush_in_flight);
         try testing.expect(!pair.writer.flush_pending);
     }
-    try testing.expectEqual(@as(usize, 1), file.TestSink.submits);
+    try testing.expectEqual(@as(usize, 1), harness.submits);
     try testing.expectEqual(@as(u64, 0), pair.writer.flushed_upto);
 
     // Every completion submits exactly the next run, and the queue ends empty
     // rather than submitting buffers that hold no flush.
-    pair.writer.flushComplete(1);
-    try testing.expectEqual(@as(usize, 2), file.TestSink.submits);
-    try testing.expectEqual(@as(u64, 1), file.TestSink.last_ordinal);
-    try testing.expectEqual(@as(u32, 2), file.TestSink.last_count);
+    harness.complete();
+    try testing.expect(!pair.writer.flush_in_flight);
+    harness.pump();
+    try testing.expectEqual(@as(usize, 2), harness.submits);
+    try testing.expectEqual(@as(u64, 1), harness.last_ordinal);
+    try testing.expectEqual(@as(u32, 2), harness.last_count);
     try testing.expect(pair.writer.flush_in_flight);
 
     // The two pending buffers went out as one run, so one completion retires
     // both of them.
-    pair.writer.flushComplete(2);
-    try testing.expectEqual(@as(usize, 2), file.TestSink.submits);
+    harness.complete();
+    harness.pump();
+    try testing.expectEqual(@as(usize, 2), harness.submits);
     try testing.expect(!pair.writer.flush_in_flight);
     try testing.expectEqual(@as(u64, 3), pair.writer.flushed_upto);
 }
@@ -1377,49 +1415,47 @@ test "a flush coalesces the consecutive filled buffers of one lap" {
     var pair = try Pair.acquire(4, 512, 0xA0);
     defer pair.release();
 
-    file.TestSink.reset(true);
-    file.TestSink.install(&pair.writer);
+    var harness = FlushHarness.init(&pair.writer, true);
 
     // A record framing to exactly two buffers fills both in one call, so the
-    // queue offers the sink one run of two instead of two flushes.
+    // writer yields one flush run of two instead of two flushes.
     const data = try file.payload(testing.allocator, 2 * 512 - 18, 5);
     defer testing.allocator.free(data);
-    try pair.writer.write(0xA1, 0xA0, data);
+    try harness.write(0xA1, 0xA0, data);
 
     try testing.expectEqual(@as(u64, 2), pair.writer.current);
-    try testing.expectEqual(@as(usize, 1), file.TestSink.submits);
-    try testing.expectEqual(@as(u64, 0), file.TestSink.last_ordinal);
-    try testing.expectEqual(@as(u32, 2), file.TestSink.last_count);
+    try testing.expectEqual(@as(usize, 1), harness.submits);
+    try testing.expectEqual(@as(u64, 0), harness.last_ordinal);
+    try testing.expectEqual(@as(u32, 2), harness.last_count);
 }
 
 test "a coalesced completion publishes one terminator per buffer, in order" {
     var pair = try Pair.acquire(4, 512, 0xA8);
     defer pair.release();
 
-    file.TestSink.reset(true);
-    file.TestSink.install(&pair.writer);
-    file.PublishLog.reset();
-    file.PublishLog.install(&pair.writer);
+    var harness = FlushHarness.init(&pair.writer, true);
+    var log = file.PublishLog{};
+    pair.writer.publish_log = &log;
 
     const data = try file.payload(testing.allocator, 2 * 512 - 18, 9);
     defer testing.allocator.free(data);
-    try pair.writer.write(0xA9, 0xA8, data);
-    try testing.expectEqual(@as(u32, 2), file.TestSink.last_count);
+    try harness.write(0xA9, 0xA8, data);
+    try testing.expectEqual(@as(u32, 2), harness.last_count);
 
-    const before = file.PublishLog.len;
-    pair.writer.flushComplete(2);
+    const before = log.len;
+    harness.complete();
 
     // One completion retires the whole run: each buffer's line became its own
     // zero-terminator, and the frontier moved by the run's length. The pairs
     // went out in ascending ordinal, so a crash between two of them never
     // leaves a hole.
     for (0..2) |ordinal| {
-        const entry = file.PublishLog.entries[before + ordinal];
+        const entry = log.entries[before + ordinal];
         try testing.expectEqual(@as(u64, ordinal), entry.seq);
         try testing.expectEqual(@as(u32, 0), entry.data_len);
         try testing.expect(!entry.filled);
     }
-    try testing.expectEqual(before + 2, file.PublishLog.len);
+    try testing.expectEqual(before + 2, log.len);
     try testing.expectEqual(@as(u64, 2), pair.writer.flushed_upto);
     try testing.expectEqual(@as(u128, 0xA9), pair.writer.flushed_state);
 }
@@ -1430,45 +1466,49 @@ test "a run never crosses the ring's wrap" {
 
     // Two records that fill exactly one buffer each, flushed at once: the
     // frontier reaches ordinal 2.
-    file.TestSink.reset(false);
-    file.TestSink.install(&pair.writer);
+    var harness = FlushHarness.init(&pair.writer, false);
 
     const data = try file.payload(testing.allocator, 494, 4);
     defer testing.allocator.free(data);
 
     var state: u128 = 0xB8;
     for (0..2) |_| {
-        try pair.writer.write(state + 1, state, data);
+        try harness.write(state + 1, state, data);
         state += 1;
     }
     try testing.expectEqual(@as(u64, 2), pair.writer.flushed_upto);
 
     // Held from here: buffer 2 fills and submits, then buffers 3 and 0 fill
     // while that flush is in flight — ordinal 4 wraps into the first slot.
-    file.TestSink.hold = true;
+    harness.hold = true;
     for (0..3) |_| {
-        try pair.writer.write(state + 1, state, data);
+        try harness.write(state + 1, state, data);
         state += 1;
     }
     try testing.expectEqual(@as(u64, 5), pair.writer.current);
-    try testing.expectEqual(@as(u64, 2), file.TestSink.last_ordinal);
-    try testing.expectEqual(@as(u32, 1), file.TestSink.last_count);
+    try testing.expectEqual(@as(u64, 2), harness.last_ordinal);
+    try testing.expectEqual(@as(u32, 1), harness.last_count);
 
-    // Its completion finds the window refusing the two buffers waiting, and
+    // Its completion leaves the next run ready; a full window parks it, and
     // the retry takes only the one that fits the ring's tail.
-    file.TestSink.refusal = error.RingFull;
-    pair.writer.flushComplete(1);
+    harness.complete();
+    try testing.expectEqual(@as(u64, 3), pair.writer.flushed_upto);
+    const op = pair.writer.nextFlush().?;
+    try testing.expectEqual(@as(u64, 3), op.ordinal);
+    try testing.expectEqual(@as(usize, 512), op.data.len);
+    pair.writer.parkFlush();
     try testing.expect(pair.writer.flush_pending);
 
-    file.TestSink.refusal = null;
-    pair.writer.driveFlush();
-    try testing.expectEqual(@as(u64, 3), file.TestSink.last_ordinal);
-    try testing.expectEqual(@as(u32, 1), file.TestSink.last_count);
+    harness.pump();
+    try testing.expectEqual(@as(u64, 3), harness.last_ordinal);
+    try testing.expectEqual(@as(u32, 1), harness.last_count);
+    try testing.expect(!pair.writer.flush_pending);
 
     // Retired, the buffer across the wrap is its own run: a new SQE.
-    pair.writer.flushComplete(1);
-    try testing.expectEqual(@as(u64, 4), file.TestSink.last_ordinal);
-    try testing.expectEqual(@as(u32, 1), file.TestSink.last_count);
+    harness.complete();
+    harness.pump();
+    try testing.expectEqual(@as(u64, 4), harness.last_ordinal);
+    try testing.expectEqual(@as(u32, 1), harness.last_count);
 }
 
 test "the floor chains from the tag base and from the empty state" {
@@ -1479,136 +1519,149 @@ test "the floor chains from the tag base and from the empty state" {
     // tag and from nothing else.
     var rotated = try Pair.acquire(4, 512, 0x80);
     defer rotated.release();
-    file.TestSink.reset(false);
-    file.TestSink.install(&rotated.writer);
+    var rotated_harness = FlushHarness.init(&rotated.writer, false);
 
-    try testing.expectError(error.WalGap, rotated.writer.write(0x81, 0, data));
-    try rotated.writer.write(0x81, 0x80, data);
+    try testing.expectError(error.WalGap, rotated_harness.write(0x81, 0, data));
+    try rotated_harness.write(0x81, 0x80, data);
     try testing.expectEqual(@as(u128, 0x81), rotated.writer.head);
-    try testing.expectError(error.WalGap, rotated.writer.write(0x82, 0x80, data));
+    try testing.expectError(error.WalGap, rotated_harness.write(0x82, 0x80, data));
 
     // A brand-new data set: the tag is the empty state, so the first record
     // ever chains from 0 and only from 0.
     var fresh = try Pair.acquire(4, 512, 0);
     defer fresh.release();
-    file.TestSink.reset(false);
-    file.TestSink.install(&fresh.writer);
+    var fresh_harness = FlushHarness.init(&fresh.writer, false);
 
-    try testing.expectError(error.WalGap, fresh.writer.write(0x11, 0x10, data));
-    try fresh.writer.write(0x11, 0, data);
+    try testing.expectError(error.WalGap, fresh_harness.write(0x11, 0x10, data));
+    try fresh_harness.write(0x11, 0, data);
     try testing.expectEqual(@as(u128, 0x11), fresh.writer.head);
-    try testing.expectError(error.WalGap, fresh.writer.write(0x12, 0, data));
+    try testing.expectError(error.WalGap, fresh_harness.write(0x12, 0, data));
 }
 
-test "the ring sink takes one slot per admitted flush" {
+test "nextFlush hands out one run and onFlushDone retires it" {
     var pair = try Pair.acquire(4, 512, 0xC0);
     defer pair.release();
 
-    // A stream over a ring that never saw the kernel: `hasRoom` reads the
-    // window alone, and a full window refuses before any SQE storage is
-    // touched.
-    var ring: zigring.Ring = undefined;
-    ring.sq_mask = 3;
-    var stream: zigring.StreamSQ = .{ .ring = &ring, .head = 0, .tail = 4 };
+    var log = file.PublishLog{};
+    pair.writer.publish_log = &log;
 
-    var ring_slots: slots.RingSlots = undefined;
-    try ring_slots.init(testing.allocator, 4096);
-    defer ring_slots.deinit();
+    const data = try file.payload(testing.allocator, 494, 5);
+    defer testing.allocator.free(data);
+    try pair.writer.write(0xC1, 0xC0, data);
 
-    pair.writer.attachStream(&stream, &ring_slots);
-    try testing.expect(pair.writer.sink.ctx == @as(?*anyopaque, &pair.writer.ring_sink));
+    // The write itself never starts a flush.
+    try testing.expect(pair.writer.isQuiet());
+    try testing.expect(!pair.writer.flush_in_flight);
 
-    // A full window refuses the pre-check and hands its slot back: the free
-    // list offers the same index again, so nothing leaked.
-    try testing.expectError(error.RingFull, pair.writer.flushRoom());
-    try testing.expect(pair.writer.ring_sink.reserved == null);
-    try testing.expectEqual(@as(u64, 0), try ring_slots.add(.idle));
+    const op = pair.writer.nextFlush().?;
+    try testing.expectEqual(@as(u64, 0), op.ordinal);
+    try testing.expectEqual(@as(u64, 0), op.offset);
+    try testing.expectEqual(@as(usize, 512), op.data.len);
+    try testing.expectEqualSlices(u8, pair.writer.bufferData(0), op.data);
+    try testing.expect(pair.writer.flush_in_flight);
+    try testing.expectEqual(@as(u32, 1), pair.writer.inflight_count);
+    try testing.expect(!pair.writer.isQuiet());
+    try testing.expect(pair.writer.nextFlush() == null);
 
-    // An empty window admits it, and a second pre-check in the same call keeps
-    // the slot it already holds instead of taking another.
-    stream.head = 4;
-    stream.tail = 4;
-    try pair.writer.flushRoom();
-    const reserved = pair.writer.ring_sink.reserved.?;
-    try pair.writer.flushRoom();
-    try testing.expectEqual(reserved, pair.writer.ring_sink.reserved.?);
+    const before = log.len;
+    pair.writer.onFlushDone(.{ .ok = 512 });
+    try testing.expect(!pair.writer.flush_in_flight);
+    try testing.expectEqual(@as(u32, 0), pair.writer.inflight_count);
+    try testing.expect(pair.writer.isQuiet());
+    try testing.expectEqual(@as(u64, 1), pair.writer.flushed_upto);
 
-    // `drain` hands an unused reservation back, so a writer retired before
-    // its submission leaks no slot.
-    pair.writer.drain();
-    try testing.expect(pair.writer.ring_sink.reserved == null);
+    // The retired buffer's slot is its zero-terminator again.
+    const header = pair.writer.headers[0];
+    try testing.expectEqual(@as(u64, 0), header.buffer_seq);
+    try testing.expectEqual(@as(u32, 0), header.data_len);
+    try testing.expectEqual(@as(u32, 0), header.flags);
+    try testing.expectEqual(before + 1, log.len);
+    try testing.expectEqual(@as(u64, 0), log.entries[before].seq);
+    try testing.expectEqual(@as(u32, 0), log.entries[before].data_len);
+}
+
+test "onFlushDone faults a short write without retiring" {
+    var pair = try Pair.acquire(4, 512, 0xD0);
+    defer pair.release();
+
+    const data = try file.payload(testing.allocator, 2 * 512 - 18, 6);
+    defer testing.allocator.free(data);
+    try pair.writer.write(0xD1, 0xD0, data);
+
+    const op = pair.writer.nextFlush().?;
+    try testing.expectEqual(@as(u64, 0), op.ordinal);
+    try testing.expectEqual(@as(usize, 1024), op.data.len);
+    try testing.expectEqual(@as(u32, 2), pair.writer.inflight_count);
+
+    pair.writer.onFlushDone(.{ .ok = 1023 });
+    try testing.expect(pair.writer.faulted);
+    try testing.expect(!pair.writer.flush_in_flight);
+    try testing.expectEqual(@as(u32, 0), pair.writer.inflight_count);
+    try testing.expectEqual(@as(u64, 0), pair.writer.flushed_upto);
+    try testing.expectEqual(@as(u32, 512), pair.writer.headers[0].data_len);
+    try testing.expectEqual(@as(u32, 512), pair.writer.headers[1].data_len);
 }
 
 test "a flush's OS error stops the writer" {
     var pair = try Pair.acquire(4, 512, 0x90);
     defer pair.release();
 
-    file.TestSink.reset(true);
-    file.TestSink.install(&pair.writer);
+    var harness = FlushHarness.init(&pair.writer, true);
 
     // 494 op bytes frame to exactly one buffer.
     const data = try file.payload(testing.allocator, 494, 4);
     defer testing.allocator.free(data);
 
-    try pair.writer.write(0x91, 0x90, data);
+    try harness.write(0x91, 0x90, data);
     try testing.expect(pair.writer.flush_in_flight);
 
     // The completion carries the kernel's errno: a real OS error, so the flush
     // is not retried and the writer stops.
-    pair.writer.flushResult(.{
-        .user_data = 0,
-        .res = -@as(i32, @backingInt(std.os.linux.E.IO)),
-        .flags = 0,
-    });
+    pair.writer.onFlushDone(.{ .err = .IO });
     try testing.expect(pair.writer.faulted);
     try testing.expect(!pair.writer.flush_in_flight);
     try testing.expect(!pair.writer.flush_pending);
-    try testing.expectEqual(@as(usize, 1), file.TestSink.submits);
+    try testing.expect(pair.writer.isQuiet());
+    try testing.expectEqual(@as(u32, 0), pair.writer.inflight_count);
+    try testing.expectEqual(@as(usize, 1), harness.submits);
 
     // From here everything is refused and nothing moved.
-    try testing.expectError(error.WalFaulted, pair.writer.write(0x92, 0x91, data));
+    try testing.expectError(error.WalFaulted, harness.write(0x92, 0x91, data));
     try testing.expectEqual(@as(u128, 0x91), pair.writer.head);
-
-    // Best effort: a stopped writer has no completion to await, so draining
-    // it returns instead of waiting for one.
-    pair.writer.drain();
-    try testing.expect(pair.writer.closed);
 }
 
-test "drain retries a parked submission and does not wait without a ring" {
+test "parkFlush clears on nextFlush and isQuiet tracks both flags" {
     var pair = try Pair.acquire(4, 512, 0xB0);
     defer pair.release();
 
-    file.TestSink.reset(true);
-    file.TestSink.install(&pair.writer);
-
-    // A record filling exactly one buffer submits as a run of one and stays in
-    // flight. A second record fills the next buffer meanwhile, so the run that
-    // completion releases has nowhere to go while the window refuses it.
     const data = try file.payload(testing.allocator, 494, 6);
     defer testing.allocator.free(data);
     try pair.writer.write(0xB1, 0xB0, data);
-    try testing.expect(pair.writer.flush_in_flight);
-    try testing.expectEqual(@as(u32, 1), file.TestSink.last_count);
 
-    const tail = try file.payload(testing.allocator, 494, 7);
-    defer testing.allocator.free(tail);
-    try pair.writer.write(0xB2, 0xB1, tail);
-    try testing.expectEqual(@as(u64, 2), pair.writer.current);
+    const op = pair.writer.nextFlush().?;
+    try testing.expectEqual(@as(u64, 0), op.ordinal);
+    try testing.expectEqual(@as(u32, 1), pair.writer.inflight_count);
+    try testing.expect(!pair.writer.isQuiet());
 
-    file.TestSink.refusal = error.RingFull;
-    pair.writer.flushComplete(1);
+    pair.writer.parkFlush();
     try testing.expect(pair.writer.flush_pending);
-    try testing.expectEqual(@as(usize, 1), file.TestSink.submits);
+    try testing.expect(!pair.writer.flush_in_flight);
+    try testing.expectEqual(@as(u32, 0), pair.writer.inflight_count);
+    try testing.expect(!pair.writer.isQuiet());
 
-    // `drain` gives the parked submission its retry; with no ring behind the
-    // sink there is no completion to await, so it must not wait for one.
-    file.TestSink.refusal = null;
-    pair.writer.drain();
-    try testing.expectEqual(@as(usize, 2), file.TestSink.submits);
-    try testing.expectEqual(@as(u64, 1), file.TestSink.last_ordinal);
+    const retried = pair.writer.nextFlush().?;
+    try testing.expectEqual(@as(u64, 0), retried.ordinal);
     try testing.expect(!pair.writer.flush_pending);
-    try testing.expect(pair.writer.closed);
+    try testing.expect(pair.writer.flush_in_flight);
+    pair.writer.onFlushDone(.{ .ok = 512 });
+    try testing.expect(pair.writer.isQuiet());
+
+    // With no filled buffer ready, nextFlush clears a stale parked flag.
+    pair.writer.parkFlush();
+    try testing.expect(pair.writer.flush_pending);
+    try testing.expect(pair.writer.nextFlush() == null);
+    try testing.expect(!pair.writer.flush_pending);
+    try testing.expect(pair.writer.isQuiet());
 }
 
 test "the write path runs on a PMEM-shaped battery" {
@@ -1620,25 +1673,24 @@ test "the write path runs on a PMEM-shaped battery" {
 
     try testing.expect(pair.writer.mode == .pmem);
 
-    file.TestSink.reset(false);
-    file.TestSink.install(&pair.writer);
-    file.PublishLog.reset();
-    file.PublishLog.install(&pair.writer);
+    var harness = FlushHarness.init(&pair.writer, false);
+    var log = file.PublishLog{};
+    pair.writer.publish_log = &log;
 
     const data = try file.payload(testing.allocator, 700, 1);
     defer testing.allocator.free(data);
     const framed = try file.encodeRecord(testing.allocator, 0x201, data);
     defer testing.allocator.free(framed);
 
-    try pair.writer.write(0x201, 0x200, data);
-    try pair.writer.write(0x202, 0x201, data);
+    try harness.write(0x201, 0x200, data);
+    try harness.write(0x202, 0x201, data);
 
     // 718 bytes of frame per record: the first fills buffer 0 and leaves 206
     // bytes in buffer 1, the second takes the rest of buffer 1 and leaves 412 in
     // buffer 2. Both filled buffers flushed and reclaimed, so their lines are
     // zero-terminators again and only the tail holds bytes.
     try testing.expectEqual(@as(u64, 2), pair.writer.flushed_upto);
-    try testing.expectEqual(@as(usize, 2), file.TestSink.submits);
+    try testing.expectEqual(@as(usize, 2), harness.submits);
 
     const first = pair.writer.headers[0];
     try testing.expectEqual(@as(u64, 0), first.buffer_seq);
@@ -1661,15 +1713,14 @@ test "the write path runs on a PMEM-shaped battery" {
         pair.writer.data[2 * 512 ..][0..412],
     );
 
-    // The barrier seam does not hide the publishes: the hook still sees every
-    // control line, and the last of them is the reclamation the final flush
-    // published.
-    try testing.expect(file.PublishLog.len > 0);
-    try testing.expectEqual(@as(u32, 0), file.PublishLog.entries[file.PublishLog.len - 1].data_len);
+    // The barrier seam does not hide the publishes: the publish log still
+    // records every control line, and the last of them is the reclamation the
+    // final flush published.
+    try testing.expect(log.len > 0);
+    try testing.expectEqual(@as(u32, 0), log.entries[log.len - 1].data_len);
 
-    // Draining a PMEM-shaped writer empties the queue, like a live one.
-    pair.writer.drain();
-    try testing.expect(pair.writer.closed);
+    // The synchronous runs left the writer quiet.
+    try testing.expect(pair.writer.isQuiet());
 }
 
 test "a PMEM-shaped battery pads and closes a block" {
@@ -1679,20 +1730,19 @@ test "a PMEM-shaped battery pads and closes a block" {
     var pair = try Pair.acquirePmem(32, 65536, 0xA00);
     defer pair.release();
 
-    file.TestSink.reset(true);
-    file.TestSink.install(&pair.writer);
+    var harness = FlushHarness.init(&pair.writer, true);
 
     const data = try file.payload(testing.allocator, 60000, 9);
     defer testing.allocator.free(data);
 
     var state: u128 = 0xA00;
     while (file.blockRemain(pair.writer.current * 65536 + pair.writer.cursor) >= file.framedLen(data.len)) {
-        try pair.writer.write(state + 1, state, data);
+        try harness.write(state + 1, state, data);
         state += 1;
     }
     // The record that does not fit pads the block's tail, writes its CRC and
     // opens the next block at its first buffer.
-    try pair.writer.write(state + 1, state, data);
+    try harness.write(state + 1, state, data);
     state += 1;
     try testing.expectEqual(@as(u64, 16), pair.writer.current);
 
@@ -1722,13 +1772,12 @@ test "the walk resumes where the battery's chain stopped" {
 
     // Held completions: nothing is flushed, so the battery holds the whole
     // chain and the walk reads it from the ordinal the empty file ends at.
-    file.TestSink.reset(true);
-    file.TestSink.install(&pair.writer);
+    var harness = FlushHarness.init(&pair.writer, true);
 
     const data = try file.payload(testing.allocator, 700, 3);
     defer testing.allocator.free(data);
-    try pair.writer.write(0x301, 0x300, data);
-    try pair.writer.write(0x302, 0x301, data);
+    try harness.write(0x301, 0x300, data);
+    try harness.write(0x302, 0x301, data);
 
     var reopened = file.WalWriteFile.init(.{}, file.Area.init(pair.bytes, 8, 512), pair.wal_cfg, 0, 0, 0x300);
     try reopened.walk(0);
@@ -1765,8 +1814,7 @@ test "a stale lap stops the walk and republishes the line it stopped on" {
 
     // Completed flushes, so every filled buffer is reclaimed: the ring laps
     // after four of them and slot 0 comes to hold ordinal 4's line.
-    file.TestSink.reset(false);
-    file.TestSink.install(&pair.writer);
+    var harness = FlushHarness.init(&pair.writer, false);
 
     // 494 op bytes frame to exactly one buffer.
     const data = try file.payload(testing.allocator, 494, 5);
@@ -1774,7 +1822,7 @@ test "a stale lap stops the walk and republishes the line it stopped on" {
 
     var state: u128 = 0x400;
     for (0..5) |_| {
-        try pair.writer.write(state + 1, state, data);
+        try harness.write(state + 1, state, data);
         state += 1;
     }
     try testing.expectEqual(@as(u64, 4), pair.writer.headers[0].buffer_seq);
@@ -1802,8 +1850,7 @@ test "a torn commit stops the walk before its successor" {
     var pair = try Pair.acquirePmem(4, 512, 0x500);
     defer pair.release();
 
-    file.TestSink.reset(true);
-    file.TestSink.install(&pair.writer);
+    var harness = FlushHarness.init(&pair.writer, true);
 
     // The ordinal-0 terminator adoption published, before any record.
     const adopted = pair.writer.headers[0];
@@ -1814,7 +1861,7 @@ test "a torn commit stops the walk before its successor" {
     // dropping that last publish is exactly a torn crash.
     const data = try file.payload(testing.allocator, 700, 6);
     defer testing.allocator.free(data);
-    try pair.writer.write(0x501, 0x500, data);
+    try harness.write(0x501, 0x500, data);
     try testing.expectEqual(@as(u32, 206), pair.writer.headers[1].data_len);
 
     pair.writer.headers[0] = adopted;
@@ -1835,12 +1882,11 @@ test "a second generation's terminator reclaims the pair's ring" {
     var pair = try Pair.acquirePmem(4, 512, 0x600);
     defer pair.release();
 
-    file.TestSink.reset(true);
-    file.TestSink.install(&pair.writer);
+    var harness = FlushHarness.init(&pair.writer, true);
 
     const data = try file.payload(testing.allocator, 700, 7);
     defer testing.allocator.free(data);
-    try pair.writer.write(0x601, 0x600, data);
+    try harness.write(0x601, 0x600, data);
     try testing.expectEqual(@as(u32, 206), pair.writer.headers[1].data_len);
 
     // The swap's publish: the new file's ordinal-0 terminator goes over the old
@@ -1873,16 +1919,15 @@ test "a committed buffer past the file's flush frontier keeps the frontier pair"
     var pair = try Pair.acquirePmem(8, 512, 0x800);
     defer pair.release();
 
-    file.TestSink.reset(true);
-    file.TestSink.install(&pair.writer);
+    var harness = FlushHarness.init(&pair.writer, true);
 
     // Two records of 718 bytes commit buffers 0 and 1 and leave the tail in
     // buffer 2, none of them flushed: the file is empty, so the frontier is
     // ordinal 0.
     const data = try file.payload(testing.allocator, 700, 8);
     defer testing.allocator.free(data);
-    try pair.writer.write(0x801, 0x800, data);
-    try pair.writer.write(0x802, 0x801, data);
+    try harness.write(0x801, 0x800, data);
+    try harness.write(0x802, 0x801, data);
 
     // Reconciled against the live writer's own queue: with the frontier at
     // ordinal 0 the pair is the file's base, and the walk still lands on the
@@ -1896,7 +1941,7 @@ test "a committed buffer past the file's flush frontier keeps the frontier pair"
     // Now let the first flush through: the live writer's first reclamation
     // publishes the frontier pair, which is what the reopened writer would
     // publish too.
-    pair.writer.flushComplete(1);
+    harness.complete();
     try testing.expectEqual(@as(u128, 0x800), pair.writer.headers[0].last_state);
     try testing.expectEqual(@as(u32, 0), pair.writer.headers[0].crc_running);
 }
@@ -1915,6 +1960,45 @@ test "the fixture's leaf is direct on both sides" {
     try testing.expect(read_flags & res_handle.O_DIRECT != 0);
 }
 
+/// Collects what a walk delivers, so a readout can be compared with what went
+/// in.
+const Delivered = struct {
+    states: [128]u128 = undefined,
+    ops: [128][]u8 = undefined,
+    len: usize = 0,
+
+    fn record(self: *Delivered, state_idx: u128, op: []const u8) anyerror!void {
+        if (self.len >= self.states.len) return error.DeliveredTooMany;
+        self.states[self.len] = state_idx;
+        self.ops[self.len] = try testing.allocator.dupe(u8, op);
+        self.len += 1;
+    }
+
+    pub fn deinit(self: *Delivered) void {
+        for (self.ops[0..self.len]) |op| testing.allocator.free(op);
+        self.len = 0;
+    }
+};
+
+fn driveSync(reader: *file.WalReadFile, process: *file.FileReadProcess, delivered: *Delivered) !void {
+    var pending = try process.advance();
+    while (!process.done) {
+        if (pending) |request| {
+            const at: posix.off_t = @intCast(request.offset);
+            const res = std.os.linux.pread(reader.fd, request.dst.ptr, request.dst.len, at);
+            const errno = std.os.linux.errno(res);
+            if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
+            process.consume(res);
+            pending = null;
+        }
+        while (try process.nextRecord()) |record| {
+            try delivered.record(record.state_idx, record.op);
+        }
+        if (process.done) break;
+        pending = try process.advance();
+    }
+}
+
 test "a synthetic file reads back every record it holds" {
     try testing.expectEqual(@as(usize, 65536), file.framedLen(file.fill_op));
 
@@ -1928,12 +2012,12 @@ test "a synthetic file reads back every record it holds" {
     var reader = try synth.openRead(null);
     defer _ = std.os.linux.close(reader.fd);
 
-    var delivered: file.Delivered = .{};
+    var delivered: Delivered = .{};
     defer delivered.deinit();
 
-    const process = try reader.beginRead(testing.allocator, .read_all, delivered.drain());
+    const process = try reader.beginRead(testing.allocator, .read_all);
     defer reader.endRead(testing.allocator, process);
-    try process.drive(null);
+    try driveSync(&reader, process, &delivered);
 
     try testing.expect(process.done);
     try testing.expectEqual(written.len, delivered.len);
@@ -1946,7 +2030,7 @@ test "a synthetic file reads back every record it holds" {
     }
 }
 
-test "a read completion steps the process and retires its slot" {
+test "a pulled block steps the process and ends the walk" {
     var synth: Synth = undefined;
     try synth.init(8, 65536, 0x9000, false);
     defer synth.deinit();
@@ -1960,34 +2044,24 @@ test "a read completion steps the process and retires its slot" {
     var reader = try synth.openRead(null);
     defer _ = std.os.linux.close(reader.fd);
 
-    var delivered: file.Delivered = .{};
+    var delivered: Delivered = .{};
     defer delivered.deinit();
 
-    const process = try reader.beginRead(testing.allocator, .read_all, delivered.drain());
+    const process = try reader.beginRead(testing.allocator, .read_all);
     defer reader.endRead(testing.allocator, process);
-
-    // The ring is never entered: the completion arrives by hand, which is what
-    // the CQ drain does on a live thread.
-    var ring: zigring.Ring = undefined;
-    ring.sq_mask = 3;
-    var stream: zigring.StreamSQ = .{ .ring = &ring, .head = 0, .tail = 0 };
-    var ring_slots: slots.RingSlots = undefined;
-    try ring_slots.init(testing.allocator, 4096);
-    defer ring_slots.deinit();
-    const io: file.FileReadProcess.Io = .{ .stream = &stream, .slots = &ring_slots };
 
     const request = (try process.advance()).?;
     try res_handle.readFully(reader.fd, request.dst, request.offset);
+    process.consume(request.dst.len);
+    try testing.expectEqual(@as(u64, 0), process.block);
 
-    const task_idx = try ring_slots.add(.{ .file_read = .{
-        .file_process = process,
-        .offset = request.offset,
-        .buf = request.dst,
-    } });
-    try process.onCQE(io, .{ .user_data = task_idx, .res = @intCast(request.dst.len), .flags = 0 });
+    while (try process.nextRecord()) |record| {
+        try delivered.record(record.state_idx, record.op);
+    }
+    try testing.expectEqual(@as(u64, 1), process.block);
+    try testing.expectEqual(null, try process.advance());
 
     try testing.expect(process.done);
-    try testing.expect(ring_slots.get(task_idx) == null);
     try testing.expectEqual(written.len, delivered.len);
     try testing.expectEqualSlices(u128, &written, delivered.states[0..written.len]);
 }
@@ -2008,21 +2082,30 @@ test "a block's tail asks for a length the device accepts" {
     var reader = try synth.openRead(null);
     defer _ = std.os.linux.close(reader.fd);
 
-    var delivered: file.Delivered = .{};
+    var delivered: Delivered = .{};
     defer delivered.deinit();
 
-    const process = try reader.beginRead(testing.allocator, .read_all, delivered.drain());
+    const process = try reader.beginRead(testing.allocator, .read_all);
     defer reader.endRead(testing.allocator, process);
 
     var requests: usize = 0;
     var tail: ?usize = null;
-    while (try process.advance()) |request| {
-        try testing.expectEqual(@as(u64, 0), request.offset % file.BLOCK);
-        try testing.expectEqual(@as(usize, 0), request.dst.len % 65536);
-        if (request.offset == file.BLOCK) tail = request.dst.len;
-        try res_handle.readFully(reader.fd, request.dst, request.offset);
-        try process.consume(request.dst.len);
-        requests += 1;
+    var pending = try process.advance();
+    while (!process.done) {
+        if (pending) |request| {
+            try testing.expectEqual(@as(u64, 0), request.offset % file.BLOCK);
+            try testing.expectEqual(@as(usize, 0), request.dst.len % 65536);
+            if (request.offset == file.BLOCK) tail = request.dst.len;
+            try res_handle.readFully(reader.fd, request.dst, request.offset);
+            process.consume(request.dst.len);
+            requests += 1;
+            pending = null;
+        }
+        while (try process.nextRecord()) |record| {
+            try delivered.record(record.state_idx, record.op);
+        }
+        if (process.done) break;
+        pending = try process.advance();
     }
 
     try testing.expect(process.done);
@@ -2060,16 +2143,15 @@ test "the seek converges on the block the target's record starts in" {
     };
 
     for (cases) |case| {
-        var delivered: file.Delivered = .{};
+        var delivered: Delivered = .{};
         defer delivered.deinit();
 
         const process = try reader.beginRead(
             testing.allocator,
             .{ .seek_then_read = case.target },
-            delivered.drain(),
         );
         defer reader.endRead(testing.allocator, process);
-        try process.drive(null);
+        try driveSync(&reader, process, &delivered);
 
         try testing.expectEqual(states.len - case.first, delivered.len);
         for (states[case.first..], 0..) |state, i| {
@@ -2091,33 +2173,31 @@ test "the seek stops at the file's own edges" {
 
     // Below the first record: the readout is the whole file.
     {
-        var delivered: file.Delivered = .{};
+        var delivered: Delivered = .{};
         defer delivered.deinit();
 
         const process = try reader.beginRead(
             testing.allocator,
             .{ .seek_then_read = states[0] - 1 },
-            delivered.drain(),
         );
         defer reader.endRead(testing.allocator, process);
-        try process.drive(null);
+        try driveSync(&reader, process, &delivered);
 
         try testing.expectEqual(states.len, delivered.len);
         try testing.expectEqual(states[0], delivered.states[0]);
     }
 
-    // Past the last one: an empty delivery, the sink never called.
+    // Past the last one: an empty delivery, nothing pulled.
     {
-        var delivered: file.Delivered = .{};
+        var delivered: Delivered = .{};
         defer delivered.deinit();
 
         const process = try reader.beginRead(
             testing.allocator,
             .{ .seek_then_read = states[states.len - 1] + 1 },
-            delivered.drain(),
         );
         defer reader.endRead(testing.allocator, process);
-        try process.drive(null);
+        try driveSync(&reader, process, &delivered);
 
         try testing.expect(process.done);
         try testing.expectEqual(@as(usize, 0), delivered.len);
@@ -2145,12 +2225,12 @@ test "the merged stream continues into the battery's chain" {
         var reader = try synth.openRead(null);
         defer _ = std.os.linux.close(reader.fd);
 
-        var delivered: file.Delivered = .{};
+        var delivered: Delivered = .{};
         defer delivered.deinit();
 
-        const process = try reader.beginRead(testing.allocator, .read_all, delivered.drain());
+        const process = try reader.beginRead(testing.allocator, .read_all);
         defer reader.endRead(testing.allocator, process);
-        try process.drive(null);
+        try driveSync(&reader, process, &delivered);
 
         try testing.expectEqual(@as(usize, 4), delivered.len);
         try testing.expectEqualSlices(u128, written[0..4], delivered.states[0..4]);
@@ -2161,12 +2241,12 @@ test "the merged stream continues into the battery's chain" {
         var reader = try synth.openRead(file.Area.init(synth.pair.bytes, 8, 65536));
         defer _ = std.os.linux.close(reader.fd);
 
-        var delivered: file.Delivered = .{};
+        var delivered: Delivered = .{};
         defer delivered.deinit();
 
-        const process = try reader.beginRead(testing.allocator, .read_all, delivered.drain());
+        const process = try reader.beginRead(testing.allocator, .read_all);
         defer reader.endRead(testing.allocator, process);
-        try process.drive(null);
+        try driveSync(&reader, process, &delivered);
 
         try testing.expect(process.done);
         try testing.expectEqual(written.len, delivered.len);
@@ -2197,12 +2277,12 @@ test "a zero state ends the readout and is never delivered" {
     var reader = try synth.openRead(null);
     defer _ = std.os.linux.close(reader.fd);
 
-    var delivered: file.Delivered = .{};
+    var delivered: Delivered = .{};
     defer delivered.deinit();
 
-    const process = try reader.beginRead(testing.allocator, .read_all, delivered.drain());
+    const process = try reader.beginRead(testing.allocator, .read_all);
     defer reader.endRead(testing.allocator, process);
-    try process.drive(null);
+    try driveSync(&reader, process, &delivered);
 
     try testing.expect(process.done);
     try testing.expectEqual(@as(usize, 20), delivered.len);
@@ -2226,7 +2306,7 @@ test "truncations and byte flips never panic, and stop" {
     defer _ = std.os.linux.close(scratch);
 
     var reader = file.WalReadFile.init(scratch, synth.pair.wal_cfg, null, 0, 0, 0x6000);
-    var delivered: file.Delivered = .{};
+    var delivered: Delivered = .{};
     defer delivered.deinit();
 
     // Truncations at the offsets framing and block boundaries straddle.
@@ -2238,9 +2318,9 @@ test "truncations and byte flips never panic, and stop" {
         if (cut >= size) continue;
         try file.mutate(scratch, content, cut, null);
 
-        const process = try reader.beginRead(testing.allocator, .read_all, delivered.drain());
+        const process = try reader.beginRead(testing.allocator, .read_all);
         defer reader.endRead(testing.allocator, process);
-        try process.drive(null);
+        try driveSync(&reader, process, &delivered);
 
         try testing.expect(process.done);
         for (delivered.states[0..delivered.len]) |state| try testing.expect(state != 0);
@@ -2257,9 +2337,9 @@ test "truncations and byte flips never panic, and stop" {
         if (at >= size) continue;
         try file.mutate(scratch, content, size, at);
 
-        const process = try reader.beginRead(testing.allocator, .read_all, delivered.drain());
+        const process = try reader.beginRead(testing.allocator, .read_all);
         defer reader.endRead(testing.allocator, process);
-        try process.drive(null);
+        try driveSync(&reader, process, &delivered);
 
         try testing.expect(process.done);
         for (delivered.states[0..delivered.len]) |state| try testing.expect(state != 0);

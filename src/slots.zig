@@ -232,8 +232,8 @@ pub const TaskCtx = union(enum) {
         writer: *wal.WalWriteFile,
     },
 
-    /// A placeholder that never reaches the ring; used by tests and by slots
-    /// that are allocated but not yet armed.
+    /// A neutral placeholder that never reaches the ring; used by tests and by
+    /// completion views, and not part of the WAL slot lifecycle.
     idle: void,
 };
 
@@ -243,6 +243,8 @@ pub const RingSlots = struct {
     const Self = @This();
 
     slots: zigring.Slots(TaskCtx),
+    capacity: u64 = 0,
+    used: u64 = 0,
 
     /// Allocates a table of `capacity` slots. `capacity` must be a power of two
     /// in `[min_capacity, max_capacity]`.
@@ -253,6 +255,8 @@ pub const RingSlots = struct {
             return error.InvalidSlotsCapacity;
         }
         try zigring.Slots(TaskCtx).init(&self.slots, allocator, capacity, 0);
+        self.capacity = capacity;
+        self.used = 0;
         return;
     }
 
@@ -262,7 +266,14 @@ pub const RingSlots = struct {
 
     /// Registers a context and returns the `taskIdx` to arm the SQE with.
     pub fn add(self: *Self, ctx: TaskCtx) !u64 {
-        return self.slots.add(ctx);
+        const task_idx = try self.slots.add(ctx);
+        self.used += 1;
+        return task_idx;
+    }
+
+    /// Whether the table has at least one free slot.
+    pub fn hasFree(self: *const Self) bool {
+        return self.used < self.capacity;
     }
 
     /// The context recorded for `task_idx`, or null when it is not a tracked
@@ -275,6 +286,7 @@ pub const RingSlots = struct {
     /// behaviour of `zigring.Slots.del` and the reason CQE handlers stay
     /// idempotent.
     pub fn del(self: *Self, task_idx: u64) void {
+        if (self.slots.get(task_idx) != null) self.used -= 1;
         self.slots.del(task_idx);
     }
 };

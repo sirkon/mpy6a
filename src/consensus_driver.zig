@@ -492,7 +492,7 @@ pub const PlanSeq = struct {
 pub const PlanError = error{
     Backpressured,
     Overflow,
-} || LogBodyError || std.mem.Allocator.Error;
+} || LogBodyError || replay_queue.Error || std.mem.Allocator.Error;
 
 pub const ApplyError = resources.Controller.IndexError || binary.Error || LogBodyError || error{Overflow};
 
@@ -506,20 +506,19 @@ pub const Admission = union(enum) {
 
 pub const AdmissionError = error{Backpressured};
 
-/// The connection pool as the wheel ticker sees it. The pool lives with the
-/// client connections on the index thread, which the driver does not touch, so
-/// the ticker receives three narrow answers instead of a pointer to it.
-pub const TickerView = struct {
-    ctx: *anyopaque,
-    /// Whether `compensator_id` has a live connection the policy allows: a
-    /// green one, a yellow one, or a red one under `ignore_red`.
-    has_suitable: *const fn (*anyopaque, compensator_id: u16) bool,
-    /// The first address of `compensator_id` with no live connection, in the
-    /// config's order; null when every address is claimed.
-    free_addr: *const fn (*anyopaque, compensator_id: u16) ?u8,
-    /// Asks the front for a dial at `addr_idx` of `compensator_id`. Sent only
-    /// after the head's delay record was planned.
-    request_addr: *const fn (*anyopaque, compensator_id: u16, addr_idx: u8) void,
+/// The connection-pool answer the wheel ticker plans from.
+pub const WheelConn = union(enum) {
+    suitable,
+    free_addr: u8,
+    unavailable,
+};
+
+/// The replay queue head the wheel ticker works on, with the one clock read
+/// the pass captured.
+pub const DueHead = struct {
+    compensator_id: u16,
+    session_id: u128,
+    now_ns: u64,
 };
 
 /// Adds one config interval to an absolute due time. Non-positive intervals
@@ -994,63 +993,48 @@ pub const IndexLogic = struct {
         return false;
     }
 
-    /// The wheel ticker's compensation step: when the replay queue's head is
-    /// due, plan one record that moves it. `view` is the connection pool the
-    /// driver cannot reach: whether the head's name has a live connection,
-    /// which address of the name is still unclaimed, and how to ask the front
-    /// for one.
+    /// The wheel ticker's compensation step: plan one record for a due head
+    /// from the connection state the caller observed. The driver does not read
+    /// the queue or the clock, and does not touch the connection pool.
     ///
     /// Branch order is significant (§7.5): a suitable connection compensates,
     /// a free address is dialled after the head is delayed, and otherwise the
     /// head is parked without delivery. A name that left the registry since the
-    /// session was created closes it terminally.
+    /// session was created closes it terminally, whatever the connection state.
     pub fn onWheelTicker(
         self: *IndexLogic,
         host: u8,
-        view: TickerView,
+        head: DueHead,
+        conn: WheelConn,
     ) PlanError!?PlanSeq {
-        const st = self.states[host];
-        const queue = &st.replay_queue;
-        const now = resources.nowRealtimeNs();
-        const retry_time = (try queue.peekRetryTime()) orelse return null;
-        if (retry_time > now) return null;
+        const original_id = head.session_id;
 
-        const original_id = (try queue.peekSessionId()) orelse return null;
-
-        if (self.tickerGuarded(host, original_id)) return null;
-
-        const head = (try queue.peek()) orelse return null;
-        const name = try replay_queue.compensatorOf(head);
-        const cid = self.ctrl.compensatorIdOf(name);
-
-        if (cid == 0) {
+        if (head.compensator_id == 0) {
             return try self.planWheel(host, original_id, .{
                 .close = .{ .session_id = original_id },
             });
         }
 
-        if (view.has_suitable(view.ctx, cid)) {
-            const next = try std.math.add(u128, self.previousSlice(host), 1);
-            const extra: u128 = if (self.baseDue(host, next)) 1 else 0;
-            const new_id = try std.math.add(u128, next, extra);
-            return try self.planWheel(host, original_id, .{
-                .compensate = .{ .new_id = new_id, .original_id = original_id },
-            });
+        switch (conn) {
+            .suitable => {
+                const next = try std.math.add(u128, self.previousSlice(host), 1);
+                const extra: u128 = if (self.baseDue(host, next)) 1 else 0;
+                const new_id = try std.math.add(u128, next, extra);
+                return try self.planWheel(host, original_id, .{
+                    .compensate = .{ .new_id = new_id, .original_id = original_id },
+                });
+            },
+            .free_addr => {
+                return try self.planWheel(host, original_id, .{
+                    .delay = .{ .retry_time = try plusDelay(head.now_ns, self.ctrl.cfg.compensator_delay.value()) },
+                });
+            },
+            .unavailable => {
+                return try self.planWheel(host, original_id, .{
+                    .delay = .{ .retry_time = try plusDelay(head.now_ns, self.ctrl.cfg.compensation_delay.value()) },
+                });
+            },
         }
-
-        if (view.free_addr(view.ctx, cid)) |addr_idx| {
-            const seq = try self.planWheel(host, original_id, .{
-                .delay = .{ .retry_time = try plusDelay(now, self.ctrl.cfg.compensator_delay.value()) },
-            });
-            // The request follows the record: a refused plan throws above and
-            // asks for nothing.
-            view.request_addr(view.ctx, cid, addr_idx);
-            return seq;
-        }
-
-        return try self.planWheel(host, original_id, .{
-            .delay = .{ .retry_time = try plusDelay(now, self.ctrl.cfg.compensation_delay.value()) },
-        });
     }
 
     /// Plans one ticker record and remembers it for the §7.4 guard, so a pass
@@ -2094,47 +2078,6 @@ pub const Fixture = struct {
     }
 };
 
-/// A pool view for the wheel ticker tests: which names have a suitable
-/// connection, which address the ticker may claim, and every dial request it
-/// makes.
-pub const PoolView = struct {
-    suitable: bool = true,
-    free: ?u8 = null,
-    requests: [4]u8 = .{ 0, 0, 0, 0 },
-    request_count: usize = 0,
-    requested_id: u16 = 0,
-
-    pub fn view(self: *PoolView) TickerView {
-        return .{
-            .ctx = self,
-            .has_suitable = hasSuitable,
-            .free_addr = freeAddr,
-            .request_addr = requestAddr,
-        };
-    }
-
-    fn hasSuitable(ctx: *anyopaque, compensator_id: u16) bool {
-        _ = compensator_id;
-        const self: *PoolView = @ptrCast(@alignCast(ctx));
-        return self.suitable;
-    }
-
-    fn freeAddr(ctx: *anyopaque, compensator_id: u16) ?u8 {
-        _ = compensator_id;
-        const self: *PoolView = @ptrCast(@alignCast(ctx));
-        return self.free;
-    }
-
-    fn requestAddr(ctx: *anyopaque, compensator_id: u16, addr_idx: u8) void {
-        const self: *PoolView = @ptrCast(@alignCast(ctx));
-        self.requested_id = compensator_id;
-        if (self.request_count < self.requests.len) {
-            self.requests[self.request_count] = addr_idx;
-        }
-        self.request_count += 1;
-    }
-};
-
 /// Creates one session through the dev apply path and returns its minted id.
 pub fn devCreate(fixture: *Fixture, payload: []const u8) !u128 {
     const seq = try fixture.logic.onMutation(0, .{
@@ -2156,26 +2099,6 @@ pub fn encodedBodyLen(op: LogOp) !usize {
     try encodeLogBody(&w, op, null);
     return w.pos;
 }
-
-pub const ReplaySink = struct {
-    ctrl: *resources.Controller,
-    st: *state.IndexState,
-    applied: usize = 0,
-
-    pub fn apply(ctx: ?*anyopaque, state_idx: u128, body: []const u8) anyerror!void {
-        const self: *ReplaySink = @ptrCast(@alignCast(ctx.?));
-        var r = binary.Reader.init(body);
-        const decoded = try decodeLogBody(&r, &.{});
-        switch (decoded.op) {
-            .delay => |record| {
-                if (state_idx > self.st.state) self.st.state = state_idx;
-                _ = try self.st.replay_queue.delayHead(record.retry_time);
-            },
-            else => _ = try applyDecoded(self.ctrl, self.st, state_idx, decoded.op),
-        }
-        self.applied += 1;
-    }
-};
 
 pub fn blobSession(ctrl: *resources.Controller, blob: []const u8) !state.SessionData {
     const prefix = try binary.getUvarint(blob[replay_queue.BLOB_HEAD..]);

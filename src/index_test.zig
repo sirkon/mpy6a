@@ -30,6 +30,82 @@ pub fn run(comptime root: type) void {
     _ = root;
 }
 
+/// Drains a writer's flush batches into its own file synchronously.
+fn flushSyncToFile(writer: *wal.WalWriteFile) void {
+    while (writer.nextFlush()) |op| {
+        var done: usize = 0;
+        while (done < op.data.len) {
+            const at: posix.off_t = @intCast(op.offset + done);
+            const res = std.os.linux.pwrite(
+                res_handle.borrow(&writer.fd),
+                op.data[done..].ptr,
+                op.data.len - done,
+                at,
+            );
+            const errno = std.os.linux.errno(res);
+            if (errno != .SUCCESS) {
+                writer.onFlushDone(.{ .err = errno });
+                return;
+            }
+            if (res == 0) {
+                writer.onFlushDone(.{ .err = .IO });
+                return;
+            }
+            done += res;
+        }
+        writer.onFlushDone(.{ .ok = op.data.len });
+    }
+}
+
+fn writeSyncToFile(writer: *wal.WalWriteFile, state_idx: u128, floor: u128, op: []u8) !void {
+    try writer.write(state_idx, floor, op);
+    flushSyncToFile(writer);
+}
+
+const Replay = struct {
+    ctrl: *resources.Controller,
+    st: *state.IndexState,
+    applied: usize = 0,
+
+    fn record(self: *Replay, state_idx: u128, op: []const u8) anyerror!void {
+        self.st.state = state_idx;
+        _ = try self.ctrl.applyIndexOp(self.st, .{ .create = .{ .compensator = "marker", .payload = op } });
+        self.applied += 1;
+    }
+};
+
+fn driveReplaySync(reader: *wal.WalReadFile, process: *wal.FileReadProcess, replay: *Replay) !void {
+    var pending = try process.advance();
+    while (!process.done) {
+        if (pending) |request| {
+            const at: posix.off_t = @intCast(request.offset);
+            const res = std.os.linux.pread(reader.fd, request.dst.ptr, request.dst.len, at);
+            const errno = std.os.linux.errno(res);
+            if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
+            process.consume(res);
+            pending = null;
+        }
+        while (try process.nextRecord()) |record| {
+            try replay.record(record.state_idx, record.op);
+        }
+        if (process.done) break;
+        pending = try process.advance();
+    }
+}
+
+/// Finds the slot carrying `writer`'s flush, if one is live.
+fn walFlushTask(ring_slots: *slots.RingSlots, writer: *wal.WalWriteFile) ?u64 {
+    var i: u64 = 0;
+    while (i < ring_slots.capacity) : (i += 1) {
+        const ctx = ring_slots.get(i) orelse continue;
+        switch (ctx) {
+            .wal_flush => |flush| if (flush.writer == writer) return i,
+            else => {},
+        }
+    }
+    return null;
+}
+
 /// Creates (or empties) the WAL file a snapshot would have handed over.
 /// Creation itself is elephant-side (`designs/wal-impl.md` §1.1), so the test
 /// stands in for it.
@@ -158,6 +234,7 @@ fn testWriter(
     var i: u32 = 0;
     while (i < records) : (i += 1) {
         try writer.write(tag + 1 + i, tag + i, data);
+        while (writer.nextFlush()) |op| writer.onFlushDone(.{ .ok = op.data.len });
     }
 }
 
@@ -332,12 +409,11 @@ pub fn writeJ2Chain(
 
     const fd = try createWalFile(path);
     var writer = wal.WalWriteFile.init(res_handle.adopt(fd), file.j2Area(ctrl, area_idx), ctrl.cfg.wal, host, index, start_floor);
-    file.J2FileSink.install(&writer);
 
     var s = from;
     while (s <= to) : (s += 1) {
         var op = file.j2Op(s);
-        try writer.write(s, writer.head, &op);
+        try writeSyncToFile(&writer, s, writer.head, &op);
     }
     const head = writer.head;
     _ = std.os.linux.close(fd);
@@ -770,13 +846,10 @@ test "plain-mode records replay into a fresh data set after a reopen" {
     try ctrl.init(testing.allocator, &cfg);
     defer ctrl.deinit();
 
-    // The index thread's own ring carries both the flushes and the replay's
-    // block reads, so the test drives the same two submission paths the
-    // service loop does.
+    // The index's own ring is initialized so the replay test runs against the
+    // same controller shape the service loop sees.
     try ctrl.initRing(0, 1);
     defer ctrl.rings[0].deinit();
-    const ring = &ctrl.rings[0];
-    const stream_io = wal.FileReadProcess.Io{ .stream = &ring.sqstream, .slots = &ring.slots };
 
     // The elephant creates the file under the index directory the pair lives
     // in; the test stands in for it (designs/SNAPSHOTS.md §2.3).
@@ -798,11 +871,8 @@ test "plain-mode records replay into a fresh data set after a reopen" {
 
     {
         const writer = try ctrl.walOpenWrite(0, 0, file.e2e_tag);
-        writer.attachStream(&ring.sqstream, &ring.slots);
-        for (written, 0..) |state_idx, i| try writer.write(state_idx, writer.head, &ops[i]);
+        for (written, 0..) |state_idx, i| try writeSyncToFile(writer, state_idx, writer.head, &ops[i]);
         try testing.expect(!writer.faulted);
-        // `closeWalWrite` retries a parked submission and awaits the flush in
-        // flight, so the file holds every record once it returns.
         ctrl.closeWalWrite(0, writer);
     }
 
@@ -814,17 +884,13 @@ test "plain-mode records replay into a fresh data set after a reopen" {
     try ctrl.initIndexState(&reference);
     defer ctrl.deinitIndexState(&reference);
 
-    var replay = file.Replay{ .ctrl = &ctrl, .st = &fresh };
+    var replay = Replay{ .ctrl = &ctrl, .st = &fresh };
     {
         const reader = try ctrl.walOpenRead(0, 0, file.e2e_tag);
         defer ctrl.walCloseRead(reader);
-        const process = try reader.beginRead(
-            testing.allocator,
-            .read_all,
-            .{ .ctx = &replay, .apply = file.Replay.apply },
-        );
+        const process = try reader.beginRead(testing.allocator, .read_all);
         defer reader.endRead(testing.allocator, process);
-        try process.drive(stream_io);
+        try driveReplaySync(reader, process, &replay);
         try testing.expect(process.done);
     }
     try testing.expectEqual(file.e2e_records, replay.applied);
@@ -1949,8 +2015,6 @@ test "the bounded drain waits for both writers' in-flight flushes" {
     const old = try openPairWriter(&ctrl, 0, 0, 0x100);
     const k = try ctrl.snapshot_slots.acquire();
     const new = try adoptWindowWriter(&ctrl, 0, 0, k, 0x100, 0x100);
-    old.attachStream(&ctrl.rings[1].sqstream, &ctrl.rings[1].slots);
-    new.attachStream(&ctrl.rings[1].sqstream, &ctrl.rings[1].slots);
 
     var frame = file.testFrame(&ctrl, 1, logger, &sets);
     frame.snap.window = .{ .new = new, .old = old, .allocator = ctrl.allocator };
@@ -1961,7 +2025,7 @@ test "the bounded drain waits for both writers' in-flight flushes" {
 
     var op: [1006]u8 = undefined;
     @memset(&op, 0x22);
-    try frame.snap.window.?.write(0x101, &op);
+    try frame.snap.window.?.write(frame.host(), 0x101, &op);
     try testing.expect(!frame.snap.window.?.quiet());
     try testing.expect(old.flush_in_flight and new.flush_in_flight);
 
@@ -2014,10 +2078,10 @@ test "the completion pass drains, copies, rewires, clears, revives and closes" {
     frame.snap.window = .{ .new = new, .old = old, .allocator = ctrl.allocator };
     try ctrl.publishAdoptionMark(0, 0, k, 0x100);
 
-    // A window event: both sides' synchronous sinks make it durable at once.
+    // A window event: both sides' pumped flushes make it durable at once.
     var op: [494]u8 = undefined;
     for (&op, 0..) |*byte, i| byte.* = @truncate(i *% 13 +% 5);
-    try frame.snap.window.?.write(0x101, &op);
+    try frame.snap.window.?.write(frame.host(), 0x101, &op);
 
     // The pair area's arrays before the copy: what the swap must reproduce.
     const buffers = cfg.wal.buffers();
@@ -2133,25 +2197,109 @@ test "the drain retries a flush backpressure parked" {
         ctrl.snapshot_slots.release(k);
     }
 
-    // The old side's admission pre-check passes, its submission is parked.
-    file.ParkOnceSink.reset();
-    file.ParkOnceSink.install(old);
-
+    // A filled run whose submission was refused is parked, not lost.
     var op: [1006]u8 = undefined;
     @memset(&op, 0x44);
-    try frame.snap.window.?.write(0x101, &op);
+    try old.write(0x101, 0x100, &op);
+    old.parkFlush();
     try testing.expect(old.flush_pending);
     try testing.expect(!old.flush_in_flight);
     try testing.expect(!frame.snap.window.?.quiet());
 
     file.pumpWindow(&frame);
 
-    // The retry took the parked submission, which completed synchronously: no
-    // completion was owed to the drain.
-    try testing.expectEqual(@as(u32, 3), file.ParkOnceSink.calls);
+    // The drain's retry submits the parked run and its completion retires it.
     try testing.expect(!old.flush_pending);
     try testing.expectEqual(@as(u64, 1), old.flushed_upto);
     try testing.expect(frame.snap.window.?.quiet());
+}
+
+test "pumpWalFlush parks on ring backpressure and retries cleanly" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = try file.testConfig(dir, 1, 1, .{});
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+    try ctrl.initRing(1, 1);
+    defer ctrl.rings[1].deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer file.dropTestLogger(&ctrl, logger);
+
+    var sets = [_]state.IndexState{undefined};
+    try ctrl.initIndexState(&sets[0]);
+    defer ctrl.deinitIndexState(&sets[0]);
+
+    const writer = try openPairWriter(&ctrl, 0, 0, 0x4500);
+    var frame = file.testFrame(&ctrl, 1, logger, &sets);
+
+    // Two 494-byte ops frame to one 1024-byte buffer, leaving a filled run for
+    // the next pump.
+    var op: [494]u8 = undefined;
+    @memset(&op, 0x45);
+    try writer.write(0x4501, 0x4500, &op);
+    try writer.write(0x4502, 0x4501, &op);
+
+    // A full slot table: nextFlush consumed the run, the add fails, and the
+    // writer parks without leaking a slot.
+    const cap: usize = @intCast(frame.ring.slots.capacity);
+    const taken = try testing.allocator.alloc(u64, cap);
+    defer testing.allocator.free(taken);
+    for (taken) |*slot| slot.* = try frame.ring.slots.add(.idle);
+    try testing.expect(!frame.ring.slots.hasFree());
+
+    file.pumpWalFlush(&frame, writer);
+    try testing.expect(writer.flush_pending);
+    try testing.expect(!writer.flush_in_flight);
+    try testing.expectEqual(@as(u32, 0), writer.inflight_count);
+    try testing.expectEqual(@as(u64, @intCast(cap)), frame.ring.slots.used);
+    try testing.expect(walFlushTask(&frame.ring.slots, writer) == null);
+
+    // Free the table: the retry submits the parked run and it completes.
+    for (taken) |slot| frame.ring.slots.del(slot);
+    file.pumpWalFlush(&frame, writer);
+    try testing.expect(!writer.flush_pending);
+    try testing.expect(writer.flush_in_flight);
+    try testing.expectEqual(@as(u32, 1), writer.inflight_count);
+    const task_idx = walFlushTask(&frame.ring.slots, writer) orelse return error.MissingFlushSlot;
+    const wrote = @as(u64, writer.inflight_count) * @as(u64, writer.lba);
+    file.stepCQE(&frame, .{ .user_data = task_idx, .res = @intCast(wrote), .flags = 0 });
+    try testing.expect(writer.isQuiet());
+    try testing.expectEqual(@as(u64, 1), writer.flushed_upto);
+    try testing.expectEqual(@as(u64, 0), frame.ring.slots.used);
+
+    // A full stream window: the slot is taken, the push fails, the slot comes
+    // back, and the writer parks.
+    try writer.write(0x4503, 0x4502, &op);
+    try writer.write(0x4504, 0x4503, &op);
+    while (frame.ring.sqstream.pushAccept(-1, 0, .{}) != null) {}
+    try testing.expect(!frame.ring.sqstream.hasRoom());
+
+    file.pumpWalFlush(&frame, writer);
+    try testing.expect(writer.flush_pending);
+    try testing.expect(!writer.flush_in_flight);
+    try testing.expectEqual(@as(u64, 0), frame.ring.slots.used);
+    try testing.expect(walFlushTask(&frame.ring.slots, writer) == null);
+
+    // The uncommitted entries never reached the kernel; rewind the window and
+    // let the next pump recover the parked run.
+    frame.ring.sqstream.tail = frame.ring.sqstream.head;
+    file.pumpWalFlush(&frame, writer);
+    try testing.expect(writer.flush_in_flight);
+    const retry_task = walFlushTask(&frame.ring.slots, writer) orelse return error.MissingFlushSlot;
+    const retry_wrote = @as(u64, writer.inflight_count) * @as(u64, writer.lba);
+    file.stepCQE(&frame, .{ .user_data = retry_task, .res = @intCast(retry_wrote), .flags = 0 });
+    try testing.expect(writer.isQuiet());
+    try testing.expectEqual(@as(u64, 2), writer.flushed_upto);
+
+    std.debug.assert(writer.isQuiet());
+    ctrl.closeWalWrite(0, writer);
 }
 
 test "a coalesced flush takes one ring slot for the whole run" {
@@ -2169,9 +2317,15 @@ test "a coalesced flush takes one ring slot for the whole run" {
     try ctrl.initRing(1, 1);
     defer ctrl.rings[1].deinit();
 
+    const logger = try ctrl.getLogger(1);
+    defer file.dropTestLogger(&ctrl, logger);
+    var sets = [_]state.IndexState{undefined};
+    try ctrl.initIndexState(&sets[0]);
+    defer ctrl.deinitIndexState(&sets[0]);
+    var frame = file.testFrame(&ctrl, 1, logger, &sets);
+
     // The writer flushes through the real ring, so the run is a real SQE.
     const pair = try openPairWriter(&ctrl, 0, 0, 0x200);
-    pair.attachStream(&ctrl.rings[1].sqstream, &ctrl.rings[1].slots);
 
     // A record framing to exactly two buffers fills both in one write, so the
     // queue offers them as one run.
@@ -2180,9 +2334,10 @@ test "a coalesced flush takes one ring slot for the whole run" {
     @memset(op, 0x77);
 
     try pair.write(0x201, 0x200, op);
+    file.pumpWalFlush(&frame, pair);
     try testing.expect(pair.flush_in_flight);
     try testing.expect(!pair.flush_pending);
-    try testing.expectEqual(@as(u32, 2), pair.ring_sink.inflight_count);
+    try testing.expectEqual(@as(u32, 2), pair.inflight_count);
 
     // One slot holds the whole run: the queue carries one flush entry, not one
     // per buffer.
@@ -2198,7 +2353,7 @@ test "a coalesced flush takes one ring slot for the whole run" {
             ctrl.rings[1].ring.park();
             continue;
         };
-        pair.flushResult(cqe);
+        file.stepCQE(&frame, cqe);
     }
 
     // One completion retired both buffers, and the slot with them.
@@ -2238,10 +2393,8 @@ test "a reply-triggered drain waits for the committed batch cursor" {
     // A live window and a procedure, exactly as the completion test builds
     // them, but on the real ring so the batch window is exercised.
     const old = try openPairWriter(&ctrl, 0, 0, 0x100);
-    old.attachStream(&ctrl.rings[1].sqstream, &ctrl.rings[1].slots);
     const k = try ctrl.snapshot_slots.acquire();
     const new = try adoptWindowWriter(&ctrl, 0, 0, k, 0x100, 0x100);
-    new.attachStream(&ctrl.rings[1].sqstream, &ctrl.rings[1].slots);
 
     const job = try ctrl.mintSnapshotJob(0, 0, 0x100, k, 1);
     defer file.dropTestJob(&ctrl, job);
@@ -2273,7 +2426,7 @@ test "a reply-triggered drain waits for the committed batch cursor" {
     // [reply, flush-completion].
     var op: [1006]u8 = undefined;
     @memset(&op, 0x66);
-    try frame.snap.window.?.write(0x101, &op);
+    try frame.snap.window.?.write(frame.host(), 0x101, &op);
     try testing.expect(old.flush_in_flight and new.flush_in_flight);
     const flush_deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
     while (ctrl.rings[1].ring.cq_tail.* -% ctrl.rings[1].ring.cq_head.* < 3) {
@@ -2376,7 +2529,6 @@ test "the end-to-end plain-mode procedure commits, swaps and replays" {
         // The pre-procedure pair: a WAL under an earlier tag, serving through
         // the index's own ring, exactly as the loop wires it.
         const pair = try openPairWriter(&ctrl, 0, 0, old_tag);
-        pair.attachStream(&ctrl.rings[1].sqstream, &ctrl.rings[1].slots);
 
         var frame = file.testFrame(&ctrl, 1, logger, &sets);
         const slots_full = ctrl.snapshot_slots.freeCount();
@@ -2426,7 +2578,7 @@ test "the end-to-end plain-mode procedure commits, swaps and replays" {
         try testing.expectEqual(@as(u128, states[2]), job.clone.state);
 
         // One window event: new first, then old, both through the ring.
-        try window.write(states[3], op);
+        try window.write(frame.host(), states[3], op);
         file.pumpWindow(&frame);
         try testing.expect(window.quiet());
         try testing.expectEqual(@as(u128, states[3]), window.new.head);
@@ -2638,10 +2790,8 @@ test "the freeze ladder drains the window, revives at the swap and stops on rela
     // Both sides flush through the real ring: the drain has real completions
     // to step, not synchronous no-ops.
     const old = try openPairWriter(&ctrl, 0, 0, 0x100);
-    old.attachStream(&ctrl.rings[1].sqstream, &ctrl.rings[1].slots);
     const k = try ctrl.snapshot_slots.acquire();
     const new = try adoptWindowWriter(&ctrl, 0, 0, k, 0x100, 0x100);
-    new.attachStream(&ctrl.rings[1].sqstream, &ctrl.rings[1].slots);
 
     const job = try ctrl.mintSnapshotJob(0, 0, 0x100, k, 1);
     var job_live = true;
@@ -2655,7 +2805,7 @@ test "the freeze ladder drains the window, revives at the swap and stops on rela
 
     var op: [1006]u8 = undefined;
     for (&op, 0..) |*byte, i| byte.* = @truncate(i *% 17 +% 1);
-    try frame.snap.window.?.write(0x101, &op);
+    try frame.snap.window.?.write(frame.host(), 0x101, &op);
     try testing.expect(old.flush_in_flight and new.flush_in_flight);
 
     // The old side faults mid-window: the front freezes, the window serves on.
@@ -2717,10 +2867,8 @@ test "a stop mid-window completes the procedure on the control plane" {
     defer ctrl.deinitIndexState(&sets[0]);
 
     const old = try openPairWriter(&ctrl, 0, 0, 0x100);
-    old.attachStream(&ctrl.rings[1].sqstream, &ctrl.rings[1].slots);
     const k = try ctrl.snapshot_slots.acquire();
     const new = try adoptWindowWriter(&ctrl, 0, 0, k, 0x100, 0x100);
-    new.attachStream(&ctrl.rings[1].sqstream, &ctrl.rings[1].slots);
 
     const job = try ctrl.mintSnapshotJob(0, 0, 0x100, k, 1);
     var job_live = true;
@@ -2733,7 +2881,7 @@ test "a stop mid-window completes the procedure on the control plane" {
     try ctrl.publishAdoptionMark(0, 0, k, 0x100);
 
     var op = file.j2Op(0x101);
-    try frame.snap.window.?.write(0x101, &op);
+    try frame.snap.window.?.write(frame.host(), 0x101, &op);
 
     // A new-side flush fault is the ordinary terminal stop; ticks skip the
     // thread, but the procedure still completes on the control plane (rung 10).
@@ -2809,7 +2957,6 @@ test "a failed registry rename leaves the old line winning and recovery-correct"
         defer ctrl.deinitIndexState(&sets[0]);
 
         const pair = try openPairWriter(&ctrl, 0, 0, old_tag);
-        pair.attachStream(&ctrl.rings[1].sqstream, &ctrl.rings[1].slots);
 
         // A prior committed line names the old pair.
         const index_dir = try ctrl.indexDirPath(0);
@@ -2857,7 +3004,7 @@ test "a failed registry rename leaves the old line winning and recovery-correct"
             return error.SnapshotReplyTimeout;
         file.stepCQE(&frame, fd_cqe);
 
-        try frame.snap.window.?.write(states[3], op);
+        try frame.snap.window.?.write(frame.host(), states[3], op);
         file.pumpWindow(&frame);
 
         // The rewrite's pending write succeeds; the rename is where it fails.
@@ -5326,6 +5473,215 @@ test "a parked session is delivered after the index restarts" {
     try std.testing.expect(loaded.st.sessions.get(head.session_id) != null);
 }
 
+fn queueSession(fx: *ClientFixture, name: []const u8, session_id: u128, retry_time: u64) !void {
+    var payload = [_]u8{ 1, 'x' };
+    const sd = state.SessionData{
+        .original_id = session_id,
+        .compensator = name,
+        .retry_count = 0,
+        .data = .{ .backing = &payload, .len = payload.len },
+    };
+    const bytes = try fx.ctrl.encodeSessionData(&sd);
+    defer std.testing.allocator.free(bytes);
+    const blob = try fx.ctrl.makeReplayBlob(retry_time, session_id, bytes);
+    defer std.testing.allocator.free(blob);
+    try fx.set.replay_queue.push(blob);
+}
+
+test "peekDueHead reads the due head without mutating or planning" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+
+    try queueSession(&fx, "marker", 77, 1);
+    const before_blob = try std.testing.allocator.dupe(u8, (try fx.set.replay_queue.peek()).?);
+    defer std.testing.allocator.free(before_blob);
+    const tail_before = fx.logic.logs[0].status.tail;
+
+    const before = resources.nowRealtimeNs();
+    const head = (try fx.frame.peekDueHead(0)).?;
+    const after = resources.nowRealtimeNs();
+
+    try std.testing.expectEqual(@as(u16, 1), head.compensator_id);
+    try std.testing.expectEqual(@as(u128, 77), head.session_id);
+    try std.testing.expect(head.now_ns >= before);
+    try std.testing.expect(head.now_ns <= after);
+    try std.testing.expectEqual(tail_before, fx.logic.logs[0].status.tail);
+    try std.testing.expectEqual(@as(usize, 1), fx.set.replay_queue.count());
+    try std.testing.expectEqualSlices(u8, before_blob, (try fx.set.replay_queue.peek()).?);
+    try std.testing.expect(!fx.logic.tickerGuarded(0, 77));
+}
+
+test "peekDueHead returns null for empty, future, and guarded heads" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+
+    try std.testing.expect((try fx.frame.peekDueHead(0)) == null);
+
+    try queueSession(&fx, "marker", 77, std.math.maxInt(u64));
+    try std.testing.expect((try fx.frame.peekDueHead(0)) == null);
+
+    // Replace the future head with a due one, then arm the ticker guard.
+    const removed = (try fx.set.replay_queue.pop()).?;
+    std.testing.allocator.free(removed);
+    try queueSession(&fx, "marker", 77, 1);
+
+    const log = &fx.logic.logs[0];
+    const pos = log.status.tail;
+    _ = log.pushSlot();
+    fx.logic.ticker_last = .{ .position = pos, .session_id = 77 };
+    try std.testing.expect(fx.logic.tickerGuarded(0, 77));
+    try std.testing.expect((try fx.frame.peekDueHead(0)) == null);
+}
+
+test "peekDueHead keeps a missing compensator as an id-zero head" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+
+    try queueSession(&fx, "ghost", 77, 1);
+    const head = (try fx.frame.peekDueHead(0)).?;
+    try std.testing.expectEqual(@as(u16, 0), head.compensator_id);
+    try std.testing.expectEqual(@as(u128, 77), head.session_id);
+}
+
+test "peekDueHead propagates corrupt queue input" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+
+    const blob = replay_queue.testBlob(1, 77);
+    try fx.set.replay_queue.push(&blob);
+    try std.testing.expectError(error.CorruptInput, fx.frame.peekDueHead(0));
+}
+
+test "a failed ticker plan requests no address" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+
+    try queueSession(&fx, "marker", 77, 1);
+    const log = &fx.logic.logs[0];
+    while (log.canAccept()) _ = log.pushSlot();
+
+    const free_before = fx.ctrl.cross_slots.freeCount();
+    const pending_before = fx.frame.pool.?.pending_len;
+
+    file.onWheelTick(&fx.frame);
+
+    try std.testing.expectEqual(pending_before, fx.frame.pool.?.pending_len);
+    try std.testing.expectEqual(free_before, fx.ctrl.cross_slots.freeCount());
+    try std.testing.expectEqual(@as(usize, 1), fx.set.replay_queue.count());
+    try std.testing.expectEqual(@as(?u64, 1), try fx.set.replay_queue.peekRetryTime());
+}
+
+test "a ticker pass with no due head requests no address" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+
+    const free_before = fx.ctrl.cross_slots.freeCount();
+    const tail_before = fx.logic.logs[0].status.tail;
+
+    try queueSession(&fx, "marker", 77, std.math.maxInt(u64));
+    file.onWheelTick(&fx.frame);
+
+    try std.testing.expectEqual(@as(usize, 0), fx.frame.pool.?.pending_len);
+    try std.testing.expectEqual(free_before, fx.ctrl.cross_slots.freeCount());
+    try std.testing.expectEqual(tail_before, fx.logic.logs[0].status.tail);
+}
+
+test "a peek error requests no address" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+
+    const blob = replay_queue.testBlob(1, 77);
+    try fx.set.replay_queue.push(&blob);
+    const free_before = fx.ctrl.cross_slots.freeCount();
+
+    file.onWheelTick(&fx.frame);
+
+    try std.testing.expectEqual(@as(usize, 0), fx.frame.pool.?.pending_len);
+    try std.testing.expectEqual(free_before, fx.ctrl.cross_slots.freeCount());
+}
+
+test "a free address delay is committed before the dial request" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+
+    try queueSession(&fx, "marker", 77, 1);
+    file.onWheelTick(&fx.frame);
+
+    const pool = fx.frame.pool.?;
+    try std.testing.expectEqual(@as(usize, 1), pool.pending_len);
+    try std.testing.expectEqual(@as(u16, 1), pool.pending[0].compensator_id);
+    try std.testing.expectEqual(@as(u8, 0), pool.pending[0].addr_idx);
+    try std.testing.expectEqual(@as(usize, 1), fx.set.replay_queue.count());
+    try std.testing.expect((try fx.set.replay_queue.peekRetryTime()).? > resources.nowRealtimeNs());
+}
+
+test "a ticker closes a head whose compensator left the registry" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+
+    try queueSession(&fx, "ghost", 77, 1);
+    const tail_before = fx.logic.logs[0].status.tail;
+    file.onWheelTick(&fx.frame);
+
+    try std.testing.expect(fx.logic.logs[0].status.tail > tail_before);
+    try std.testing.expectEqual(@as(usize, 0), fx.set.replay_queue.count());
+    try std.testing.expectEqual(@as(usize, 0), fx.frame.pool.?.pending_len);
+}
+
 /// Posts the already-filled cross-task `slot_idx` from `from_ring` to the
 /// index's ring and returns the completion it produced. The dispatcher releases
 /// the slot on read, exactly as the front and the elephant expect.
@@ -5682,19 +6038,6 @@ test "the snapshot reply's cross slot is free before the reply leaf runs" {
 // The WAL bridge (§4.3)
 // ============================================================================
 
-/// What one WAL read walk delivered: the count is all these tests need, since
-/// the records themselves are opaque to the index.
-const ReadCount = struct {
-    applied: usize = 0,
-
-    fn apply(ctx: ?*anyopaque, state_idx: u128, op: []const u8) anyerror!void {
-        _ = state_idx;
-        _ = op;
-        const self: *@This() = @ptrCast(@alignCast(ctx.?));
-        self.applied += 1;
-    }
-};
-
 /// A WAL file of framed records, opened for reading with no battery behind it.
 ///
 /// Sixteen records of `record_len` bytes fill one block's content exactly, so
@@ -5749,21 +6092,6 @@ const WalReadFixture = struct {
     }
 };
 
-test "walCQE rebuilds a completion from a result" {
-    const testing = std.testing;
-
-    const counted = file.walCQE(7, .{ .count = 4096 });
-    try testing.expectEqual(@as(u64, 7), counted.user_data);
-    try testing.expectEqual(@as(i32, 4096), counted.res);
-    try testing.expectEqual(@as(u32, 0), counted.flags);
-
-    const failed = file.walCQE(9, .{ .failed = .IO });
-    try testing.expectEqual(@as(u64, 9), failed.user_data);
-    try testing.expectEqual(-@as(i32, @intCast(@backingInt(std.os.linux.E.IO))), failed.res);
-    try testing.expectEqual(std.os.linux.E.IO, failed.errno());
-    try testing.expectEqual(@as(u32, 0), failed.flags);
-}
-
 test "a WAL flush completion through the view advances the window" {
     const testing = std.testing;
 
@@ -5789,10 +6117,8 @@ test "a WAL flush completion through the view advances the window" {
     // A live window: both sides flush through the index's own ring, so each
     // holds a real `.wal_flush` slot to complete.
     const old = try openPairWriter(&ctrl, 0, 0, 0x4100);
-    old.attachStream(&ctrl.rings[1].sqstream, &ctrl.rings[1].slots);
     const k = try ctrl.snapshot_slots.acquire();
     const new = try adoptWindowWriter(&ctrl, 0, 0, k, 0x4100, 0x4100);
-    new.attachStream(&ctrl.rings[1].sqstream, &ctrl.rings[1].slots);
 
     var frame = file.testFrame(&ctrl, 1, logger, &sets);
     frame.snap.window = .{ .new = new, .old = old, .allocator = ctrl.allocator };
@@ -5804,13 +6130,13 @@ test "a WAL flush completion through the view advances the window" {
     // One event: both sides have a flush in flight.
     var op: [1006]u8 = undefined;
     @memset(&op, 0x41);
-    try frame.snap.window.?.write(0x4101, &op);
+    try frame.snap.window.?.write(frame.host(), 0x4101, &op);
     try testing.expect(old.flush_in_flight and new.flush_in_flight);
 
     // The old side's completion lands: its queue advances, but the event is not
     // durable yet because the new side has not covered it.
-    const old_task = old.ring_sink.inflight.?;
-    const old_wrote = @as(u64, old.ring_sink.inflight_count) * @as(u64, old.lba);
+    const old_task = walFlushTask(&frame.ring.slots, old) orelse return error.MissingFlushSlot;
+    const old_wrote = @as(u64, old.inflight_count) * @as(u64, old.lba);
     file.stepCQE(&frame, .{ .user_data = old_task, .res = @intCast(old_wrote), .flags = 0 });
     try testing.expectEqual(@as(u64, 1), old.flushed_upto);
     try testing.expect(!old.flush_in_flight);
@@ -5819,8 +6145,8 @@ test "a WAL flush completion through the view advances the window" {
 
     // The new side's completion then delivers the event: that is `onFlush`
     // reading both frontiers.
-    const new_task = new.ring_sink.inflight.?;
-    const new_wrote = @as(u64, new.ring_sink.inflight_count) * @as(u64, new.lba);
+    const new_task = walFlushTask(&frame.ring.slots, new) orelse return error.MissingFlushSlot;
+    const new_wrote = @as(u64, new.inflight_count) * @as(u64, new.lba);
     file.stepCQE(&frame, .{ .user_data = new_task, .res = @intCast(new_wrote), .flags = 0 });
     try testing.expectEqual(@as(u64, 1), new.flushed_upto);
     try testing.expectEqual(@as(usize, 0), frame.snap.window.?.pending.items.len);
@@ -5852,7 +6178,6 @@ test "a WAL flush fault through the view stops the thread" {
     defer ctrl.deinitIndexState(&sets[0]);
 
     const writer = try openPairWriter(&ctrl, 0, 0, 0x4300);
-    writer.attachStream(&ctrl.rings[1].sqstream, &ctrl.rings[1].slots);
 
     var frame = file.testFrame(&ctrl, 1, logger, &sets);
 
@@ -5862,10 +6187,11 @@ test "a WAL flush fault through the view stops the thread" {
     @memset(&op, 0x43);
     try writer.write(0x4301, 0x4300, &op);
     try writer.write(0x4302, 0x4301, &op);
+    file.pumpWalFlush(&frame, writer);
     try testing.expect(writer.flush_in_flight);
-    const task_idx = writer.ring_sink.inflight.?;
+    const task_idx = walFlushTask(&frame.ring.slots, writer) orelse return error.MissingFlushSlot;
 
-    // A refused flush: the errno reaches `flushResult`, which stops the writer,
+    // A refused flush: the errno reaches `onFlushDone`, which stops the writer,
     // and `onWriterFault` stops the thread with it.
     const errno: i32 = @intCast(@backingInt(std.os.linux.E.IO));
     file.stepCQE(&frame, .{ .user_data = task_idx, .res = -errno, .flags = 0 });
@@ -5905,11 +6231,7 @@ test "a WAL read completion through the view lands a block and arms the next" {
 
     var frame = file.testFrame(&ctrl, 1, logger, &sets);
 
-    var count = ReadCount{};
-    const process = try read.reader.beginRead(testing.allocator, .read_all, .{
-        .ctx = &count,
-        .apply = ReadCount.apply,
-    });
+    const process = try read.reader.beginRead(testing.allocator, .read_all);
     defer read.reader.endRead(testing.allocator, process);
 
     // The first block the walk asks for, loaded the way the device would load
@@ -5926,8 +6248,9 @@ test "a WAL read completion through the view lands a block and arms the next" {
     } });
     file.stepCQE(&frame, .{ .user_data = task_idx, .res = @intCast(request.dst.len), .flags = 0 });
 
-    // The block landed and the next one armed on the index the leaf retired.
-    try testing.expectEqual(@as(usize, 16), count.applied);
+    // The block landed, was drained, and the next one armed on the index the
+    // dispatcher retired.
+    try testing.expectEqual(process.parse_limit, process.parse_pos);
     try testing.expectEqual(@as(u64, 1), process.block);
     const armed = frame.ring.slots.get(task_idx) orelse return error.NextBlockMissing;
     try testing.expectEqual(slots.TaskCtx.file_read, std.meta.activeTag(armed));
@@ -5941,7 +6264,7 @@ test "a WAL read completion through the view lands a block and arms the next" {
     file.stepCQE(&frame, next);
 
     try testing.expect(process.done);
-    try testing.expectEqual(@as(usize, WalReadFixture.records), count.applied);
+    try testing.expectEqual(@as(u64, 2), process.block);
     try testing.expect(frame.ring.slots.get(task_idx) == null);
 }
 
@@ -5973,15 +6296,11 @@ test "a WAL read fault through the view stops the thread" {
 
     var frame = file.testFrame(&ctrl, 1, logger, &sets);
 
-    var count = ReadCount{};
-    const process = try read.reader.beginRead(testing.allocator, .read_all, .{
-        .ctx = &count,
-        .apply = ReadCount.apply,
-    });
+    const process = try read.reader.beginRead(testing.allocator, .read_all);
     defer read.reader.endRead(testing.allocator, process);
 
     // The slot a block read holds; a refused completion retires it and stops
-    // the walk before a byte is delivered.
+    // the walk before a block is stepped.
     var block: [1024]u8 = undefined;
     const task_idx = try frame.ring.slots.add(.{ .file_read = .{
         .file_process = process,
@@ -5992,7 +6311,8 @@ test "a WAL read fault through the view stops the thread" {
     const errno: i32 = @intCast(@backingInt(std.os.linux.E.IO));
     file.stepCQE(&frame, .{ .user_data = task_idx, .res = -errno, .flags = 0 });
 
-    try testing.expectEqual(@as(usize, 0), count.applied);
+    try testing.expect(!process.done);
+    try testing.expectEqual(@as(usize, 0), process.parse_pos);
     try testing.expectEqual(snapshot.Serve.stopped, frame.snap.serve);
     try testing.expect(frame.ring.slots.get(task_idx) == null);
 }
@@ -6020,7 +6340,6 @@ test "consecutive WAL completions never alias a slot" {
     defer ctrl.deinitIndexState(&sets[0]);
 
     const writer = try openPairWriter(&ctrl, 0, 0, 0x4400);
-    writer.attachStream(&ctrl.rings[1].sqstream, &ctrl.rings[1].slots);
 
     var frame = file.testFrame(&ctrl, 1, logger, &sets);
 
@@ -6030,11 +6349,12 @@ test "consecutive WAL completions never alias a slot" {
     @memset(&op, 0x44);
     try writer.write(0x4401, 0x4400, &op);
     try writer.write(0x4402, 0x4401, &op);
+    file.pumpWalFlush(&frame, writer);
     try writer.write(0x4403, 0x4402, &op);
     try writer.write(0x4404, 0x4403, &op);
 
-    const first_task = writer.ring_sink.inflight.?;
-    const first_wrote = @as(u64, writer.ring_sink.inflight_count) * @as(u64, writer.lba);
+    const first_task = walFlushTask(&frame.ring.slots, writer) orelse return error.MissingFlushSlot;
+    const first_wrote = @as(u64, writer.inflight_count) * @as(u64, writer.lba);
     file.stepCQE(&frame, .{ .user_data = first_task, .res = @intCast(first_wrote), .flags = 0 });
 
     // The completion retired its slot once and the writer re-armed on it, so
@@ -6042,7 +6362,7 @@ test "consecutive WAL completions never alias a slot" {
     // the free list, and these two probes would then receive it while a live
     // flush still owns it.
     try testing.expect(writer.flush_in_flight);
-    try testing.expectEqual(first_task, writer.ring_sink.inflight.?);
+    try testing.expectEqual(first_task, walFlushTask(&frame.ring.slots, writer).?);
     var probes: [2]u64 = undefined;
     for (&probes) |*probe| probe.* = try frame.ring.slots.add(.idle);
     try testing.expect(probes[0] != probes[1]);
@@ -6053,8 +6373,8 @@ test "consecutive WAL completions never alias a slot" {
 
     // The second flush completes on the same index: freed exactly once, it is
     // the next index the table hands out.
-    const second_task = writer.ring_sink.inflight.?;
-    const second_wrote = @as(u64, writer.ring_sink.inflight_count) * @as(u64, writer.lba);
+    const second_task = walFlushTask(&frame.ring.slots, writer) orelse return error.MissingFlushSlot;
+    const second_wrote = @as(u64, writer.inflight_count) * @as(u64, writer.lba);
     file.stepCQE(&frame, .{ .user_data = second_task, .res = @intCast(second_wrote), .flags = 0 });
 
     try testing.expect(!writer.flush_in_flight);

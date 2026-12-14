@@ -3,12 +3,12 @@
 //! Stages A to E of designs/wal-steps.md: the format constants, the
 //! `BufferHeader` control line, the record framing, the block framing and its
 //! CRC, the pair/area partition math, the path convention, the writer's
-//! admission and copy pipeline over the battery, the stream-driven flush with
-//! its stop and its `drain`, and PMEM mode — the battery's publishes through
-//! `barrier.zig` and the recovery walk a reopen resumes from. A battery is
-//! persistent in both modes: the walk is the one recovery path. The read path
-//! lands in the later stages; the format core stays pure — no descriptor, no
-//! battery, no ring — and only the writer reaches the ring.
+//! admission and copy pipeline over the battery, its explicit flush state
+//! machine, and PMEM mode — the battery's publishes through `barrier.zig` and
+//! the recovery walk a reopen resumes from. A battery is persistent in both
+//! modes: the walk is the one recovery path. The read path pulls records from
+//! its consumers; the format core stays pure — no descriptor, no battery, no
+//! ring — and the writer's flushes are pumped by its owner.
 //!
 //! The specification is designs/wal-impl.md: §2 for the battery, §3 for the
 //! write path, §5 for the read path. One index — a mirror included — owns one
@@ -19,11 +19,9 @@ const std = @import("std");
 const posix = std.posix;
 const blog = @import("blog");
 const binary = @import("binary.zig");
-const zigring = @import("zigring");
 const config = @import("config.zig");
 const resources = @import("resources.zig");
 const res_handle = @import("resources_handle.zig");
-const slots = @import("slots.zig");
 const barrier = @import("barrier.zig");
 
 /// WAL block: the CRC unit. Records never cross one.
@@ -489,132 +487,18 @@ pub fn flushedLen(size: u64, lba: u32) u64 {
 // The writer
 // ============================================================================
 
-/// Where a writer's flushes go: `WalFlushSink` on a live thread, the
-/// synchronous default in a test.
-///
-/// `room` is the admission pre-check of designs/wal-steps.md §C1 step 5 — a
-/// free slot in the table and room in the SQ window, refused as
-/// `NoFreeSlots`/`RingFull`. `submit` hands one run of consecutive filled
-/// buffers — its first ordinal and how many it holds — to the sink, which
-/// answers by calling `flushComplete` on the writer's own thread; the default
-/// answers at once, exactly as a synchronous test pump would.
-pub const FlushSink = struct {
-    ctx: ?*anyopaque = null,
-    room: *const fn (ctx: ?*anyopaque, writer: *WalWriteFile) WalError!void = alwaysRoom,
-    submit: *const fn (ctx: ?*anyopaque, writer: *WalWriteFile, ordinal: u64, count: u32) void = syncSubmit,
+/// One flush handed to the ring: a run of consecutive filled buffers starting
+/// at `ordinal`, at its file `offset`, as one aligned slice.
+pub const FlushOp = struct {
+    ordinal: u64,
+    offset: u64,
+    data: []u8,
 };
 
-/// The plain sink's answer to the pre-check: a battery with no ring behind it
-/// can always take one more flush.
-fn alwaysRoom(ctx: ?*anyopaque, writer: *WalWriteFile) WalError!void {
-    _ = ctx;
-    _ = writer;
-}
-
-/// The plain sink's submission: nothing to wait for, so the whole run
-/// completes inside the call.
-fn syncSubmit(ctx: ?*anyopaque, writer: *WalWriteFile, ordinal: u64, count: u32) void {
-    _ = ctx;
-    _ = ordinal;
-    writer.flushComplete(count);
-}
-
-/// The thread's flush sink: one SQE per run of filled buffers through its
-/// stream window (§3.3), and the slot the admission pre-check took carried
-/// into the submission that follows it in the same `write`.
-///
-/// Exactly one flush is ever in flight, so one reserved and one in-flight slot
-/// cover the queue: the writer submits the next run only from the completion of
-/// the previous one.
-pub const WalFlushSink = struct {
-    const Self = @This();
-
-    stream: *zigring.StreamSQ,
-    slots: *slots.RingSlots,
-    /// The slot taken by a pre-check, waiting for the submission it admitted.
-    reserved: ?u64 = null,
-    /// The slot of the flush in flight: its completion retires it.
-    inflight: ?u64 = null,
-    /// How many buffers that flush covers, so its completion retires exactly
-    /// them.
-    inflight_count: u32 = 0,
-
-    /// The pre-check of §C1 step 5: a slot from the table, then room in the
-    /// window. A refusal hands the slot back, so it moves nothing.
-    fn room(ctx: ?*anyopaque, writer: *WalWriteFile) WalError!void {
-        const self = fromCtx(ctx);
-        if (self.reserved == null) {
-            self.reserved = self.slots.add(.{ .wal_flush = .{ .writer = writer } }) catch |err| return switch (err) {
-                error.OutOfMemory => error.OutOfMemory,
-                else => error.NoFreeSlots,
-            };
-        }
-        if (self.stream.hasRoom()) return;
-        self.release();
-        return error.RingFull;
-    }
-
-    /// One flush: `pushWriteOffset` for the whole run at its first buffer's
-    /// file offset, then the stream commits it. `RWF.DSYNC` is unconditional:
-    /// the battery outlives the process, so a published terminator must mean
-    /// the bytes are on the device, not in a cache the crash takes with it.
-    ///
-    /// Both failures are backpressure, not OS errors — the window closing and
-    /// the table emptying are the states the pre-check guards — so the writer
-    /// parks and the drain retries.
-    fn submit(ctx: ?*anyopaque, writer: *WalWriteFile, ordinal: u64, count: u32) void {
-        const self = fromCtx(ctx);
-        if (self.reserved == null) {
-            self.reserved = self.slots.add(.{ .wal_flush = .{ .writer = writer } }) catch {
-                writer.parkFlush();
-                return;
-            };
-        }
-        const task_idx = self.reserved.?;
-        self.reserved = null;
-
-        const data = writer.runData(ordinal, count);
-        self.stream.pushWriteOffset(
-            res_handle.borrow(&writer.fd),
-            task_idx,
-            ordinal * @as(u64, writer.lba),
-            data.ptr,
-            data.len,
-            .{},
-            std.os.linux.RWF.DSYNC,
-        ) orelse {
-            self.slots.del(task_idx);
-            writer.parkFlush();
-            return;
-        };
-        self.stream.commit() catch {
-            // The ring cannot publish the submission at all: the flush is lost
-            // with nothing to return the error to, so the writer stops.
-            self.slots.del(task_idx);
-            writer.flush_in_flight = false;
-            writer.fault(.IO);
-            return;
-        };
-        self.inflight = task_idx;
-        self.inflight_count = count;
-    }
-
-    /// Hands back the slot a pre-check took but never used.
-    fn release(self: *Self) void {
-        if (self.reserved) |task_idx| self.slots.del(task_idx);
-        self.reserved = null;
-    }
-
-    /// Retires the in-flight flush's slot: its completion arrived.
-    fn retire(self: *Self) void {
-        if (self.inflight) |task_idx| self.slots.del(task_idx);
-        self.inflight = null;
-        self.inflight_count = 0;
-    }
-
-    fn fromCtx(ctx: ?*anyopaque) *Self {
-        return @ptrCast(@alignCast(ctx.?));
-    }
+/// One flush completion handed back to the writer.
+pub const FlushDone = union(enum) {
+    ok: u64,
+    err: std.os.linux.E,
 };
 
 /// One data set's write side: a descriptor, the pair's battery view and the
@@ -650,15 +534,17 @@ pub const WalWriteFile = struct {
     flushed_upto: u64 = 0,
     /// At most one flush is ever in flight (§3.3).
     flush_in_flight: bool = false,
-    /// A submission was refused by backpressure: the drain retries it.
+    /// A submission was refused by backpressure: the caller retries it.
     flush_pending: bool = false,
+    /// How many buffers the flush in flight covers.
+    inflight_count: u32 = 0,
     /// An OS error stopped this writer; it refuses everything from then on.
     faulted: bool = false,
     /// The ordinal of the buffer receiving bytes now.
     current: u64 = 0,
     /// Bytes already written into the current buffer.
     cursor: u32 = 0,
-    /// Set once `drain` ran; the writer is unusable afterwards.
+    /// Set once the writer is closed; the writer is unusable afterwards.
     closed: bool = false,
     /// The last committed state at or before `flushed_upto`'s extent 0: the
     /// `last_state` a resume there continues from, so the zero-terminator a
@@ -666,23 +552,13 @@ pub const WalWriteFile = struct {
     flushed_state: u128,
     /// The fold of the block containing `flushed_upto`, at its extent 0.
     flushed_crc: u32 = 0,
-    /// Where this writer's flushes go: the synchronous default until
-    /// `attachStream` wires the thread's ring.
-    sink: FlushSink = .{},
-    /// Observes the persistence of every control line publish — the writeback
-    /// and the fence in PMEM mode happen first — so a test can assert the
-    /// commit-last order.
-    persist_hook: ?*const fn (writer: *Self, header: *BufferHeader) void = null,
+    /// Optional observer of every control line publish — the writeback and the
+    /// fence in PMEM mode happen first — so a test can assert the commit-last
+    /// order.
+    publish_log: ?*PublishLog = null,
     /// The thread's logger, when it has one: the stop's diagnostic goes here
     /// (§3.5). Null where nothing logs.
     logger: ?*resources.LoggerStuff = null,
-    /// The thread's stream window, when flushes leave through the ring:
-    /// `drain` awaits its last completion there. Null with the synchronous
-    /// sink, where a submission completes inside its own call.
-    stream: ?*zigring.StreamSQ = null,
-    /// The ring sink's own state, installed by `attachStream` together with
-    /// `stream` and `sink`.
-    ring_sink: WalFlushSink = undefined,
 
     /// Wires a pair's battery area into a writer over `fd`.
     pub fn init(
@@ -705,22 +581,6 @@ pub const WalWriteFile = struct {
             .buffers = wal_cfg.buffers(),
             .mode = modeOf(wal_cfg),
             .flushed_state = state,
-        };
-    }
-
-    /// Wires this writer's flushes through the thread's stream window: every
-    /// completed run of buffers leaves as one `pushWriteOffset` SQE from the
-    /// writer's own slot, with `RWF.DSYNC` (§3.3).
-    ///
-    /// Call it once the writer sits at its final address: the sink is reached
-    /// through a pointer into the writer itself.
-    pub fn attachStream(self: *Self, stream: *zigring.StreamSQ, ring_slots: *slots.RingSlots) void {
-        self.stream = stream;
-        self.ring_sink = .{ .stream = stream, .slots = ring_slots };
-        self.sink = .{
-            .ctx = &self.ring_sink,
-            .room = WalFlushSink.room,
-            .submit = WalFlushSink.submit,
         };
     }
 
@@ -907,7 +767,7 @@ pub const WalWriteFile = struct {
             barrier.clwb(header, @sizeOf(BufferHeader));
             barrier.sfence();
         }
-        if (self.persist_hook) |hook| hook(self, header);
+        if (self.publish_log) |log| log.record(header);
     }
 
     /// The data half of the PMEM publish (§3.2 step 4): the bytes just copied
@@ -954,13 +814,6 @@ pub const WalWriteFile = struct {
         const touched: usize = @intCast(last - self.current + 1);
         if (self.freeBuffers() <= touched) return error.WalFull;
 
-        // Step 5: the flush this write will submit is checked now, while
-        // nothing has moved. The check and the submission happen in one call on
-        // one thread, so a pre-checked submission cannot fail.
-        const submits = self.flushed_upto >= self.current and
-            (self.flushed_upto + 1) * lba <= end;
-        if (submits and !self.flush_in_flight and !self.flush_pending) try self.flushRoom();
-
         // The copy. The open block's fold continues from the cursor, whose
         // running value the current buffer's control line already carries.
         var crc: u32 = self.headers[bufferIdx(self.current, self.buffers)].crc_running;
@@ -993,7 +846,6 @@ pub const WalWriteFile = struct {
 
         // Accept.
         self.head = new_state_idx;
-        self.driveFlush();
     }
 
     /// Copies `src` into the current buffer, committing the buffer when it
@@ -1116,18 +968,17 @@ pub const WalWriteFile = struct {
         return header.buffer_seq == ordinal and header.flags & FLAG_FILLED != 0;
     }
 
-    /// The admission pre-check of the submission this write will make.
-    pub fn flushRoom(self: *Self) WalError!void {
-        const sink = self.sink;
-        return sink.room(sink.ctx, self);
-    }
-
-    /// Hands one run of filled buffers to the sink. At most one flush is ever
-    /// in flight, so the flag is set here, before the sink can answer.
-    fn submitFlush(self: *Self, ordinal: u64, count: u32) void {
-        std.debug.assert(!self.flush_in_flight);
-        self.flush_in_flight = true;
-        self.sink.submit(self.sink.ctx, self, ordinal, count);
+    /// Whether a write of `data_len` bytes would need the ring to check
+    /// resources and start a flush after copying. Pure: no mutations.
+    pub fn wouldFlush(self: *const Self, data_len: usize) bool {
+        if (self.faulted or self.closed or self.flush_in_flight or self.flush_pending) return false;
+        const lba: u64 = self.lba;
+        const framed = framedLen(data_len);
+        const start = self.current * lba + @as(u64, self.cursor);
+        const content_remain = blockRemain(start);
+        const pad = if (framed > content_remain) content_remain + CRC_LEN else 0;
+        const end = start + pad + framed;
+        return self.flushed_upto >= self.current and (self.flushed_upto + 1) * lba <= end;
     }
 
     /// How many buffers the pending flush covers: the consecutive filled ones
@@ -1144,44 +995,50 @@ pub const WalWriteFile = struct {
         return count;
     }
 
-    /// Submits the oldest run of filled buffers' flush when nothing is in
-    /// flight, and parks `flush_pending` when the sink has no room for it:
-    /// backpressure is not an error, only a delay.
-    ///
-    /// Public for the window's bounded drain (§3.4): a parked submission has no
-    /// completion owed to it, so the drain retries it as its own completions
-    /// reopen the ring.
-    pub fn driveFlush(self: *Self) void {
-        if (self.flush_in_flight) return;
+    /// Takes the oldest run of filled buffers for a flush. The caller submits
+    /// it on the ring and answers with `onFlushDone`.
+    pub fn nextFlush(self: *Self) ?FlushOp {
+        if (self.faulted or self.closed or self.flush_in_flight) return null;
         if (!self.isFilled(self.flushed_upto)) {
             self.flush_pending = false;
-            return;
+            return null;
         }
-        self.flushRoom() catch {
-            self.flush_pending = true;
-            return;
-        };
-        self.flush_pending = false;
         const count = self.flushRun();
         std.debug.assert(count != 0);
-        self.submitFlush(self.flushed_upto, count);
+        const ordinal = self.flushed_upto;
+        self.flush_in_flight = true;
+        self.flush_pending = false;
+        self.inflight_count = count;
+        return .{
+            .ordinal = ordinal,
+            .offset = ordinal * @as(u64, self.lba),
+            .data = self.runData(ordinal, count),
+        };
     }
 
-    /// The run of `count` buffers starting at `flushed_upto` completed: each
-    /// buffer's slot becomes the zero-terminator for its ordinal, the queue
-    /// advances and the next run submits.
-    ///
-    /// The terminators go out in ascending ordinal — data first, then the line,
-    /// exactly as one buffer at a time would have — and each carries the pair a
-    /// resume *from* its ordinal continues from (§2).
-    pub fn flushComplete(self: *Self, count: u32) void {
+    /// One flush completion: retire the run on success, or stop the writer on
+    /// an OS error or short write.
+    pub fn onFlushDone(self: *Self, done: FlushDone) void {
         std.debug.assert(self.flush_in_flight);
-        std.debug.assert(count >= 1);
-        for (0..count) |_| self.retireOne();
-        self.flush_in_flight = false;
-
-        // The next run submits if its first buffer is marked filled.
-        self.driveFlush();
+        switch (done) {
+            .err => |errno| {
+                self.inflight_count = 0;
+                self.fault(errno);
+                return;
+            },
+            .ok => |wrote| {
+                const count = self.inflight_count;
+                std.debug.assert(count >= 1);
+                if (wrote != @as(u64, count) * self.lba) {
+                    self.inflight_count = 0;
+                    self.fault(.IO);
+                    return;
+                }
+                for (0..count) |_| self.retireOne();
+                self.inflight_count = 0;
+                self.flush_in_flight = false;
+            },
+        }
     }
 
     /// One buffer of a completed run: its terminator, then the queue's pair and
@@ -1203,27 +1060,6 @@ pub const WalWriteFile = struct {
         self.flushed_upto = ordinal + 1;
     }
 
-    /// One flush completion: its slot retires, and then either the queue
-    /// advances or the writer stops.
-    ///
-    /// A negative `res` is the kernel's errno — a real OS error with no caller
-    /// to return it to, so it is not retried (§3.3) and ends the writer (§3.5).
-    /// A short run is the same stop: the terminators of the buffers it did not
-    /// cover would claim bytes the file never took.
-    pub fn flushResult(self: *Self, cqe: zigring.CQE) void {
-        std.debug.assert(self.flush_in_flight);
-        var count: u32 = 1;
-        if (self.stream != null) {
-            std.debug.assert(self.ring_sink.inflight == cqe.taskIdx());
-            count = self.ring_sink.inflight_count;
-            self.ring_sink.retire();
-        }
-        if (cqe.res < 0) return self.fault(cqe.errno());
-        const wrote: u64 = @intCast(cqe.res);
-        if (wrote != @as(u64, count) * self.lba) return self.fault(.IO);
-        self.flushComplete(count);
-    }
-
     /// The stop (§3.5): an OS error ends this writer for good. Every later
     /// write refuses with `WalFaulted`, nothing is retried and nothing is
     /// repaired until the process restarts; the control plane keeps working.
@@ -1236,6 +1072,7 @@ pub const WalWriteFile = struct {
         self.faulted = true;
         self.flush_in_flight = false;
         self.flush_pending = false;
+        self.inflight_count = 0;
         if (self.logger) |stuff| stuff.logger.err("wal writer stopped", .{
             .host_idx = self.host_idx,
             .index_idx = self.index_idx,
@@ -1243,100 +1080,19 @@ pub const WalWriteFile = struct {
         });
     }
 
-    /// Parks a submission the sink could not make: the drain retries it, so a
-    /// momentarily full window or table delays the flush instead of losing it.
-    fn parkFlush(self: *Self) void {
+    /// Parks a submission the caller could not make: the next pump retries it,
+    /// so a momentarily full window or table delays the flush instead of losing
+    /// it.
+    pub fn parkFlush(self: *Self) void {
         self.flush_in_flight = false;
         self.flush_pending = true;
+        self.inflight_count = 0;
     }
 
-    /// Waits for the flush in flight on the caller's ring: `popCQE` first,
-    /// `park` only once the CQ is empty.
-    ///
-    /// A completion that is not this writer's flush cannot be stepped here —
-    /// `close` owns the flush queue, the thread's own drain owns everything
-    /// else — so its slot retires and the completion is dropped.
-    fn awaitFlush(self: *Self) void {
-        const stream = self.stream orelse return;
-        while (self.flush_in_flight) {
-            const cqe = stream.ring.popCQE() orelse {
-                stream.ring.park();
-                continue;
-            };
-            if (self.ring_sink.inflight) |flush_task| {
-                if (cqe.taskIdx() == flush_task) {
-                    self.flushResult(cqe);
-                    continue;
-                }
-            }
-            self.ring_sink.slots.del(cqe.taskIdx());
-        }
+    /// Whether no flush is in flight or waiting to be submitted.
+    pub fn isQuiet(self: *const Self) bool {
+        return !self.flush_in_flight and !self.flush_pending;
     }
-
-    /// Drives every filled buffer's flush to its completion: the bring-tail's
-    /// flush-then-append (designs/SNAPSHOTS.md §3.6).
-    ///
-    /// Startup-safe by contract: the caller is the thread that just opened the
-    /// writer, before service, so no other writer shares its ring and a
-    /// completion that is not this writer's flush can only be an already
-    /// retired slot. Like `close`, it retries a parked submission and waits on
-    /// the ring in flight; unlike `close`, it leaves the writer usable.
-    pub fn flushAndWait(self: *Self) void {
-        while (true) {
-            if (self.flush_pending and !self.flush_in_flight) self.driveFlush();
-            if (self.flush_in_flight) {
-                self.awaitFlush();
-                continue;
-            }
-            if (!self.flush_pending) return;
-
-            // Nothing is in flight and no room could be taken: publish what
-            // is pending and re-read the window, then wait for a completion.
-            const stream = self.stream orelse return;
-            stream.commit() catch return;
-            const cqe = stream.ring.popCQE() orelse {
-                stream.ring.park();
-                continue;
-            };
-            if (self.ring_sink.inflight) |flush_task| {
-                if (cqe.taskIdx() == flush_task) {
-                    self.flushResult(cqe);
-                    continue;
-                }
-            }
-            self.ring_sink.slots.del(cqe.taskIdx());
-        }
-    }
-
-    /// Drains the flush queue; releasing the descriptor belongs to the
-    /// controller (§1.1).
-    ///
-    /// A parked submission gets its retry, the flush still in flight is awaited
-    /// on the caller's ring, and the queue's slots retire with it. Best effort
-    /// under a fault: a stopped writer has no completion left to wait for. The
-    /// battery stays where it is — it belongs to the index thread, not to the
-    /// file (§A3).
-    pub fn drain(self: *Self) void {
-        if (self.closed) return;
-        self.closed = true;
-
-        if (self.flush_pending and !self.flush_in_flight) self.driveFlush();
-        self.awaitFlush();
-        if (self.stream != null) {
-            self.ring_sink.release();
-            self.ring_sink.retire();
-        }
-    }
-};
-
-/// Where a read operation delivers its records (§5).
-///
-/// The state travels beside the op because the caller sets its own `st.state`
-/// from it before applying — `applyIndexOp`'s contract, and the reason the
-/// sink is not just the op's bytes.
-pub const ReadSink = struct {
-    ctx: ?*anyopaque = null,
-    apply: *const fn (ctx: ?*anyopaque, state_idx: u128, op: []const u8) anyerror!void,
 };
 
 /// One read operation over a `WalReadFile`: the handle a `file_read` slot
@@ -1359,11 +1115,10 @@ pub const FileReadProcess = struct {
     /// Which half of the state machine the next completion steps.
     pub const State = enum { seek, read };
 
-    /// Where the operation's block reads go: the thread's stream window and
-    /// slot table on a live ring. The synchronous driver has neither.
-    pub const Io = struct {
-        stream: *zigring.StreamSQ,
-        slots: *slots.RingSlots,
+    /// One record pulled out of the current block.
+    pub const Record = struct {
+        state_idx: u128,
+        op: []const u8,
     };
 
     /// One block read to arm: where it starts and where it lands.
@@ -1376,7 +1131,6 @@ pub const FileReadProcess = struct {
     file: *WalReadFile,
     task: Task,
     state: State,
-    sink: ReadSink,
 
     /// One block of the merged stream lands here: the file half first, the
     /// battery half copied in behind it.
@@ -1396,14 +1150,23 @@ pub const FileReadProcess = struct {
     lo: u64 = 0,
     hi: u64 = 0,
     best: ?u64 = null,
+    /// Whether the current block ended at its padding, computed once per block.
+    block_closed: bool = false,
+    /// Cursor into the current block's readable bytes.
+    parse_pos: usize = 0,
+    /// End of the current block's readable bytes.
+    parse_limit: usize = 0,
+    /// Whether the current block's exhaustion was already counted.
+    block_advanced: bool = true,
     /// Set once the readout has nothing left to deliver.
     done: bool = false,
 
     /// Steps the state machine as far as it goes without a completion.
     ///
     /// A block made only of battery bytes never reaches the ring — the chain's
-    /// half is plain `memcpy` — so it is delivered here and the walk moves on
-    /// inside the call. The answer is the block read to arm, or null once
+    /// half is plain `memcpy` — so it is staged and consumed here; the caller
+    /// drains it with `nextRecord` before advancing again. The answer is the
+    /// block read to arm, or null when the next block is already prepared or
     /// everything the stream holds was delivered.
     pub fn advance(self: *Self) anyerror!?Request {
         while (!self.done) {
@@ -1424,8 +1187,12 @@ pub const FileReadProcess = struct {
                         self.done = true;
                         return null;
                     }
+                    // Never overwrite a block whose records have not been read
+                    // out yet.
+                    if (self.parse_pos < self.parse_limit) return null;
                     if (self.stage()) |request| return request;
-                    try self.consume(0);
+                    self.consume(0);
+                    return null;
                 },
             }
         }
@@ -1434,42 +1201,50 @@ pub const FileReadProcess = struct {
 
     /// A block read landed: `file_bytes` bytes of the block's file half are in
     /// the buffer. The seek probes the block's first record, the readout
-    /// parses it.
-    pub fn consume(self: *Self, file_bytes: usize) anyerror!void {
+    /// prepares the block for `nextRecord`.
+    pub fn consume(self: *Self, file_bytes: usize) void {
         // A short read means the file ended early: the bytes it never returned
         // are not part of the stream.
         self.avail -= self.file_part - file_bytes;
+        self.file_part = file_bytes;
         switch (self.state) {
             .seek => self.probe(),
             .read => {
-                try self.parse(self.avail);
-                self.block += 1;
+                self.block_closed = closedBlock(self.buf[0..self.avail]);
+                self.parse_pos = 0;
+                self.parse_limit = if (self.block_closed) BLOCK_CONTENT else self.avail;
+                self.block_advanced = false;
             },
         }
     }
 
-    /// Drives the operation to its end.
+    /// Pulls one record out of the current block.
     ///
-    /// With a ring every block read leaves as one `pushReadOffset` through the
-    /// stream window and its completion steps the walk — §5's startup driver,
-    /// pumping `popCQE`/`park` on the owning index thread. Without one the same
-    /// steps run against `pread`, which is how a buffered filesystem and a
-    /// logic test read the same stream.
-    pub fn drive(self: *Self, io: ?Io) anyerror!void {
-        while (true) {
-            const request = try self.advance() orelse break;
-            const file_bytes = if (io) |ring| try self.ringRead(ring, request) else try self.pread(request);
-            try self.consume(file_bytes);
+    /// A closed block's CRC match ends parsing at its padding and the walk goes
+    /// on with the next block. Everything else is framed alone: a record that
+    /// does not fit is torn, dropped, and the readout stops there. Nothing is
+    /// ever repaired.
+    pub fn nextRecord(self: *Self) anyerror!?Record {
+        if (self.state != .read) return null;
+        while (self.parse_pos < self.parse_limit) {
+            const record = decodeRecord(self.buf[self.parse_pos..self.parse_limit]) catch {
+                self.parse_pos = self.parse_limit;
+                if (!self.block_closed) self.done = true;
+                break;
+            };
+            self.parse_pos += record.len;
+            switch (self.task) {
+                .read_all => {},
+                .seek_then_read => |target| if (record.state_idx < target) continue,
+            }
+            return .{ .state_idx = record.state_idx, .op = record.op };
         }
-    }
-
-    /// One completion of a read this operation armed: the slot retires, the
-    /// block lands and the next read arms on the same stream.
-    pub fn onCQE(self: *Self, io: Io, cqe: zigring.CQE) anyerror!void {
-        io.slots.del(cqe.taskIdx());
-        if (cqe.res < 0) return error.IO;
-        try self.consume(@intCast(cqe.res));
-        if (try self.advance()) |request| try self.arm(io, request);
+        if (self.done) return null;
+        if (!self.block_advanced) {
+            self.block += 1;
+            self.block_advanced = true;
+        }
+        return null;
     }
 
     /// Stages `self.block`: the battery half is copied into the buffer and the
@@ -1517,39 +1292,6 @@ pub const FileReadProcess = struct {
         self.hi = self.block;
     }
 
-    /// Parses one block of the merged stream and delivers its records.
-    ///
-    /// A closed block's CRC match ends parsing at its padding — a padding run
-    /// parses as state 0, the reserved empty state framing refuses — and the
-    /// walk goes on with the next block. Everything else is framed alone: a
-    /// record that does not fit is torn, dropped, and the readout stops there.
-    /// Nothing is ever repaired.
-    fn parse(self: *Self, avail: usize) anyerror!void {
-        const bytes = self.buf[0..avail];
-        const closed = avail == BLOCK and closedBlock(bytes);
-        const limit = if (closed) BLOCK_CONTENT else avail;
-
-        var pos: usize = 0;
-        while (pos < limit) {
-            const record = decodeRecord(bytes[pos..limit]) catch {
-                if (!closed) self.done = true;
-                return;
-            };
-            try self.deliver(record.state_idx, record.op);
-            pos += record.len;
-        }
-    }
-
-    /// Hands one record to the sink, unless the operation seeks past it. No
-    /// arithmetic is done on the state: a jump is legitimate inside one file.
-    fn deliver(self: *Self, state_idx: u128, op: []const u8) anyerror!void {
-        switch (self.task) {
-            .read_all => {},
-            .seek_then_read => |target| if (state_idx < target) return,
-        }
-        try self.sink.apply(self.sink.ctx, state_idx, op);
-    }
-
     /// Copies the battery's chain into the block: the merged stream's second
     /// half is plain `memcpy`, never ring traffic.
     fn copyChain(self: *Self, dst: []u8, offset: u64) void {
@@ -1566,71 +1308,6 @@ pub const FileReadProcess = struct {
             copied += take;
             at += take;
         }
-    }
-
-    /// Arms one block read: a slot from the thread's table, the SQE through the
-    /// stream window, then the commit that publishes it. Reads carry no
-    /// `rw_flags`, and never go through a direct `Ring.push*` — the stream owns
-    /// this ring's submission cursor (§F2).
-    fn arm(self: *Self, io: Io, request: Request) anyerror!void {
-        const task_idx = io.slots.add(.{ .file_read = .{
-            .file_process = self,
-            .offset = request.offset,
-            .buf = request.dst,
-        } }) catch return error.NoFreeSlots;
-
-        if (io.stream.pushReadOffset(self.file.fd, task_idx, request.offset, request.dst, .{}) == null) {
-            io.slots.del(task_idx);
-            return error.RingFull;
-        }
-        io.stream.commit() catch |err| {
-            io.slots.del(task_idx);
-            return err;
-        };
-    }
-
-    /// Arms the read and waits for its completion on the caller's ring.
-    ///
-    /// A completion that is not this operation's read cannot be stepped here —
-    /// the thread's own drain owns everything else — so its slot retires and
-    /// the walk waits on.
-    fn ringRead(self: *Self, io: Io, request: Request) anyerror!usize {
-        while (true) {
-            self.arm(io, request) catch |err| switch (err) {
-                // The window is momentarily full: nothing was reserved, so the
-                // commit slides it and the same read is armed again.
-                error.RingFull => {
-                    try io.stream.commit();
-                    continue;
-                },
-                else => return err,
-            };
-            break;
-        }
-
-        while (true) {
-            const cqe = io.stream.ring.popCQE() orelse {
-                io.stream.ring.park();
-                continue;
-            };
-            const mine = if (io.slots.get(cqe.taskIdx())) |ctx| switch (ctx) {
-                .file_read => |read| read.file_process == self,
-                else => false,
-            } else false;
-            io.slots.del(cqe.taskIdx());
-            if (!mine) continue;
-            if (cqe.res < 0) return error.IO;
-            return @intCast(cqe.res);
-        }
-    }
-
-    /// The synchronous driver: one `pread` of the block's file half.
-    fn pread(self: *Self, request: Request) anyerror!usize {
-        const at: posix.off_t = @intCast(request.offset);
-        const res = std.os.linux.pread(self.file.fd, request.dst.ptr, request.dst.len, at);
-        const errno = std.os.linux.errno(res);
-        if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
-        return res;
     }
 };
 
@@ -1707,13 +1384,12 @@ pub const WalReadFile = struct {
 
     /// Mints one read operation over this file: `read_all`, or a seek to a
     /// state and a readout from there. The caller owns the result and releases
-    /// it with `endRead`; the walk is driven by `drive` (and stepped by
-    /// `onCQE` on a live ring).
+    /// it with `endRead`; the walk is driven by `advance`, `consume` and
+    /// `nextRecord`.
     pub fn beginRead(
         self: *Self,
         allocator: std.mem.Allocator,
         task: FileReadProcess.Task,
-        sink: ReadSink,
     ) !*FileReadProcess {
         const page = std.heap.pageSize();
         const raw = allocator.rawAlloc(BLOCK, .fromByteUnits(page), @returnAddress()) orelse
@@ -1730,7 +1406,6 @@ pub const WalReadFile = struct {
             .file = self,
             .task = task,
             .state = .read,
-            .sink = sink,
             .buf = buf,
             .file_len = file_len,
             .extent = file_len + chainLen(self, file_len / self.lba),
@@ -1763,55 +1438,10 @@ const testing = std.testing;
 // The write path (stage C)
 // ============================================================================
 
-/// The sink the tests drive by hand: `room` can refuse, `submit` counts the
-/// run it was handed and completes it at once unless `hold` is set. A held
-/// sink is how a test sees the battery's committed lines without the
-/// reclamation that follows a completed flush.
-pub const TestSink = struct {
-    pub var submits: usize = 0;
-    /// Buffers retired by the completions this sink made: a coalesced run
-    /// retires as many as it holds in one submission.
-    pub var retired: usize = 0;
-    pub var last_ordinal: u64 = 0;
-    pub var last_count: u32 = 0;
-    pub var hold: bool = true;
-    pub var refusal: ?WalError = null;
-
-    pub fn reset(hold_completions: bool) void {
-        submits = 0;
-        retired = 0;
-        last_ordinal = 0;
-        last_count = 0;
-        hold = hold_completions;
-        refusal = null;
-    }
-
-    fn room(ctx: ?*anyopaque, writer: *WalWriteFile) WalError!void {
-        _ = ctx;
-        _ = writer;
-        if (refusal) |err| return err;
-    }
-
-    fn submit(ctx: ?*anyopaque, writer: *WalWriteFile, ordinal: u64, count: u32) void {
-        _ = ctx;
-        std.debug.assert(writer.flush_in_flight);
-        submits += 1;
-        last_ordinal = ordinal;
-        last_count = count;
-        if (hold) return;
-        retired += count;
-        writer.flushComplete(count);
-    }
-
-    pub fn install(writer: *WalWriteFile) void {
-        writer.sink = .{ .room = room, .submit = submit };
-    }
-};
-
 /// Records every persisted control line in order, so a test can assert the
 /// terminator-before-commit rule and the commit-last shape.
 pub const PublishLog = struct {
-    const Entry = struct {
+    pub const Entry = struct {
         seq: u64,
         data_len: u32,
         crc: u32,
@@ -1819,28 +1449,23 @@ pub const PublishLog = struct {
         last_state: u128,
     };
 
-    pub var entries: [4096]Entry = undefined;
-    pub var len: usize = 0;
+    entries: [4096]Entry = undefined,
+    len: usize = 0,
 
-    pub fn reset() void {
-        len = 0;
+    pub fn reset(self: *PublishLog) void {
+        self.len = 0;
     }
 
-    fn hook(writer: *WalWriteFile, header: *BufferHeader) void {
-        _ = writer;
-        if (len >= entries.len) return;
-        entries[len] = .{
+    pub fn record(self: *PublishLog, header: *const BufferHeader) void {
+        if (self.len >= self.entries.len) return;
+        self.entries[self.len] = .{
             .seq = header.buffer_seq,
             .data_len = header.data_len,
             .crc = header.crc_running,
             .filled = header.flags & FLAG_FILLED != 0,
             .last_state = header.last_state,
         };
-        len += 1;
-    }
-
-    pub fn install(writer: *WalWriteFile) void {
-        writer.persist_hook = hook;
+        self.len += 1;
     }
 };
 
@@ -1917,31 +1542,6 @@ pub fn syntheticOffset(index: usize, lba: u32) u64 {
     const per_block = BLOCK / lba - 1;
     return @as(u64, index / per_block) * BLOCK + @as(u64, index % per_block) * lba;
 }
-
-/// Collects what a walk delivers, so a readout can be compared with what went
-/// in.
-pub const Delivered = struct {
-    states: [128]u128 = undefined,
-    ops: [128][]u8 = undefined,
-    len: usize = 0,
-
-    fn sink(ctx: ?*anyopaque, state_idx: u128, op: []const u8) anyerror!void {
-        const self: *Delivered = @ptrCast(@alignCast(ctx.?));
-        if (self.len >= self.states.len) return error.DeliveredTooMany;
-        self.states[self.len] = state_idx;
-        self.ops[self.len] = try testing.allocator.dupe(u8, op);
-        self.len += 1;
-    }
-
-    pub fn deinit(self: *Delivered) void {
-        for (self.ops[0..self.len]) |op| testing.allocator.free(op);
-        self.len = 0;
-    }
-
-    pub fn drain(self: *Delivered) ReadSink {
-        return .{ .ctx = self, .apply = sink };
-    }
-};
 
 /// Rewrites the scratch file with the first `len` bytes of `content`, flipping
 /// the byte at `flip` when there is one.

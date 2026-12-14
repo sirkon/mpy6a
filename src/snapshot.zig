@@ -74,22 +74,38 @@ pub const CompositeWriter = struct {
     /// is already in the new file. Each side chains from its own head — both
     /// sit at the clone state `Y` — and only an event both sides accepted is
     /// queued, because only that event can ever be complete.
-    pub fn write(self: *CompositeWriter, new_state_idx: u128, data: []u8) wal.WalError!void {
+    pub fn write(self: *CompositeWriter, host: Host, new_state_idx: u128, data: []u8) wal.WalError!void {
         self.failed_side = null;
 
+        self.prepareSide(host, self.new, data.len) catch |err| {
+            self.failed_side = .new;
+            return err;
+        };
         self.new.write(new_state_idx, self.new.head, data) catch |err| {
             self.failed_side = .new;
             return err;
         };
         const end_new = self.new.trackedExtent();
+        pumpWalFlush(host, self.new);
 
+        self.prepareSide(host, self.old, data.len) catch |err| {
+            self.failed_side = .old;
+            return err;
+        };
         self.old.write(new_state_idx, self.old.head, data) catch |err| {
             self.failed_side = .old;
             return err;
         };
         const end_old = self.old.trackedExtent();
+        pumpWalFlush(host, self.old);
 
         try self.pending.append(self.allocator, .{ .end_new = end_new, .end_old = end_old });
+    }
+
+    fn prepareSide(_: *CompositeWriter, host: Host, writer: *wal.WalWriteFile, data_len: usize) wal.WalError!void {
+        if (!writer.wouldFlush(data_len)) return;
+        if (!host.ring.slots.hasFree()) return error.NoFreeSlots;
+        if (!host.ring.sqstream.hasRoom()) return error.RingFull;
     }
 
     /// Reports every FIFO-head event both sides' flushes have covered (§5).
@@ -123,8 +139,7 @@ pub const CompositeWriter = struct {
     /// one flush is ever in flight per writer, so the drain that waits for this
     /// is bounded.
     pub fn quiet(self: *const CompositeWriter) bool {
-        return !self.new.flush_in_flight and !self.new.flush_pending and
-            !self.old.flush_in_flight and !self.old.flush_pending;
+        return self.new.isQuiet() and self.old.isQuiet();
     }
 };
 
@@ -292,7 +307,6 @@ pub const State = struct {
         };
         // The writer owns the descriptor now.
         host.ctrl.disownFd(&job.fd);
-        new_writer.attachStream(&host.ring.sqstream, &host.ring.slots);
 
         // Step 4: the composite. The pair's write interface is new-first, then
         // old, for the window's duration; the old writer stays registered.
@@ -579,14 +593,15 @@ pub const State = struct {
 
     /// The two writers are quiet, or there is no window: the pump may continue.
     ///
-    /// Not `close`'s `awaitFlush`: that retires and drops foreign completions,
-    /// which mid-service would strand another pair's writer with its flush flag
-    /// stuck. At most one flush is ever in flight per writer, and a parked
-    /// submission is retried on every pass, so the loop terminates.
-    pub fn drainQuiet(self: *State) bool {
+    /// Unlike `flushWriterOnRing`, this does not retire and drop foreign
+    /// completions, which mid-service would strand another pair's writer with
+    /// its flush flag stuck. At most one flush is ever in flight per writer,
+    /// and a parked submission is retried on every pass, so the loop
+    /// terminates.
+    pub fn drainQuiet(self: *State, host: Host) bool {
         const window = if (self.window) |*w| w else return true;
-        retryParkedFlush(window.new);
-        retryParkedFlush(window.old);
+        retryParkedFlush(host, window.new);
+        retryParkedFlush(host, window.old);
         return window.quiet();
     }
 
@@ -1007,10 +1022,69 @@ pub const Elephant = struct {
     }
 };
 
-/// Retries a submission backpressure parked: its own writer cannot re-drive it
-/// without a write, and no completion is owed for it.
-fn retryParkedFlush(writer: *wal.WalWriteFile) void {
-    if (writer.flush_pending and !writer.flush_in_flight) writer.driveFlush();
+/// Submits one flush run of `writer` through `ring`, or parks it when the
+/// ring cannot take it. The caller is the single owner of this ring path.
+fn pumpWalFlushOnRing(ring: *resources.RingStuff, writer: *wal.WalWriteFile) void {
+    const op = writer.nextFlush() orelse return;
+    const task_idx = ring.slots.add(.{ .wal_flush = .{ .writer = writer } }) catch {
+        writer.parkFlush();
+        return;
+    };
+    ring.sqstream.pushWriteOffset(
+        res_handle.borrow(&writer.fd),
+        task_idx,
+        op.offset,
+        op.data.ptr,
+        op.data.len,
+        .{},
+        std.os.linux.RWF.DSYNC,
+    ) orelse {
+        ring.slots.del(task_idx);
+        writer.parkFlush();
+        return;
+    };
+    ring.sqstream.commit() catch {
+        ring.slots.del(task_idx);
+        writer.fault(.IO);
+        return;
+    };
+}
+
+/// Submits one flush run of `writer` through the host's ring.
+pub fn pumpWalFlush(host: Host, writer: *wal.WalWriteFile) void {
+    pumpWalFlushOnRing(host.ring, writer);
+}
+
+/// Retries a submission backpressure parked through the host's ring.
+fn retryParkedFlush(host: Host, writer: *wal.WalWriteFile) void {
+    if (writer.flush_pending and !writer.flush_in_flight) pumpWalFlush(host, writer);
+}
+
+/// Runs one writer's flushes synchronously on a ring until it is quiet:
+/// foreign completions retire their slots, and its own feed `onFlushDone`.
+pub fn flushWriterOnRing(ring: *resources.RingStuff, writer: *wal.WalWriteFile) void {
+    while (true) {
+        if (!writer.flush_in_flight) {
+            pumpWalFlushOnRing(ring, writer);
+            if (writer.isQuiet()) return;
+        }
+        const cqe = ring.ring.popCQE() orelse {
+            ring.ring.park();
+            continue;
+        };
+        const ctx = ring.slots.get(cqe.taskIdx());
+        ring.slots.del(cqe.taskIdx());
+        if (ctx) |task| switch (task) {
+            .wal_flush => |flush| if (flush.writer == writer) {
+                if (cqe.res < 0) {
+                    writer.onFlushDone(.{ .err = cqe.errno() });
+                } else {
+                    writer.onFlushDone(.{ .ok = @intCast(cqe.res) });
+                }
+            },
+            else => {},
+        };
+    }
 }
 
 /// Arms the repeating snapshot ticker (§1.1): one timeout CQE per period,
@@ -1034,18 +1108,62 @@ pub fn armTicker(host: Host) void {
     ring.ring.streamedSQ(&ring.sqstream);
 }
 
-/// The startup replay's sink: the record's state becomes `st.state` before the
-/// op is applied, which is `applyIndexOp`'s contract.
+/// The startup replay's consumer: the record's state becomes `st.state` before
+/// the op is applied, which is `applyIndexOp`'s contract.
 const StartupReplay = struct {
     ctrl: *resources.Controller,
     st: *state.IndexState,
 
-    fn apply(ctx: ?*anyopaque, state_idx: u128, op: []const u8) anyerror!void {
-        const self: *StartupReplay = @ptrCast(@alignCast(ctx.?));
+    fn applyRecord(self: *StartupReplay, state_idx: u128, op: []const u8) anyerror!void {
         self.st.state = state_idx;
         _ = try self.ctrl.applyIndexOp(self.st, .{ .create = .{ .compensator = "marker", .payload = op } });
     }
 };
+
+fn armReadOnRing(ring: *resources.RingStuff, process: *wal.FileReadProcess, request: wal.FileReadProcess.Request) !void {
+    const task_idx = ring.slots.add(.{ .file_read = .{
+        .file_process = process,
+        .offset = request.offset,
+        .buf = request.dst,
+    } }) catch return error.NoFreeSlots;
+
+    if (ring.sqstream.pushReadOffset(process.file.fd, task_idx, request.offset, request.dst, .{}) == null) {
+        ring.slots.del(task_idx);
+        return error.RingFull;
+    }
+    ring.sqstream.commit() catch |err| {
+        ring.slots.del(task_idx);
+        return err;
+    };
+}
+
+fn readBlockOnRing(ring: *resources.RingStuff, process: *wal.FileReadProcess, request: wal.FileReadProcess.Request) !usize {
+    while (true) {
+        armReadOnRing(ring, process, request) catch |err| switch (err) {
+            error.RingFull => {
+                try ring.sqstream.commit();
+                continue;
+            },
+            else => return err,
+        };
+        break;
+    }
+
+    while (true) {
+        const cqe = ring.ring.popCQE() orelse {
+            ring.ring.park();
+            continue;
+        };
+        const mine = if (ring.slots.get(cqe.taskIdx())) |ctx| switch (ctx) {
+            .file_read => |read| read.file_process == process,
+            else => false,
+        } else false;
+        ring.slots.del(cqe.taskIdx());
+        if (!mine) continue;
+        if (cqe.res < 0) return error.IO;
+        return @intCast(cqe.res);
+    }
+}
 
 /// One pair's cold startup sequence (designs/SNAPSHOTS.md §7.1), in the
 /// pinned order: the adoption rule before any open, the registry's last line,
@@ -1058,7 +1176,7 @@ const StartupReplay = struct {
 /// The replay floor is the snapshot's base state — the registry line's
 /// `"state"` key — not the walked head: the walk lands on the *last* record,
 /// and the records a restart must apply are exactly the ones between the
-/// snapshot and that head. The sink moves `st.state` through each of them, so
+/// snapshot and that head. The replay moves `st.state` through each of them, so
 /// the pair ends at the walked head.
 pub fn recoverPair(
     ctrl: *resources.Controller,
@@ -1157,9 +1275,8 @@ pub fn recoverPairInto(
     // The battery outlives the process, so the walk sees the tail a crash
     // left and `head` is the truth both modes share (§7.1).
     st.state = writer.head;
-    writer.attachStream(&ring.sqstream, &ring.slots);
 
-    // The bring-tail after the attach, since it flushes (§7.1 step 5).
+    // The bring-tail before the replay, since it flushes (§7.1 step 5).
     switch (adoption) {
         .aborted => |abort| {
             var tail = resources.Controller.TailSink.init(ctrl.allocator);
@@ -1176,12 +1293,22 @@ pub fn recoverPairInto(
     defer ctrl.walCloseRead(reader);
 
     var replay = StartupReplay{ .ctrl = ctrl, .st = st };
-    const process = try reader.beginRead(ctrl.allocator, .{ .seek_then_read = winning.state }, .{
-        .ctx = &replay,
-        .apply = StartupReplay.apply,
-    });
+    const process = try reader.beginRead(ctrl.allocator, .{ .seek_then_read = winning.state });
     defer reader.endRead(ctrl.allocator, process);
-    try process.drive(.{ .stream = &ring.sqstream, .slots = &ring.slots });
+
+    var pending = try process.advance();
+    while (!process.done) {
+        if (pending) |request| {
+            const file_bytes = try readBlockOnRing(ring, process, request);
+            process.consume(file_bytes);
+            pending = null;
+        }
+        while (try process.nextRecord()) |record| {
+            try replay.applyRecord(record.state_idx, record.op);
+        }
+        if (process.done) break;
+        pending = try process.advance();
+    }
 }
 
 /// The config every moved tick test starts from: one front, one index, a tmpfs
@@ -1237,10 +1364,12 @@ pub fn cqeBefore(ring: *zigring.Ring, deadline_ns: u64) ?zigring.CQE {
 
 /// Tears a synthetic window down without an elephant: the new writer is the
 /// caller's, the pair's writer stays registered.
-pub fn dropWindow(ctrl: *resources.Controller, st: *State) void {
+pub fn dropWindow(host: Host, st: *State) void {
     if (st.window) |*window| {
-        ctrl.closeWalWrite(null, window.new);
-        window.pending.deinit(ctrl.allocator);
+        flushWriterOnRing(host.ring, window.new);
+        std.debug.assert(window.new.isQuiet());
+        host.ctrl.closeWalWrite(null, window.new);
+        window.pending.deinit(host.ctrl.allocator);
         st.window = null;
     }
 }
@@ -1269,9 +1398,15 @@ pub fn stepWindowCQE(ctrl: *resources.Controller, host: Host, st: *State, cqe: z
     const ctx = ctrl.rings[host.ring_idx].slots.get(cqe.taskIdx()) orelse return;
     switch (ctx) {
         .wal_flush => |flush| {
-            flush.writer.flushResult(cqe);
+            ctrl.rings[host.ring_idx].slots.del(cqe.taskIdx());
+            if (cqe.res < 0) {
+                flush.writer.onFlushDone(.{ .err = cqe.errno() });
+            } else {
+                flush.writer.onFlushDone(.{ .ok = @intCast(cqe.res) });
+            }
             st.onFlush(host, flush.writer);
             st.onWriterFault(host, flush.writer);
+            if (!flush.writer.faulted) pumpWalFlush(host, flush.writer);
         },
         else => {},
     }
@@ -1280,7 +1415,7 @@ pub fn stepWindowCQE(ctrl: *resources.Controller, host: Host, st: *State, cqe: z
 /// Runs the pump's continuation to quiescence without the index's loop.
 pub fn drainToQuiet(ctrl: *resources.Controller, host: Host, st: *State) void {
     while (st.drainPending()) {
-        if (st.drainQuiet()) {
+        if (st.drainQuiet(host)) {
             st.onDrained(host);
             continue;
         }
@@ -1291,26 +1426,6 @@ pub fn drainToQuiet(ctrl: *resources.Controller, host: Host, st: *State) void {
         ctrl.rings[host.ring_idx].ring.park();
     }
 }
-
-/// A sink that holds every submission: the test decides when a flush completes
-/// and observes the both-sides rule one frontier at a time.
-pub const HoldFlush = struct {
-    fn room(ctx: ?*anyopaque, writer: *wal.WalWriteFile) wal.WalError!void {
-        _ = ctx;
-        _ = writer;
-    }
-
-    fn submit(ctx: ?*anyopaque, writer: *wal.WalWriteFile, ordinal: u64, count: u32) void {
-        _ = ctx;
-        _ = writer;
-        _ = ordinal;
-        _ = count;
-    }
-
-    pub fn install(writer: *wal.WalWriteFile) void {
-        writer.sink = .{ .room = room, .submit = submit };
-    }
-};
 
 // ============================================================================
 // Startup recovery (§7.1)

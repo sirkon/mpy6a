@@ -43,7 +43,6 @@ pub const Frame = struct {
     /// wired. The snapshot clones the pair's own log and the horizon map;
     /// without consensus the sections stay empty.
     logs: []const state.Log = &.{},
-    stream_io: wal.FileReadProcess.Io,
     /// The consensus driver, once `run` has wired it. Without it no record can
     /// be authored, so the wheel ticker has nothing to plan.
     logic: ?*consensus_driver.IndexLogic = null,
@@ -75,6 +74,27 @@ pub const Frame = struct {
             .logs = self.logs,
         };
     }
+
+    /// The due replay-queue head for `host`, with the one clock read the pass
+    /// captured. Pure inspection: no mutation and no planning.
+    pub fn peekDueHead(self: *Frame, host_idx: u8) consensus_driver.PlanError!?consensus_driver.DueHead {
+        const queue = &self.data_sets[host_idx].replay_queue;
+        const now_ns = resources.nowRealtimeNs();
+        const retry_time = (try queue.peekRetryTime()) orelse return null;
+        if (retry_time > now_ns) return null;
+
+        const session_id = (try queue.peekSessionId()) orelse return null;
+        const guarded = if (self.logic) |logic| logic.tickerGuarded(host_idx, session_id) else false;
+        if (guarded) return null;
+
+        const blob = (try queue.peek()) orelse return null;
+        const name = try replay_queue.compensatorOf(blob);
+        return .{
+            .compensator_id = self.ctrl.compensatorIdOf(name),
+            .session_id = session_id,
+            .now_ns = now_ns,
+        };
+    }
 };
 
 /// Runs the index thread to completion. `role` is the role the thread derived
@@ -85,13 +105,6 @@ pub fn run(ctrl: *resources.Controller, role: resources.Role, logger: *resources
     const log = &logger.logger;
 
     log.info("index started", .{ .ring_idx = role.index.ring_idx, .inbox = role.index.inbox_idx });
-
-    // The thread's completion dispatch: its own ring's stream window and slot
-    // table, where a WAL read arms its block reads (§6).
-    const stream_io = wal.FileReadProcess.Io{
-        .stream = &ring.sqstream,
-        .slots = &ring.slots,
-    };
 
     // One data set per member of the replication group, indexed by host_idx;
     // the own data set sits at the configured host slot. The group is sized by
@@ -180,7 +193,6 @@ pub fn run(ctrl: *resources.Controller, role: resources.Role, logger: *resources
         .data_sets = data_sets,
         .logs = consensus.logs,
         .logic = &logic,
-        .stream_io = stream_io,
     };
     // The client side of the thread: its own connection pool and the ring's
     // fixed-file table. Both exist for the whole service loop, and the table is
@@ -421,20 +433,15 @@ pub fn dispatch(frame: *Frame, view: cqe_view.CQEView) void {
             .predicate_timeout => |leaf| if (linkEntry(frame, leaf.link.host_idx)) |entry| onPredicateTimeout(frame, entry, leaf),
             .keepalive_tick => |leaf| if (linkEntry(frame, leaf.link.host_idx)) |entry| onKeepaliveTick(frame, entry, leaf),
         },
-        // The WAL keeps its CQE API, so its two leaves are the only place a
-        // view becomes a completion again (§4.3). Each of them splices the
-        // completion index itself, which is why the placeholder takes that
-        // index back first: see `holdRetiredSlot`.
+        // The dispatcher retired the completion's slot; the flush leaf only
+        // steps the writer and the read leaf pulls what the completed block
+        // landed before arming the next one.
         .wal => |wal_event| switch (wal_event) {
             .flush => |leaf| {
-                const held = holdRetiredSlot(frame, .{ .wal = wal_event });
-                defer if (held) |task_idx| releaseHeldSlot(frame, task_idx);
-                onWalFlush(frame, leaf.task_idx, leaf.writer, .{ .count = leaf.wrote });
+                onWalFlush(frame, leaf.writer, .{ .ok = leaf.wrote });
             },
             .file_read => |leaf| {
-                const held = holdRetiredSlot(frame, .{ .wal = wal_event });
-                defer if (held) |task_idx| releaseHeldSlot(frame, task_idx);
-                onWalRead(frame, leaf.task_idx, leaf.process, leaf.offset, .{ .count = leaf.got });
+                onWalRead(frame, leaf.process, leaf.offset, .{ .ok = leaf.got });
             },
         },
     }
@@ -554,18 +561,13 @@ fn dispatchReject(frame: *Frame, reject: cqe_view.Reject, failed: ?slots.TaskCtx
                 .link = cqe_view.linkOf(tick),
                 .final = reject.final,
             }),
-        // A refused WAL operation: the errno goes into the same result union
-        // the accepted path uses, and the leaf turns it back into a
-        // completion. Its own `del` is the only splice, as in `dispatch`.
+        // A refused WAL operation: the errno goes into the same result leaf
+        // the accepted path uses. The dispatcher already retired the slot.
         .wal_flush => |flush| {
-            const held = holdRetiredSlot(frame, .{ .ioring_reject = reject });
-            defer if (held) |task_idx| releaseHeldSlot(frame, task_idx);
-            onWalFlush(frame, reject.task_idx, flush.writer, .{ .failed = reject.errno });
+            onWalFlush(frame, flush.writer, .{ .err = reject.errno });
         },
         .file_read => |read| {
-            const held = holdRetiredSlot(frame, .{ .ioring_reject = reject });
-            defer if (held) |task_idx| releaseHeldSlot(frame, task_idx);
-            onWalRead(frame, reject.task_idx, read.file_process, read.offset, .{ .failed = reject.errno });
+            onWalRead(frame, read.file_process, read.offset, .{ .err = reject.errno });
         },
         // Front-owned contexts: their completions are dispatched on the front's
         // own ring, so this dispatcher never sees them.
@@ -605,39 +607,6 @@ fn failedLink(task_idx: u64, ctx: anytype) cqe_view.LinkEvent {
     return .{ .task_idx = task_idx, .link = cqe_view.linkOf(ctx) };
 }
 
-/// Keeps the dispatcher's retirement from being spliced twice on the WAL rows.
-///
-/// A WAL leaf cannot avoid splicing: `src/wal.zig` owns it, and both
-/// `WalWriteFile.flushResult` (through `WalFlushSink.retire`) and
-/// `FileReadProcess.onCQE` retire the completion index before doing anything
-/// else. `zigring.Slots.del` is **not** idempotent — it pushes the index onto
-/// the free list unconditionally — so a second `del` of one index leaves it
-/// there twice, and the next two `add`s hand the same index to two live
-/// operations: their completions then retire each other's slots and the ring
-/// corrupts. Since the dispatcher has already retired the slot, the WAL arms
-/// take the index back with an idle placeholder, so the leaf's own `del` is the
-/// single splice; `releaseHeldSlot` gives the placeholder back when the leaf
-/// did not retire it (a synchronous sink owes no completion at all).
-///
-/// Both helpers stay until `src/wal.zig` stops taking completions. Every other
-/// domain retires in `dispatch` alone and needs neither.
-fn holdRetiredSlot(frame: *Frame, view: cqe_view.CQEView) ?u64 {
-    const task_idx = retireSlot(view) orelse return null;
-    // `Slots` hands out its most recently freed index first, so the placeholder
-    // lands on exactly the index the dispatcher just retired.
-    const held = frame.ring.slots.add(.idle) catch return null;
-    std.debug.assert(held == task_idx);
-    return held;
-}
-
-/// Frees the placeholder `holdRetiredSlot` took, unless the leaf has already
-/// retired it (and may have armed a new operation on the index).
-fn releaseHeldSlot(frame: *Frame, task_idx: u64) void {
-    const ctx = frame.ring.slots.get(task_idx) orelse return;
-    if (std.meta.activeTag(ctx) != .idle) return;
-    frame.ring.slots.del(task_idx);
-}
-
 /// Releases a cross-task slot, then re-captures the stream window's cursors.
 ///
 /// The view holds the payload by value, so the producer may reuse the slot at
@@ -649,56 +618,111 @@ fn takeCrossTask(frame: *Frame, cross_slot: u32) void {
     frame.snap.resync(frame.host());
 }
 
-/// What one WAL operation reported: the bytes it moved, or the OS error.
-const WalResult = union(enum) { count: u64, failed: std.os.linux.E };
+/// What one WAL read operation reported: bytes landed, or the OS error.
+const ReadDone = union(enum) { ok: usize, err: std.os.linux.E };
 
-/// The completion the WAL's own API expects, rebuilt from a leaf's result.
-///
-/// `src/wal.zig` keeps its CQE API — rewriting it is a later step — so this and
-/// the two leaves below are the only place a view becomes a completion again
-/// (§4.3): `res` carries the count, or the negated errno, and no flag is set.
-///
-/// Public only so the bridge's vectors can be asserted directly; nothing
-/// outside this file builds a completion with it.
-pub fn walCQE(task_idx: u64, result: WalResult) zigring.CQE {
-    const res: i32 = switch (result) {
-        .count => |count| @intCast(count),
-        .failed => |errno| -@as(i32, @intCast(@backingInt(errno))),
+/// Submits one flush run of `writer` through this thread's ring, parking it
+/// when the window or slot table refuses it.
+pub fn pumpWalFlush(frame: *Frame, writer: *wal.WalWriteFile) void {
+    const op = writer.nextFlush() orelse return;
+    const task_idx = frame.ring.slots.add(.{ .wal_flush = .{ .writer = writer } }) catch {
+        writer.parkFlush();
+        return;
     };
-    return .{ .user_data = task_idx, .res = res, .flags = 0 };
+    frame.ring.sqstream.pushWriteOffset(
+        res_handle.borrow(&writer.fd),
+        task_idx,
+        op.offset,
+        op.data.ptr,
+        op.data.len,
+        .{},
+        std.os.linux.RWF.DSYNC,
+    ) orelse {
+        frame.ring.slots.del(task_idx);
+        writer.parkFlush();
+        return;
+    };
+    frame.ring.sqstream.commit() catch {
+        frame.ring.slots.del(task_idx);
+        writer.fault(.IO);
+        return;
+    };
 }
 
-/// One WAL flush completion.
-///
-/// A negative `res` stops the writer and then the thread; a whole run advances
-/// the queue. Either way the window's bookkeeping runs after `flushResult`, so
-/// it reads the queue the completion just moved (§3.5).
-fn onWalFlush(frame: *Frame, task_idx: u64, writer: *wal.WalWriteFile, result: WalResult) void {
-    writer.flushResult(walCQE(task_idx, result));
-    // The window's completions follow both sides' frontiers: an event is
-    // durable only once the last of the two has covered it (§5).
+/// One WAL flush completion: retire the writer's run, update the window's
+/// frontiers and fault state, then submit its next run.
+fn onWalFlush(frame: *Frame, writer: *wal.WalWriteFile, done: wal.FlushDone) void {
+    writer.onFlushDone(done);
     frame.snap.onFlush(frame.host(), writer);
     frame.snap.onWriterFault(frame.host(), writer);
+    if (!writer.faulted) pumpWalFlush(frame, writer);
 }
 
-/// One block of a WAL read walk: the block lands and the next one arms.
+/// One block of a WAL read walk: the block lands, its records are pulled out,
+/// and the next block arms.
 fn onWalRead(
     frame: *Frame,
-    task_idx: u64,
     process: *wal.FileReadProcess,
     offset: u64,
-    result: WalResult,
+    done: ReadDone,
 ) void {
-    process.onCQE(frame.stream_io, walCQE(task_idx, result)) catch |err| {
-        frame.logger.logger.err("wal read failed", .{
-            .ring_idx = frame.ring_idx,
-            .offset = offset,
-            .err = @errorName(err),
-        });
-        // A negative `res` on a WAL read is the stop's second trigger;
-        // backpressure or a refused op only stops this walk.
-        if (err == error.IO) frame.snap.onReadFault(frame.host());
-    };
+    switch (done) {
+        .err => logWalReadFailure(frame, offset, error.IO),
+        .ok => |got| {
+            process.consume(got);
+            while (true) {
+                while (true) {
+                    const maybe = process.nextRecord() catch |err| {
+                        logWalReadFailure(frame, offset, err);
+                        return;
+                    };
+                    const record = maybe orelse break;
+                    _ = record;
+                }
+                if (process.done) return;
+
+                const request = process.advance() catch |err| {
+                    logWalReadFailure(frame, offset, err);
+                    return;
+                };
+                const block = request orelse {
+                    // A battery-only block was prepared; drain it on the next
+                    // pass before advancing again.
+                    continue;
+                };
+                const task_idx = frame.ring.slots.add(.{ .file_read = .{
+                    .file_process = process,
+                    .offset = block.offset,
+                    .buf = block.dst,
+                } }) catch |err| {
+                    logWalReadFailure(frame, offset, err);
+                    return;
+                };
+                if (frame.ring.sqstream.pushReadOffset(process.file.fd, task_idx, block.offset, block.dst, .{}) == null) {
+                    frame.ring.slots.del(task_idx);
+                    logWalReadFailure(frame, offset, error.RingFull);
+                    return;
+                }
+                frame.ring.sqstream.commit() catch |err| {
+                    frame.ring.slots.del(task_idx);
+                    logWalReadFailure(frame, offset, err);
+                    return;
+                };
+                return;
+            }
+        },
+    }
+}
+
+fn logWalReadFailure(frame: *Frame, offset: u64, err: anyerror) void {
+    frame.logger.logger.err("wal read failed", .{
+        .ring_idx = frame.ring_idx,
+        .offset = offset,
+        .err = @errorName(err),
+    });
+    // A negative `res` on a WAL read is the stop's second trigger;
+    // backpressure or a refused op only stops this walk.
+    if (err == error.IO) frame.snap.onReadFault(frame.host());
 }
 
 /// The link table of this index thread, or null when the transport is dark.
@@ -4063,7 +4087,7 @@ pub fn onPeerClose(frame: *Frame, view: cqe_view.LinkEvent) void {
 /// it never runs while a window holds an uncommitted cursor.
 pub fn drainPump(frame: *Frame) void {
     while (frame.snap.drainPending()) {
-        if (frame.snap.drainQuiet()) {
+        if (frame.snap.drainQuiet(frame.host())) {
             frame.snap.onDrained(frame.host());
             continue;
         }
@@ -4082,7 +4106,7 @@ pub fn pumpWindow(frame: *Frame) void {
             drainPump(frame);
             continue;
         }
-        if (frame.snap.drainQuiet()) return;
+        if (frame.snap.drainQuiet(frame.host())) return;
         if (frame.ring.ring.popCQE()) |cqe| {
             stepCQE(frame, cqe);
             continue;
@@ -4146,21 +4170,41 @@ fn onWheelDue(frame: *Frame) void {
 /// `commitMutation` takes them: a plan the driver returns is always committed.
 fn compensationTick(frame: *Frame) void {
     const logic = frame.logic orelse return;
+    const host = wheelHost(frame);
 
-    var view = WheelView{ .frame = frame };
-    const planned = logic.onWheelTicker(wheelHost(frame), view.ticker()) catch |err| {
-        switch (err) {
-            error.Backpressured => {},
-            else => frame.logger.logger.err("wheel ticker planning failed", .{
-                .ring_idx = frame.ring_idx,
-                .err = @errorName(err),
-            }),
-        }
+    const head = frame.peekDueHead(host) catch |err| {
+        logWheelError(frame, err);
         return;
-    };
-    const plans = planned orelse return;
-    commitPlans(frame, wheelHost(frame), plans.slice());
+    } orelse return;
+
+    const conn: consensus_driver.WheelConn = if (suitableConn(frame, head.compensator_id))
+        .suitable
+    else if (freeAddress(frame, head.compensator_id)) |addr_idx|
+        .{ .free_addr = addr_idx }
+    else
+        .unavailable;
+
+    const planned = logic.onWheelTicker(host, head, conn) catch |err| {
+        logWheelError(frame, err);
+        return;
+    } orelse return;
+
+    commitPlans(frame, host, planned.slice());
+    switch (conn) {
+        .free_addr => |addr_idx| requestAddress(frame, head.compensator_id, addr_idx),
+        else => {},
+    }
     answerReady(frame);
+}
+
+fn logWheelError(frame: *Frame, err: consensus_driver.PlanError) void {
+    switch (err) {
+        error.Backpressured => {},
+        else => frame.logger.logger.err("wheel ticker planning failed", .{
+            .ring_idx = frame.ring_idx,
+            .err = @errorName(err),
+        }),
+    }
 }
 
 /// The index's own host slot: the log its thread authors into.
@@ -4172,37 +4216,6 @@ fn ownHost(frame: *const Frame) u8 {
 fn wheelHost(frame: *const Frame) u8 {
     return ownHost(frame);
 }
-
-/// The ticker's view of the connection pool: which name has a usable
-/// connection, which address of a name is still unclaimed, and how to ask the
-/// front for one (§7.5).
-const WheelView = struct {
-    frame: *Frame,
-
-    fn ticker(self: *WheelView) consensus_driver.TickerView {
-        return .{
-            .ctx = self,
-            .has_suitable = hasSuitable,
-            .free_addr = freeAddr,
-            .request_addr = requestAddr,
-        };
-    }
-
-    fn hasSuitable(ctx: *anyopaque, compensator_id: u16) bool {
-        const self: *WheelView = @ptrCast(@alignCast(ctx));
-        return suitableConn(self.frame, compensator_id);
-    }
-
-    fn freeAddr(ctx: *anyopaque, compensator_id: u16) ?u8 {
-        const self: *WheelView = @ptrCast(@alignCast(ctx));
-        return freeAddress(self.frame, compensator_id);
-    }
-
-    fn requestAddr(ctx: *anyopaque, compensator_id: u16, addr_idx: u8) void {
-        const self: *WheelView = @ptrCast(@alignCast(ctx));
-        requestAddress(self.frame, compensator_id, addr_idx);
-    }
-};
 
 /// Whether a name has a connection the policy allows: green, yellow, or red
 /// under `ignore_red`.
@@ -4311,22 +4324,6 @@ pub const e2e_records: usize = 6;
 pub const e2e_op_len: usize = 494;
 pub const e2e_tag: u128 = 0x2000;
 
-/// The readout's sink: the record's state goes into the data set first and the
-/// op is applied after — `applyIndexOp`'s contract, and the reason the sink
-/// receives the state separately.
-pub const Replay = struct {
-    ctrl: *resources.Controller,
-    st: *state.IndexState,
-    applied: usize = 0,
-
-    pub fn apply(ctx: ?*anyopaque, state_idx: u128, op: []const u8) anyerror!void {
-        const self: *Replay = @ptrCast(@alignCast(ctx.?));
-        self.st.state = state_idx;
-        _ = try self.ctrl.applyIndexOp(self.st, .{ .create = .{ .compensator = "marker", .payload = op } });
-        self.applied += 1;
-    }
-};
-
 /// The config every Stage E test starts from: one front, one index, a plain
 /// battery, and an explicit elephant count and snapshot block.
 pub fn testConfig(dir: []const u8, hosts: u32, elephants: u16, snapshots: config.Snapshots) !config.Config {
@@ -4376,10 +4373,6 @@ pub fn testFrame(
         .ring_idx = ring_idx,
         .index_idx = 0,
         .data_sets = data_sets,
-        .stream_io = .{
-            .stream = &ctrl.rings[ring_idx].sqstream,
-            .slots = &ctrl.rings[ring_idx].slots,
-        },
     };
 }
 
@@ -4556,6 +4549,8 @@ pub const DemandFixture = struct {
 /// caller's, the pair's writer stays registered.
 pub fn dropWindow(frame: *Frame) void {
     if (frame.snap.window) |*window| {
+        drainWriterQuiet(frame, window.new);
+        std.debug.assert(window.new.isQuiet());
         frame.ctrl.closeWalWrite(null, window.new);
         window.pending.deinit(frame.ctrl.allocator);
         frame.snap.window = null;
@@ -4580,33 +4575,6 @@ pub fn pairControlLine(ctrl: *resources.Controller) *wal.BufferHeader {
     );
 }
 
-/// A sink whose admission pre-check passes once and then refuses once: the
-/// write is accepted, its submission parks, and the drain's retry takes it.
-pub const ParkOnceSink = struct {
-    pub var calls: u32 = 0;
-
-    pub fn reset() void {
-        calls = 0;
-    }
-
-    fn room(ctx: ?*anyopaque, writer: *wal.WalWriteFile) wal.WalError!void {
-        _ = ctx;
-        _ = writer;
-        calls += 1;
-        if (calls == 2) return error.NoFreeSlots;
-    }
-
-    fn submit(ctx: ?*anyopaque, writer: *wal.WalWriteFile, ordinal: u64, count: u32) void {
-        _ = ctx;
-        _ = ordinal;
-        writer.flushComplete(count);
-    }
-
-    pub fn install(writer: *wal.WalWriteFile) void {
-        writer.sink = .{ .room = room, .submit = submit };
-    }
-};
-
 // ============================================================================
 // Stage J: the end-to-end gate and the PMEM-shape crash matrix
 // ============================================================================
@@ -4614,8 +4582,11 @@ pub const ParkOnceSink = struct {
 /// Steps the thread's own completions until `writer` has no flush in flight and
 /// none parked: the standalone pair writer's version of the window drain.
 pub fn drainWriterQuiet(frame: *Frame, writer: *wal.WalWriteFile) void {
-    while (writer.flush_in_flight or writer.flush_pending) {
-        if (writer.flush_pending and !writer.flush_in_flight) writer.driveFlush();
+    while (true) {
+        if (!writer.flush_in_flight) {
+            pumpWalFlush(frame, writer);
+            if (writer.isQuiet()) return;
+        }
         if (frame.ring.ring.popCQE()) |cqe| {
             stepCQE(frame, cqe);
             continue;
@@ -4653,37 +4624,6 @@ pub fn j2Op(state_idx: u128) [j2_op_len]u8 {
     for (&op, 0..) |*byte, i| byte.* = @truncate(i *% 13 +% seed *% 7 +% 3);
     return op;
 }
-
-/// A synchronous sink that also writes the buffer into the file, the way a
-/// PMEM flush's `RWF.DSYNC` `pwrite` does; `flushComplete` then publishes the
-/// resume terminator into the battery.
-pub const J2FileSink = struct {
-    fn room(ctx: ?*anyopaque, writer: *wal.WalWriteFile) wal.WalError!void {
-        _ = ctx;
-        _ = writer;
-    }
-
-    fn submit(ctx: ?*anyopaque, writer: *wal.WalWriteFile, ordinal: u64, count: u32) void {
-        _ = ctx;
-        const data = writer.runData(ordinal, count);
-        const base: posix.off_t = @intCast(ordinal * @as(u64, writer.lba));
-        var done: usize = 0;
-        while (done < data.len) {
-            const res = std.os.linux.pwrite(res_handle.borrow(&writer.fd), data[done..].ptr, data.len - done, base + @as(posix.off_t, @intCast(done)));
-            const errno = std.os.linux.errno(res);
-            if (errno != .SUCCESS) {
-                writer.fault(errno);
-                return;
-            }
-            done += res;
-        }
-        writer.flushComplete(count);
-    }
-
-    pub fn install(writer: *wal.WalWriteFile) void {
-        writer.sink = .{ .room = room, .submit = submit };
-    }
-};
 
 pub fn j2Area(ctrl: *resources.Controller, area_idx: usize) wal.Area {
     const start = area_idx * ctrl.wal_area_stride;

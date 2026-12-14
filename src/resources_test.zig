@@ -2351,6 +2351,38 @@ test "crash row post-swap: the new pair is ordinary" {
     );
 }
 
+/// Synchronously drains a writer's flush batches into its own file.
+fn flushSyncToFile(writer: *wal.WalWriteFile) void {
+    while (writer.nextFlush()) |op| {
+        var done: usize = 0;
+        while (done < op.data.len) {
+            const at: posix.off_t = @intCast(op.offset + done);
+            const res = std.os.linux.pwrite(
+                res_handle.borrow(&writer.fd),
+                op.data[done..].ptr,
+                op.data.len - done,
+                at,
+            );
+            const errno = std.os.linux.errno(res);
+            if (errno != .SUCCESS) {
+                writer.onFlushDone(.{ .err = errno });
+                return;
+            }
+            if (res == 0) {
+                writer.onFlushDone(.{ .err = .IO });
+                return;
+            }
+            done += res;
+        }
+        writer.onFlushDone(.{ .ok = op.data.len });
+    }
+}
+
+fn writeSyncToFile(writer: *wal.WalWriteFile, state_idx: u128, floor: u128, op: []u8) !void {
+    try writer.write(state_idx, floor, op);
+    flushSyncToFile(writer);
+}
+
 test "the bring-tail recovers the inter-write cut's surplus record" {
     var f: file.PmemFixture = undefined;
     try f.init(1);
@@ -2364,28 +2396,26 @@ test "the bring-tail recovers the inter-write cut's surplus record" {
     const opened = try file.pmemCreateFile(&f, 0, 0, old_tag);
     _ = std.os.linux.close(opened);
     const old = try f.ctrl.walOpenWrite(0, 0, old_tag);
-    file.FileSink.install(old);
 
     var op9 = file.tailOp(9);
     var op10 = file.tailOp(10);
     var op11 = file.tailOp(11);
     var op12 = file.tailOp(12);
     var op13 = file.tailOp(13);
-    try old.write(9, old.head, &op9);
-    try old.write(10, 9, &op10);
+    try writeSyncToFile(old, 9, old.head, &op9);
+    try writeSyncToFile(old, 10, 9, &op10);
 
     // The window: the new writer runs on temp ring 0, its file named `X` and
     // its chain anchored at the clone state `Y`.
     const new = try f.ctrl.walAdoptWrite(0, 0, k, y, try file.pmemCreateFile(&f, 0, 0, x));
-    file.FileSink.install(new);
     try f.ctrl.publishAdoptionMark(0, 0, k, x);
 
-    try new.write(11, new.head, &op11);
-    try old.write(11, old.head, &op11);
-    try new.write(12, new.head, &op12);
-    try old.write(12, old.head, &op12);
+    try writeSyncToFile(new, 11, new.head, &op11);
+    try writeSyncToFile(old, 11, old.head, &op11);
+    try writeSyncToFile(new, 12, new.head, &op12);
+    try writeSyncToFile(old, 12, old.head, &op12);
     // The cut: new first, old never.
-    try new.write(13, new.head, &op13);
+    try writeSyncToFile(new, 13, new.head, &op13);
 
     // The crash: the new writer dies, the mark survives, the process goes.
     f.ctrl.closeWalWrite(null, new);
@@ -2401,7 +2431,6 @@ test "the bring-tail recovers the inter-write cut's surplus record" {
     }
 
     const reopened = try f.ctrl.walOpenWrite(0, 0, old_tag);
-    file.FileSink.install(reopened);
     try std.testing.expectEqual(@as(u128, 12), reopened.head);
     const head_before = reopened.head;
 
@@ -2422,12 +2451,25 @@ test "the bring-tail recovers the inter-write cut's surplus record" {
     {
         const reader = try f.ctrl.walOpenRead(0, 0, old_tag);
         defer f.ctrl.walCloseRead(reader);
-        const process = try reader.beginRead(std.testing.allocator, .read_all, .{
-            .ctx = &collected,
-            .apply = file.Controller.TailSink.apply,
-        });
+        const process = try reader.beginRead(std.testing.allocator, .read_all);
         defer reader.endRead(std.testing.allocator, process);
-        try process.drive(null);
+
+        var pending = try process.advance();
+        while (!process.done) {
+            if (pending) |request| {
+                const at: posix.off_t = @intCast(request.offset);
+                const res = std.os.linux.pread(reader.fd, request.dst.ptr, request.dst.len, at);
+                const errno = std.os.linux.errno(res);
+                if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
+                process.consume(res);
+                pending = null;
+            }
+            while (try process.nextRecord()) |record| {
+                try collected.record(record.state_idx, record.op);
+            }
+            if (process.done) break;
+            pending = try process.advance();
+        }
     }
     try std.testing.expectEqual(@as(usize, 5), collected.records.items.len);
     for (collected.records.items, 0..) |record, i| {
@@ -2436,7 +2478,7 @@ test "the bring-tail recovers the inter-write cut's surplus record" {
 
     // The chain continues: the floor is the head it just reached.
     var op14 = file.tailOp(14);
-    try reopened.write(14, reopened.head, &op14);
+    try writeSyncToFile(reopened, 14, reopened.head, &op14);
     try std.testing.expectEqual(@as(u128, 14), reopened.head);
     try std.testing.expectEqual(@as(u8, 0), file.pmemMark(&f, 0, 0).snapshot_in_progress);
 }
@@ -2453,15 +2495,13 @@ test "the bring-tail's empty delivery is a no-op" {
     const opened = try file.pmemCreateFile(&f, 0, 0, old_tag);
     _ = std.os.linux.close(opened);
     const old = try f.ctrl.walOpenWrite(0, 0, old_tag);
-    file.FileSink.install(old);
     var op9 = file.tailOp(9);
     var op10 = file.tailOp(10);
-    try old.write(9, old.head, &op9);
-    try old.write(10, 9, &op10);
+    try writeSyncToFile(old, 9, old.head, &op9);
+    try writeSyncToFile(old, 10, 9, &op10);
 
     // The window opened (mark, mint) but the composite never served.
     const new = try f.ctrl.walAdoptWrite(0, 0, 0, y, try file.pmemCreateFile(&f, 0, 0, x));
-    file.FileSink.install(new);
     try f.ctrl.publishAdoptionMark(0, 0, 0, x);
     f.ctrl.closeWalWrite(null, new);
     try f.reopen();
@@ -2470,7 +2510,6 @@ test "the bring-tail's empty delivery is a no-op" {
     try std.testing.expect(std.meta.activeTag(adoption) == .aborted);
 
     const reopened = try f.ctrl.walOpenWrite(0, 0, old_tag);
-    file.FileSink.install(reopened);
     const size_before = try res_handle.fileSize(res_handle.borrow(&reopened.fd));
     try std.testing.expectEqual(@as(u128, 10), reopened.head);
 
@@ -2484,7 +2523,7 @@ test "the bring-tail's empty delivery is a no-op" {
 
     // And the writer still serves.
     var op11 = file.tailOp(11);
-    try reopened.write(11, reopened.head, &op11);
+    try writeSyncToFile(reopened, 11, reopened.head, &op11);
 }
 
 test "logic files reach resource management only through the controller" {
