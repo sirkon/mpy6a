@@ -84,15 +84,15 @@ test "log body roundtrips every op kind" {
         .{ .append = .{ .session_id = 7, .payload = "more" } },
         .{ .overwrite = .{ .session_id = 8, .payload = "whole" } },
         .{ .close = .{ .session_id = 9 } },
-        .{ .repeat = .{ .session_id = 10, .retry_time = 42 } },
+        .{ .repeat = .{ .session_id = 10, .retry_time = 42, .attempted = false } },
         .{ .compensate = .{ .new_id = 11, .original_id = 12 } },
         .{ .isolate = .{ .host_id = 1, .lost_host_state_id = 13 } },
         .{ .capture = .{ .lost_host_id = 1, .host_id = 2, .host_state_id = 14, .n = 3, .retry_time = 0x1122 } },
         .{ .capture_compensate = .{ .lost_host_id = 1, .host_id = 2, .host_state_id = 15, .n = 4 } },
         .{ .capture_finish = .{ .lost_host_id = 1, .host_id = 2, .host_state_id = 16 } },
         .{ .delay = .{ .retry_time = 0x0102_0304_0506_0708 } },
-        .{ .park = .{ .session_id = 17, .retry_time = 0x0A0B_0C0D_0E0F_1011, .bump = true } },
-        .{ .park = .{ .session_id = 18, .retry_time = 1, .bump = false } },
+        .{ .repeat = .{ .session_id = 17, .retry_time = 0x0A0B_0C0D_0E0F_1011, .attempted = true } },
+        .{ .repeat = .{ .session_id = 18, .retry_time = 1, .attempted = false } },
         .nop,
         .{ .base = .{ .frontier = &frontier } },
     };
@@ -114,10 +114,35 @@ test "an unknown tag is fifteen" {
     var zero_reader = binary.Reader.init(&zero);
     try testing.expectError(error.CorruptInput, file.decodeLogBody(&zero_reader, &.{}));
 
-    // `delay` is 13 and `park` 14; the next free value is still corruption.
+    // Tag 14 is reserved forever and tag 15 is still unknown.
+    var reserved = [_]u8{14};
+    var reserved_reader = binary.Reader.init(&reserved);
+    try testing.expectError(error.CorruptInput, file.decodeLogBody(&reserved_reader, &.{}));
+
     var unknown = [_]u8{15};
     var unknown_reader = binary.Reader.init(&unknown);
     try testing.expectError(error.CorruptInput, file.decodeLogBody(&unknown_reader, &.{}));
+}
+
+test "repeat rejects a bad attempted byte and the old short body" {
+    var old_body: [1 + 1 + 17 + 2]u8 = undefined;
+    old_body[0] = @backingInt(state.LogOpTag.repeat);
+    old_body[1] = 17;
+    @memset(old_body[2..19], 0);
+    old_body[19] = 0;
+    old_body[20] = 0;
+    var old_reader = binary.Reader.init(&old_body);
+    try testing.expectError(error.CorruptInput, file.decodeLogBody(&old_reader, &.{}));
+
+    var bad_flag: [1 + 1 + 25 + 2]u8 = undefined;
+    bad_flag[0] = @backingInt(state.LogOpTag.repeat);
+    bad_flag[1] = 25;
+    @memset(bad_flag[2..27], 0);
+    bad_flag[26] = 2;
+    bad_flag[27] = 0;
+    bad_flag[28] = 0;
+    var bad_reader = binary.Reader.init(&bad_flag);
+    try testing.expectError(error.CorruptInput, file.decodeLogBody(&bad_reader, &.{}));
 }
 
 test "the log body rejects a tail beyond its payload length" {
@@ -505,7 +530,7 @@ test "dev create append overwrite close repeat matches a WAL replay" {
         .{ .overwrite = .{ .session_id = 1, .payload = "bye" } },
         .{ .close = .{ .session_id = 1 } },
         .{ .create = .{ .compensator = "marker", .payload = "queued" } },
-        .{ .repeat = .{ .session_id = 5, .retry_time = 7 } },
+        .{ .repeat = .{ .session_id = 5, .retry_time = 7, .attempted = false } },
     };
 
     var stream_len: usize = 0;
@@ -776,6 +801,46 @@ test "each session is captured exactly once in order" {
     }
 }
 
+test "a capture never bumps retry_count even when delivery started" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try file.seedSessions(&fixture, 1, 2);
+    const first = fixture.sets[1].sessions.get(1).?;
+    first.data.retry_count = 4;
+    first.delivery_started = true;
+    const second = fixture.sets[1].sessions.get(2).?;
+    second.data.retry_count = 2;
+    second.delivery_started = true;
+
+    try file.isolate(&fixture, 0, 1, 2);
+    try fixture.apply(0, .{ .capture = .{
+        .lost_host_id = 1,
+        .host_id = 0,
+        .host_state_id = 1,
+        .n = 2,
+        .retry_time = 0x88,
+    } }, 3);
+
+    try testing.expectEqual(@as(usize, 2), fixture.sets[0].replay_queue.count());
+    while (try fixture.sets[0].replay_queue.pop()) |blob| {
+        defer testing.allocator.free(blob);
+        try testing.expectEqual(
+            @as(u64, 0x88),
+            std.mem.readInt(u64, blob[replay_queue.RETRY_TIME_OFF..][0..8], .little),
+        );
+        const sd = try file.blobSession(&fixture.ctrl, blob);
+        defer file.freeSessionData(sd);
+        const want: u32 = switch (sd.original_id) {
+            1 => 4,
+            2 => 2,
+            else => return error.UnknownSession,
+        };
+        try testing.expectEqual(want, sd.retry_count);
+    }
+}
+
 test "capture of a mixed order list takes every session" {
     var fixture: file.ClusterFixture = undefined;
     try fixture.init();
@@ -841,14 +906,14 @@ test "an isolated host hands both halves of its slice to the capturer" {
     try fixture.init();
     defer fixture.deinit();
 
-    // Three live sessions, one of them parked before the isolation: the slice
+    // Three live sessions, one of them queued before the isolation: the slice
     // the capturer has to take is split between the order list and the queue.
     try file.seedSessions(&fixture, 1, 3);
-    const parked = try file.parkBeforeIsolation(&fixture, 3, 0x33);
+    const queued = try file.queueBeforeIsolation(&fixture, 3, 0x33);
     try testing.expectEqual(@as(u32, 2), fixture.sets[1].order.len());
     try testing.expectEqual(@as(usize, 1), fixture.sets[1].replay_queue.count());
 
-    try file.isolate(&fixture, 0, 1, parked);
+    try file.isolate(&fixture, 0, 1, queued);
 
     // Half one: the live sessions leave the isolated host for the capturer's
     // queue, all at the record's due time.
@@ -863,7 +928,7 @@ test "an isolated host hands both halves of its slice to the capturer" {
     try testing.expectEqual(@as(u32, 0), fixture.sets[1].order.len());
     try testing.expectEqual(@as(usize, 2), fixture.sets[0].replay_queue.count());
 
-    // Half two: the parked blob moves byte for byte and keeps its own due time,
+    // Half two: the queued blob moves byte for byte and keeps its own due time,
     // because a transfer is a move, not a re-encoding.
     const borrowed = (try fixture.sets[1].replay_queue.peek()).?;
     const before = try testing.allocator.dupe(u8, borrowed);
@@ -890,7 +955,7 @@ test "an isolated host hands both halves of its slice to the capturer" {
     try testing.expectEqual(@as(u32, 3), chain.position);
     try testing.expectEqual(@as(usize, 0), fixture.sets[1].replay_queue.count());
 
-    // The parked half is due first, so it drains first and still carries the
+    // The queued half is due first, so it drains first and still carries the
     // bytes it had before the isolation.
     const first = (try fixture.sets[0].replay_queue.pop()).?;
     defer testing.allocator.free(first);
@@ -915,7 +980,7 @@ test "an isolated host hands both halves of its slice to the capturer" {
     try testing.expectEqual(@as(usize, 0), fixture.sets[0].replay_queue.count());
 }
 
-test "a capture parks the head with the record's due time, not with now" {
+test "a capture queues the head with the record's due time, not with now" {
     var fixture: file.ClusterFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -1021,16 +1086,16 @@ test "a capture batch drains in chronological order" {
     }
 }
 
-test "a capture does not skip a session that was parked before the isolation" {
+test "a capture does not skip a session that was queued before the isolation" {
     var fixture: file.ClusterFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
 
     try file.seedSessions(&fixture, 1, 2);
-    const parked = try file.parkBeforeIsolation(&fixture, 2, 0x33);
+    const queued = try file.queueBeforeIsolation(&fixture, 2, 0x33);
     try testing.expectEqual(@as(usize, 1), fixture.sets[1].replay_queue.count());
 
-    try file.isolate(&fixture, 0, 1, parked);
+    try file.isolate(&fixture, 0, 1, queued);
     try fixture.apply(0, .{ .capture = .{
         .lost_host_id = 1,
         .host_id = 0,
@@ -1038,7 +1103,7 @@ test "a capture does not skip a session that was parked before the isolation" {
         .n = 1,
         .retry_time = 0x44,
     } }, 3);
-    // The order list held only the live session; the parked one stays queued.
+    // The order list held only the live session; the queued one stays queued.
     try testing.expectEqual(@as(usize, 1), fixture.sets[1].replay_queue.count());
 
     try fixture.apply(0, .{ .capture_compensate = .{
@@ -1051,7 +1116,7 @@ test "a capture does not skip a session that was parked before the isolation" {
     try testing.expectEqual(@as(usize, 0), fixture.sets[1].replay_queue.count());
     try testing.expectEqual(@as(usize, 2), fixture.sets[0].replay_queue.count());
 
-    // The parked session is due first, so it drains first.
+    // The queued session is due first, so it drains first.
     const first = (try fixture.sets[0].replay_queue.pop()).?;
     defer testing.allocator.free(first);
     const second = (try fixture.sets[0].replay_queue.pop()).?;
@@ -1071,8 +1136,8 @@ test "a compensated capture moves blobs without decoding them" {
     defer fixture.deinit();
 
     try file.seedSessions(&fixture, 1, 2);
-    const parked = try file.parkBeforeIsolation(&fixture, 2, 0x33);
-    try file.isolate(&fixture, 0, 1, parked);
+    const queued = try file.queueBeforeIsolation(&fixture, 2, 0x33);
+    try file.isolate(&fixture, 0, 1, queued);
 
     try fixture.apply(0, .{ .capture = .{
         .lost_host_id = 1,
@@ -1106,8 +1171,8 @@ test "a capture finish requires the isolated queue to be empty" {
     defer fixture.deinit();
 
     try file.seedSessions(&fixture, 1, 2);
-    const parked = try file.parkBeforeIsolation(&fixture, 2, 0x33);
-    try file.isolate(&fixture, 0, 1, parked);
+    const queued = try file.queueBeforeIsolation(&fixture, 2, 0x33);
+    try file.isolate(&fixture, 0, 1, queued);
 
     try fixture.apply(0, .{ .capture = .{
         .lost_host_id = 1,
@@ -1397,7 +1462,7 @@ test "compensation mints the new id at apply, not at proposal" {
 
     const original_id = fixture.set.state;
     const queued = try fixture.logic.onMutation(0, .{
-        .repeat = .{ .session_id = original_id, .retry_time = 0 },
+        .repeat = .{ .session_id = original_id, .retry_time = 0, .attempted = false },
     });
     fixture.logic.commitMutation(queued.slice(), 0, 0);
 
@@ -1433,7 +1498,7 @@ test "compensation resumes on the wheel ticker" {
     fixture.logic.commitMutation(created.slice(), 0, 0);
     const original_id = fixture.set.state;
     const queued = try fixture.logic.onMutation(0, .{
-        .repeat = .{ .session_id = original_id, .retry_time = 0 },
+        .repeat = .{ .session_id = original_id, .retry_time = 0, .attempted = false },
     });
     fixture.logic.commitMutation(queued.slice(), 0, 0);
 
@@ -1466,7 +1531,7 @@ test "a free address delays the head by the compensator interval" {
     defer fixture.deinit();
 
     const id = try file.devCreate(&fixture, "x");
-    try file.devApply(&fixture, .{ .park = .{ .session_id = id, .retry_time = 1, .bump = false } });
+    try file.devApply(&fixture, .{ .repeat = .{ .session_id = id, .retry_time = 1, .attempted = false } });
 
     const now = resources.nowRealtimeNs();
     const head = file.DueHead{ .compensator_id = 1, .session_id = id, .now_ns = now };
@@ -1482,13 +1547,13 @@ test "a free address delays the head by the compensator interval" {
     try testing.expectEqual(now + delay, due);
 }
 
-test "the ticker parks the head when the name has no free address" {
+test "the ticker delays the head when the name has no free address" {
     var fixture: file.Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
 
     const id = try file.devCreate(&fixture, "x");
-    try file.devApply(&fixture, .{ .park = .{ .session_id = id, .retry_time = 1, .bump = false } });
+    try file.devApply(&fixture, .{ .repeat = .{ .session_id = id, .retry_time = 1, .attempted = false } });
 
     const now = resources.nowRealtimeNs();
     const head = file.DueHead{ .compensator_id = 1, .session_id = id, .now_ns = now };
@@ -1510,7 +1575,7 @@ test "backpressure leaves the queue and the head untouched and asks for nothing"
     defer fixture.deinit();
 
     const id = try file.devCreate(&fixture, "x");
-    try file.devApply(&fixture, .{ .park = .{ .session_id = id, .retry_time = 1, .bump = false } });
+    try file.devApply(&fixture, .{ .repeat = .{ .session_id = id, .retry_time = 1, .attempted = false } });
     const before = try testing.allocator.dupe(u8, (try fixture.set.replay_queue.peek()).?);
     defer testing.allocator.free(before);
 
@@ -1536,8 +1601,8 @@ test "the ticker plans at most one record per pass" {
 
     const first = try file.devCreate(&fixture, "a");
     const second = try file.devCreate(&fixture, "b");
-    try file.devApply(&fixture, .{ .park = .{ .session_id = first, .retry_time = 1, .bump = false } });
-    try file.devApply(&fixture, .{ .park = .{ .session_id = second, .retry_time = 1, .bump = false } });
+    try file.devApply(&fixture, .{ .repeat = .{ .session_id = first, .retry_time = 1, .attempted = false } });
+    try file.devApply(&fixture, .{ .repeat = .{ .session_id = second, .retry_time = 1, .attempted = false } });
     try testing.expectEqual(@as(usize, 2), fixture.set.replay_queue.count());
 
     const head = file.DueHead{
@@ -1556,7 +1621,7 @@ test "a second pass before the record applies plans nothing" {
     defer fixture.deinit();
 
     try file.seedSessions(&fixture, 0, 1);
-    try fixture.apply(0, .{ .park = .{ .session_id = 1, .retry_time = 1, .bump = false } }, 3);
+    try fixture.apply(0, .{ .repeat = .{ .session_id = 1, .retry_time = 1, .attempted = false } }, 3);
     try testing.expectEqual(@as(usize, 1), fixture.sets[0].replay_queue.count());
 
     const head = file.DueHead{
@@ -1580,7 +1645,7 @@ test "a decided record lets the ticker plan again" {
     defer fixture.deinit();
 
     try file.seedSessions(&fixture, 0, 1);
-    try fixture.apply(0, .{ .park = .{ .session_id = 1, .retry_time = 1, .bump = false } }, 3);
+    try fixture.apply(0, .{ .repeat = .{ .session_id = 1, .retry_time = 1, .attempted = false } }, 3);
 
     const head = file.DueHead{
         .compensator_id = 1,
@@ -1611,7 +1676,7 @@ test "an applied delay wakes the ticker without waiting for the tick" {
     defer fixture.deinit();
 
     try file.seedSessions(&fixture, 0, 1);
-    try fixture.apply(0, .{ .park = .{ .session_id = 1, .retry_time = 1, .bump = false } }, 3);
+    try fixture.apply(0, .{ .repeat = .{ .session_id = 1, .retry_time = 1, .attempted = false } }, 3);
 
     const head = file.DueHead{
         .compensator_id = 1,
@@ -1689,21 +1754,21 @@ test "a missing compensator closes whatever the connection state" {
     }
 }
 
-test "repeat parks with the record's due time, not with now" {
+test "repeat queues with the record's due time, not with now" {
     var fixture: file.Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
 
     const id = try file.devCreate(&fixture, "x");
     const due: u64 = 987_654;
-    try file.devApply(&fixture, .{ .repeat = .{ .session_id = id, .retry_time = due } });
+    try file.devApply(&fixture, .{ .repeat = .{ .session_id = id, .retry_time = due, .attempted = false } });
 
     try testing.expectEqual(@as(usize, 0), fixture.set.sessions.count());
     try testing.expectEqual(@as(?u64, due), try fixture.set.replay_queue.peekRetryTime());
     try testing.expectEqual(@as(?u128, id), try fixture.set.replay_queue.peekSessionId());
 }
 
-test "park bumps retry_count only when the record says so" {
+test "repeat bumps retry_count only when the record says so" {
     var fixture: file.Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -1713,8 +1778,8 @@ test "park bumps retry_count only when the record says so" {
     fixture.set.sessions.get(quiet).?.data.retry_count = 4;
     fixture.set.sessions.get(loud).?.data.retry_count = 4;
 
-    try file.devApply(&fixture, .{ .park = .{ .session_id = quiet, .retry_time = 10, .bump = false } });
-    try file.devApply(&fixture, .{ .park = .{ .session_id = loud, .retry_time = 20, .bump = true } });
+    try file.devApply(&fixture, .{ .repeat = .{ .session_id = quiet, .retry_time = 10, .attempted = false } });
+    try file.devApply(&fixture, .{ .repeat = .{ .session_id = loud, .retry_time = 20, .attempted = true } });
 
     try testing.expectEqual(@as(usize, 2), fixture.set.replay_queue.count());
 
@@ -1736,7 +1801,7 @@ test "delay moves the head without touching the session data" {
 
     const id = try file.devCreate(&fixture, "keep");
     fixture.set.sessions.get(id).?.data.retry_count = 3;
-    try file.devApply(&fixture, .{ .park = .{ .session_id = id, .retry_time = 10, .bump = false } });
+    try file.devApply(&fixture, .{ .repeat = .{ .session_id = id, .retry_time = 10, .attempted = false } });
 
     const before = try testing.allocator.dupe(u8, (try fixture.set.replay_queue.peek()).?);
     defer testing.allocator.free(before);
@@ -1758,7 +1823,7 @@ test "retry_count survives delay" {
 
     const id = try file.devCreate(&fixture, "x");
     fixture.set.sessions.get(id).?.data.retry_count = 6;
-    try file.devApply(&fixture, .{ .park = .{ .session_id = id, .retry_time = 10, .bump = false } });
+    try file.devApply(&fixture, .{ .repeat = .{ .session_id = id, .retry_time = 10, .attempted = false } });
     try file.devApply(&fixture, .{ .delay = .{ .retry_time = 99 } });
 
     const head = (try fixture.set.replay_queue.peek()).?;
@@ -1790,8 +1855,8 @@ test "two replicas apply one delay and keep the same order" {
     for ([_]*file.Fixture{ &first, &second }) |fixture| {
         const a = try file.devCreate(fixture, "a");
         const b = try file.devCreate(fixture, "b");
-        try file.devApply(fixture, .{ .park = .{ .session_id = a, .retry_time = 100, .bump = false } });
-        try file.devApply(fixture, .{ .park = .{ .session_id = b, .retry_time = 200, .bump = false } });
+        try file.devApply(fixture, .{ .repeat = .{ .session_id = a, .retry_time = 100, .attempted = false } });
+        try file.devApply(fixture, .{ .repeat = .{ .session_id = b, .retry_time = 200, .attempted = false } });
         // The earlier blob moves behind the later one on both replicas.
         try file.devApply(fixture, .{ .delay = .{ .retry_time = 300 } });
     }
@@ -1848,7 +1913,7 @@ test "a cold start equals continuous operation" {
         .{ .append = .{ .session_id = 1, .payload = "!" } },
         .{ .create = .{ .compensator = "marker", .payload = "beta" } },
         .{ .overwrite = .{ .session_id = 1, .payload = "gamma" } },
-        .{ .repeat = .{ .session_id = 3, .retry_time = 5 } },
+        .{ .repeat = .{ .session_id = 3, .retry_time = 5, .attempted = false } },
     };
 
     // The continuous path applies every op directly.

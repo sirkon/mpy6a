@@ -1,11 +1,11 @@
 # Очередь компенсации mpy6a
 
-Документ описывает durable-очередь паркованных сессий: раскладку блоба, порядок, детерминированные сроки, тикер автора и
+Документ описывает durable-очередь сессий, ожидающих компенсации: раскладку блоба, порядок, детерминированные сроки, тикер автора и
 перенос очереди при изоляции хоста. Он не переписывает `designs/client-protocol.md`: расхождения собраны в
 `designs/client-protocol-impl.md` (§15) и в `docs/client-protocol-acceptance.md`.
 
-Код: `src/replay_queue.zig` (контейнер и блоб), `src/resources.zig` (парковка, перенос, dump/load),
-`src/consensus_driver.zig` (записи `delay`/`park`/`repeat`, тикер), `src/index.zig` (тик, доставка).
+Код: `src/replay_queue.zig` (контейнер и блоб), `src/resources.zig` (постановка в очередь, перенос, dump/load),
+`src/consensus_driver.zig` (записи `delay`/`repeat`, тикер), `src/index.zig` (тик, доставка, разрыв соединения).
 
 ## 1. Что это
 
@@ -23,7 +23,7 @@
 | Смещение       | Поле                                           |
 | -------------- | ---------------------------------------------- |
 | `[0, 8)`       | `retry_time`: срок, LE `u64` (ключ порядка)    |
-| `[8, 24)`      | `session_id`: id паркованной сессии, LE `u128` |
+| `[8, 24)`      | `session_id`: id сессии в очереди, LE `u128`   |
 | `[24, 24 + k)` | `uvarint(sd_len)` + сами байты `SessionData`   |
 
 `SessionData` (см. `Controller.encodeSessionData`):
@@ -48,33 +48,42 @@
 
 Порядок — числовая пара `(retry_time, session_id)`, а не `memcmp` по little-endian байтам: `0x0102` численно меньше
 `0x0201`, а побайтовое сравнение сказало бы обратное. При равных сроках порядок задаёт `session_id`; это делает очередь
-детерминированной даже когда один `capture` паркует несколько сессий с одним сроком.
+детерминированной даже когда один `capture` ставит несколько сессий в очередь с одним сроком.
 
 `retry_time` — абсолютное время в наносекундах (`nowRealtimeNs`), поэтому оно переносимо между репликами и между
 перезапусками. Очередь не хранит монотонное время: тикер сравнивает срок с часами сам.
 
 ## 4. Как сессия попадает в очередь
 
-Все пути идут через применённую запись; срока в применении не вычисляются.
+Все пути идут через применённую запись; при применении сроки не вычисляются и часы не читаются.
 
-| Источник           | Запись                                    | Срок                                     | `bump`            |
-| ------------------ | ----------------------------------------- | ---------------------------------------- | ----------------- |
-| клиент, `Repeat`   | `Op.restart_at{ session_id, retry_time }` | `now + timeout_secs` на авторе           | нет               |
-| истечение пульса   | `Op.park{ session_id, retry_time, bump }` | `now + compensation_delay` автора        | `deliveryStarted` |
-| сорванная доставка | `Op.park{ ..., bump = true }`             | `now + compensation_delay` автора        | да                |
-| отказ хоста        | `Capture{ ..., retry_time }`              | `now + compensation_delay` автора записи | нет               |
-| перенос очереди    | `CaptureCompensate{ ..., n }`             | срок не пересчитывается                  | нет               |
+| Источник           | Запись                                                             | Срок                                              | `attempted`      |
+| ------------------ | ------------------------------------------------------------------ | ------------------------------------------------- | ---------------- |
+| клиент, `Repeat`   | `repeat{ session_id, retry_time, attempted }`                      | `now + timeout_secs` на авторе                    | `false`          |
+| истечение пульса   | `repeat{ session_id, retry_time, attempted }`                      | `now + compensation_delay` автора                 | `delivery_started` |
+| сорванная доставка | `repeat{ session_id, retry_time, attempted }`                      | `now + compensation_delay` автора                 | `delivery.started` |
+| разрыв соединения  | `repeat{ session_id, retry_time, attempted }`                      | `now + compensation_delay` автора                 | `false`          |
+| отказ хоста        | `Capture{ lost_host_id, host_id, host_state_id, n, retry_time }`   | `now + compensation_delay` автора записи          | `false`          |
+| перенос очереди    | `CaptureCompensate{ lost_host_id, host_id, host_state_id, n }`     | срок не пересчитывается (`moveQueue`)             | нет              |
 
-`bump` увеличивает `retry_count` на единицу (saturing) и только он: `delay` счётчик не трогает, `close` сессию не
-паркует.
+Единственная операция перехода активной сессии в очередь — `repeat{ session_id, retry_time, attempted }`.
+`attempted = true` увеличивает `retry_count` saturating на единицу и только он: `delay` счётчик не трогает,
+`close` сессию в очередь не ставит.
 
-`repeat` при парковке берёт `retry_time` из собственного тела записи. Применение `restart_at`/`park` идёт через
-`Controller.applyIndexOp` → `parkSession`, которая кодирует `SessionData`, кладёт блоб в очередь и снимает сессию из
-`sessions` и `order`. Сессия живёт либо в карте и списке, либо блобом в очереди, но не в двух местах сразу — поэтому
-`close` обрабатывает оба места, а парковка всегда снимает из карты.
+`repeat` берёт `retry_time` из собственного тела записи. Применение идёт через `Controller.applyIndexOp` →
+`enqueueRepeatedSession`, которая кодирует `SessionData`, кладёт блоб в очередь, снимает сессию из `sessions` и
+`order` и очищает runtime-владельца. `attempted = true` увеличивает `retry_count` только при применении к активной
+локальной сессии. Стоящий в очереди блоб `repeat` не трогает и его срок не меняет; срок головы двигает только
+`delay`. Сессия живёт либо в карте и списке, либо блобом в очереди, но не в двух местах сразу — поэтому `close`
+обрабатывает оба места.
+
+При `Capture` активные сессии первых `n` позиций `source.order` ставятся в очередь `enqueueCapturedSessions` с
+`attempted = false` и общим сроком из записи, не увеличивая `retry_count`. Неактивные блобы переносит
+`capture_compensate` через `moveQueue` байт-в-байт, без пересчёта срока.
 
 Отказ `unknown_session`/`foreign_index` — исход применения, а не ошибка: запись остаётся в логе, все реплики читают
-одинаковый ответ, а клиент получает `CommitX` с `CommitError`.
+одинаковый ответ, а клиент получает `CommitX` с `CommitError`. Ни очередь, ни срок стоящего в ней блоба такой исход
+не меняют.
 
 ## 5. `delay`
 
@@ -126,7 +135,8 @@
 - `capture_compensate` — блоб уезжает в очередь захватчика, не меняя ни байта.
 
 Дальше сессией занимается машина доставки (`docs/client-protocol-acceptance.md` §2): успешная доставка оставляет сессию
-активной и ждёт `CloseSession`/`Repeat`; сорванная попытка возвращает её в очередь записью `park{ bump = true }`.
+активной и ждёт `CloseSession`/`Repeat`; сорванная попытка возвращает её в очередь записью
+`repeat{ attempted = delivery.started }`.
 
 ## 8. Перенос очереди
 
@@ -134,7 +144,7 @@
 
 | Команда             | Источник          | Действие применения                                |
 | ------------------- | ----------------- | -------------------------------------------------- |
-| `Capture`           | `st.order`        | кодирует `SessionData` в блобы со сроком из записи |
+| `Capture`           | `st.order`        | кодирует `SessionData` в блобы со сроком из записи и `attempted = false`; снимает сессии из `sessions`/`order` |
 | `CaptureCompensate` | `st.replay_queue` | переносит блобы побайтово, срок не пересчитывает   |
 | `CaptureFinish`     | —                 | требует пустыми `order` **и** `replay_queue`       |
 
@@ -150,15 +160,18 @@
   отвергает секцию не в порядке очереди и отсутствующий хвост (`CorruptInput`).
 - Снапшот и клон состояния (`cloneIndexState`) копируют очередь целиком; runtime-состояние (включая `state`) в дамп не
   входит.
-- Перезапуск между парковкой и доставкой проверен тестом `a parked session is delivered after the index restarts`: дамп
+- Перезапуск между постановкой в очередь и доставкой проверен тестом `a queued session is delivered after the index restarts`: дамп
   снимается после `repeat`, грузится в свежий набор, срок сохраняется, а доставка начинается с тика.
 
 ## 10. Чего очередь не делает
 
-- Не хранит активные сессии: парковка всегда снимает их из `sessions`/`order`.
+- Не хранит активные сессии: `repeat` и `capture` всегда снимают их из `sessions`/`order`.
 - Не читает часы при применении и не пересчитывает срок при переносе.
 - Не перекодирует блоб: `delay`, `capture_compensate` и `moveQueue` двигают байты.
-- Не сканирует сессии: ни `CloseConn`, ни обрыв подключения не паркуют ничего, их паркует только истечение пульса.
+- Не сканирует активные сессии и не владеет привязкой к соединению: постановку по разрыву соединения делает проход
+  `drainClientConns` в `index.zig`, а по истечении пульса — колесо пульса. `CloseConn` и обрыв подключения
+  переводят активные сессии этого соединения в очередь записью `repeat{ attempted = false }` в следующем проходе
+  цикла; закрытие сокета само записей в лог не ставит. Teardown при остановке записей не ставит.
 - Не является консенсусной операцией: тикер возвращает план, запись ставит драйвер.
 
 ## 11. Тесты
@@ -169,8 +182,9 @@
 | владение и выборка              | `queue drains in tuple order and keeps ownership one-way`, `peek does not disturb the queue`                                                                                                                                                                                                                                                                                                                                                                              |
 | имя и счётчик без декодирования | `compensatorOf and retryCountOf read without decoding`                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `delay`                         | `delay moves the head without touching the session data`, `delay on an empty queue is a no-op`, `delay at or below the head time is corruption`                                                                                                                                                                                                                                                                                                                           |
-| парковка и `bump`               | `repeat parks with the record's due time, not with now`, `park bumps retry_count only when the record says so`, `retry_count survives delay`                                                                                                                                                                                                                                                                                                                              |
+| постановка в очередь и `attempted` | `repeat queues with the record's due time, not with now`, `repeat bumps retry_count only when the record says so`, `repeat leaves a queued blob and unknown or foreign sessions alone`, `a client repeat carries attempted false and leaves retry_count alone`, `a pulse expiry carries attempted from delivery_started`, `retry_count survives delay`                                                                                                                                                                                                                                                                                                                |
+| доставка и разрыв               | `a delivery without a connection settles unstarted and never closes`, `a backpressured delivery settlement stays failed and retries`, `a commit error queues the session and counts one failed attempt`, `a closed connection repeats its active session with attempted false`, `a connection break queues at most one repeat per pass`, `a backpressured broken-owner repeat keeps the owner for the next pass`, `a live delivery is the only transition source on a broken connection`, `a snapshot session without an owner is not scanned on a connection break`, `teardown at stop places no repeat records`                                                                                                                                                                                                      |
 | детерминизм                     | `two replicas apply one delay and keep the same order`, `two replicas capture one terminal slice into byte-equal queues`                                                                                                                                                                                                                                                                                                                                                  |
-| перенос очереди                 | `a compensated capture moves blobs without decoding them`, `a capture does not skip a session that was parked before the isolation`, `an isolated host hands both halves of its slice to the capturer`                                                                                                                                                                                                                                                                    |
-| тикер                           | `compensation resumes on the wheel ticker`, `the ticker asks for an address before it compensates`, `the ticker parks the head when the name has no free address`, `backpressure leaves the queue and the head untouched and asks for nothing`, `a second pass before the record applies plans nothing`, `an applied delay wakes the ticker without waiting for the tick`, `a head without a known compensator is closed`, `the ticker plans at most one record per pass` |
-| дамп и загрузка                 | `dump and load preserve the queue order`, `an out-of-order queue section is rejected`, `dump and load round trip the whole data set`                                                                                                                                                                                                                                                                                                                                      |
+| перенос очереди                 | `a compensated capture moves blobs without decoding them`, `a capture does not skip a session that was queued before the isolation`, `an isolated host hands both halves of its slice to the capturer`, `a capture never bumps retry_count even when delivery started`                                                                                                                                                                                                     |
+| тикер                           | `compensation resumes on the wheel ticker`, `the ticker asks for an address before it compensates`, `the ticker delays the head when the name has no free address`, `backpressure leaves the queue and the head untouched and asks for nothing`, `a second pass before the record applies plans nothing`, `an applied delay wakes the ticker without waiting for the tick`, `a head without a known compensator is closed`, `the ticker plans at most one record per pass` |
+| дамп и загрузка                 | `dump and load preserve the queue order`, `an out-of-order queue section is rejected`, `dump and load round trip the whole data set`, `a queued session is delivered after the index restarts`                                                                                                                                                                                                                                                                                                                                           |

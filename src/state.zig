@@ -117,12 +117,9 @@ pub const Op = union(enum) {
     close: struct { session_id: u128 },
     /// The due time is absolute, in `CLOCK_REALTIME` nanoseconds, and comes
     /// from the record's author. Applying it never reads the clock, so two
-    /// replicas keep the same queue order.
-    restart_at: struct { session_id: u128, retry_time: u64 },
-    /// A pulse expiry or a failed delivery. `bump` says whether the delivery
-    /// attempt had started, which only the author knows; it raises
-    /// `retry_count` by one.
-    park: struct { session_id: u128, retry_time: u64, bump: bool },
+    /// replicas keep the same queue order. `attempted` raises `retry_count` by
+    /// one when the transition reports a started delivery attempt.
+    repeat: struct { session_id: u128, retry_time: u64, attempted: bool },
 };
 
 /// The capacity holder for a session's payload. Content is
@@ -192,6 +189,10 @@ pub const Session = struct {
     /// sentinel instead of zero.
     pub const no_wheel_handle: u64 = std.math.maxInt(u64);
 
+    /// The `owner_conn_idx` of a session no connection owns. Real pool slots
+    /// never reach it.
+    pub const no_owner: u16 = std.math.maxInt(u16);
+
     pub const State = enum(u32) {
         ExpectOp,
         ExpectConsensus,
@@ -218,6 +219,11 @@ pub const Session = struct {
     /// replicated state: an abandoned session bumps its retry count only when
     /// the delivery had started (§6.4).
     delivery_started: bool = false,
+    /// The connection that owns this session, runtime-only: the pool slot and
+    /// its generation. `no_owner` means the scan over broken connections must
+    /// leave the session alone until a new owner binds it or the pulse expires.
+    owner_conn_idx: u16 = no_owner,
+    owner_generation: u32 = 0,
 
     /// The persisted part, exactly the four source fields. The payload lives
     /// at `data.data` (a `Buffer`); the rest of this struct never serializes.
@@ -428,8 +434,7 @@ pub const LogOpTag = enum(u8) {
     base,
     /// Moves the archived head's due time; carries no session id.
     delay = 13,
-    /// Parks an active session with the author's due time.
-    park = 14,
+    // Tag 14 is reserved forever; `fromInt` rejects it as corruption.
 
     pub fn mutatesState(self: LogOpTag) bool {
         return self != .nop and self != .base;

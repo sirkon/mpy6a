@@ -1527,6 +1527,58 @@ pub fn drainClientConns(frame: *Frame) void {
         }
         armClientRecv(frame, pool, slot);
     }
+    repeatBrokenOwnerSessions(frame);
+}
+
+/// Plans one `repeat` for an active session whose owning connection is gone:
+/// the socket closed, or its slot was released and reused, which moves the
+/// generation. A session with a live delivery attempt is left to
+/// `deliverySettle`, which is its single source of transition. At most one
+/// record leaves a pass, and a backpressured plan keeps the owner so the next
+/// pass finds the session again. No scan runs during teardown.
+fn repeatBrokenOwnerSessions(frame: *Frame) void {
+    if (frame.stopping or frame.links_closed) return;
+    const pool = frame.pool orelse return;
+    const logic = frame.logic orelse return;
+    const st = localSet(frame) orelse return;
+    if (st.sessions.count() == 0) return;
+
+    var candidate: ?u128 = null;
+    var it = st.sessions.iterator();
+    while (it.next()) |bucket| {
+        const session = bucket.val;
+        if (session.owner_conn_idx == state.Session.no_owner) continue;
+        if (pool.findDelivery(session.id) != null) continue;
+        const alive = if (pool.at(session.owner_conn_idx)) |conn|
+            conn.live and conn.generation == session.owner_generation
+        else
+            false;
+        if (alive) continue;
+        candidate = session.id;
+        break;
+    }
+    const session_id = candidate orelse return;
+
+    const delay_ns: u64 = @intCast(@max(frame.ctrl.cfg.compensation_delay.value(), 0));
+    const retry_time = std.math.add(u64, resources.nowRealtimeNs(), delay_ns) catch std.math.maxInt(u64);
+    const host = ownHost(frame);
+    const plans = logic.onMutation(host, .{ .repeat = .{
+        .session_id = session_id,
+        .retry_time = retry_time,
+        .attempted = false,
+    } }) catch |err| {
+        frame.logger.logger.warn("broken connection repeat could not be planned", .{
+            .ring_idx = frame.ring_idx,
+            .session_slice = state.sliceOf(session_id),
+            .err = @errorName(err),
+        });
+        return;
+    };
+
+    clearSessionOwner(frame, session_id);
+    commitPlans(frame, host, plans.slice());
+    finishBatch(frame, host);
+    answerReady(frame);
 }
 
 /// What one read reported: the bytes it delivered, an orderly close, or the OS
@@ -1692,6 +1744,24 @@ fn localSet(frame: *Frame) ?*state.IndexState {
     return &frame.data_sets[host];
 }
 
+/// Binds a session to the connection that owns it. The owner is runtime-only:
+/// the pool slot and its generation fence the binding from a later occupant.
+fn bindSessionOwner(frame: *Frame, session_id: u128, conn_idx: u16, generation: u32) void {
+    const st = localSet(frame) orelse return;
+    const session = st.sessions.get(session_id) orelse return;
+    session.owner_conn_idx = conn_idx;
+    session.owner_generation = generation;
+}
+
+/// Clears the runtime owner of a session. A session that left the active set
+/// or whose `repeat`/`close` was placed needs no connection scan to find it.
+fn clearSessionOwner(frame: *Frame, session_id: u128) void {
+    const st = localSet(frame) orelse return;
+    const session = st.sessions.get(session_id) orelse return;
+    session.owner_conn_idx = state.Session.no_owner;
+    session.owner_generation = 0;
+}
+
 /// The session a frame names, or null for a frame that names none.
 fn frameSessionId(decoded: client_protocol.Decoded) ?u128 {
     return switch (decoded.args) {
@@ -1809,6 +1879,7 @@ pub fn recordClientOp(
             break :blk .{ .repeat = .{
                 .session_id = repeat.session_id,
                 .retry_time = repeatDue(repeat.timeout_secs),
+                .attempted = false,
             } };
         },
         else => {
@@ -1861,6 +1932,17 @@ pub fn recordClientOp(
         return;
     };
 
+    // An accepted append or overwrite binds the session to the connection that
+    // sent it, and a placed `repeat` or `close` clears the owner so a later
+    // connection scan cannot place a second record for it.
+    switch (decoded.args) {
+        .append => |value| bindSessionOwner(frame, value.session_id, slot, conn.generation),
+        .overwrite => |value| bindSessionOwner(frame, value.session_id, slot, conn.generation),
+        .close_session => |value| clearSessionOwner(frame, value.session_id),
+        .repeat => |value| clearSessionOwner(frame, value.session_id),
+        else => {},
+    }
+
     // The record the answer waits on is the last plan of the sequence: a `Base`
     // may precede it, and it settles before the operation does.
     const last = plans.items[plans.len - 1];
@@ -1901,6 +1983,8 @@ fn pulseSession(
         answerClientOp(frame, pool, slot, decoded, code);
         return;
     }
+    const conn = pool.at(slot) orelse return;
+    bindSessionOwner(frame, pulse.session_id, slot, conn.generation);
     answerClientOp(frame, pool, slot, decoded, null);
 }
 
@@ -2011,7 +2095,7 @@ const wheel_tick_ms: u64 = 500;
 // The machine drains one compensated session into the client that declared the
 // session's name. It lives with the index thread: the queue that produced the
 // session is this thread's own log, the connections are its own pool, and the
-// only two things it ever writes — `park` and `close` — are records this thread
+// only two things it ever writes — `repeat` and `close` — are records this thread
 // authors. Nothing about a delivery reaches the log: it is local state, like the
 // ticker's.
 
@@ -2174,7 +2258,7 @@ fn deliveryPump(frame: *Frame, now_ns: u64) void {
 }
 
 /// Gives a pending attempt a connection to ride. No candidate means the attempt
-/// parks without a delivery: a connection that never came is not an attempt
+/// settles without a delivery: a connection that never came is not an attempt
 /// (§6.4).
 fn deliveryAttach(frame: *Frame, pool: *resources.ClientPool, idx: usize) void {
     const delivery = pool.deliveryAt(idx) orelse return;
@@ -2284,18 +2368,28 @@ fn deliveryStep(frame: *Frame, pool: *resources.ClientPool, idx: usize, now_ns: 
     }
 }
 
-/// Settles a broken attempt with the record it owes: `park` with a bumped retry
-/// count when the attempt had started, `close` once the attempt budget is spent,
-/// and `park` without a bump when no delivery ever began (§6.4, §10).
+/// Settles a broken attempt with the record it owes: `repeat` with `attempted`
+/// set when the attempt had started, `close` once the attempt budget is spent,
+/// and `repeat` with `attempted = false` when no delivery ever began (§6.4,
+/// §10). The attempt stays in the pool until its record is placed: a
+/// backpressured plan retries on the next pass instead of losing the verdict.
 fn deliverySettle(frame: *Frame, pool: *resources.ClientPool, idx: usize) void {
     const delivery = pool.deliveryAt(idx) orelse return;
     const session_id = delivery.session_id;
     const started = delivery.started;
-    pool.removeDelivery(idx);
 
-    const logic = frame.logic orelse return;
-    const st = localSet(frame) orelse return;
-    const session = st.sessions.get(session_id) orelse return;
+    const logic = frame.logic orelse {
+        pool.removeDelivery(idx);
+        return;
+    };
+    const st = localSet(frame) orelse {
+        pool.removeDelivery(idx);
+        return;
+    };
+    const session = st.sessions.get(session_id) orelse {
+        pool.removeDelivery(idx);
+        return;
+    };
 
     const delay_ns: u64 = @intCast(@max(frame.ctrl.cfg.compensation_delay.value(), 0));
     const retry_time = std.math.add(u64, resources.nowRealtimeNs(), delay_ns) catch std.math.maxInt(u64);
@@ -2306,15 +2400,7 @@ fn deliverySettle(frame: *Frame, pool: *resources.ClientPool, idx: usize) void {
     const op: consensus_driver.LogOp = if (terminal)
         .{ .close = .{ .session_id = session_id } }
     else
-        .{ .park = .{ .session_id = session_id, .retry_time = retry_time, .bump = started } };
-
-    frame.logger.logger.warn("compensation delivery did not complete", .{
-        .ring_idx = frame.ring_idx,
-        .session_slice = state.sliceOf(session_id),
-        .started = started,
-        .attempts = attempts,
-        .terminal = terminal,
-    });
+        .{ .repeat = .{ .session_id = session_id, .retry_time = retry_time, .attempted = started } };
 
     const host = ownHost(frame);
     const plans = logic.onMutation(host, op) catch |err| {
@@ -2324,7 +2410,18 @@ fn deliverySettle(frame: *Frame, pool: *resources.ClientPool, idx: usize) void {
         });
         return;
     };
+
+    frame.logger.logger.warn("compensation delivery did not complete", .{
+        .ring_idx = frame.ring_idx,
+        .session_slice = state.sliceOf(session_id),
+        .started = started,
+        .attempts = attempts,
+        .terminal = terminal,
+    });
+
+    clearSessionOwner(frame, session_id);
     commitPlans(frame, host, plans.slice());
+    pool.removeDelivery(idx);
     finishBatch(frame, host);
 }
 
@@ -2374,6 +2471,8 @@ fn deliveryAck(
 
     // Every stored byte reached the client: the session stays active and waits
     // for its `CloseSession` or `Repeat`, and its pulse clock starts here.
+    session.owner_conn_idx = delivery.conn_idx;
+    session.owner_generation = delivery.generation;
     pool.removeDelivery(idx);
     refreshSessionWheel(frame, session.id);
     frame.logger.logger.info("compensation delivered", .{
@@ -2399,8 +2498,8 @@ fn refreshSessionWheel(frame: *Frame, session_id: u128) void {
 }
 
 /// One tick of the session pulse wheel: every session whose stripe matured is
-/// either parked, as abandoned, or put back for another round because it was
-/// active more recently than the shard's pulse timeout.
+/// either repeated into the queue, as abandoned, or put back for another round
+/// because it was active more recently than the shard's pulse timeout.
 pub fn tickSessionWheel(frame: *Frame, now_mono_ns: u64) void {
     const wheel = frame.ring.wheel orelse return;
 
@@ -2440,32 +2539,34 @@ fn expireSession(frame: *Frame, value: u64, now_mono_ns: u64, due_idle_ns: u64) 
         return;
     }
 
-    parkExpiredSession(frame, session_id);
+    repeatExpiredSession(frame, session_id);
 }
 
-/// Parks a session the client abandoned: the due time is the author's now plus
-/// the compensation delay. A delivery that had already started makes this a
-/// failed attempt, so the record bumps the retry count; a session no delivery
-/// ever reached — an abandoned creation — parks without it (§6.4).
-fn parkExpiredSession(frame: *Frame, session_id: u128) void {
+/// Repeats a session the client abandoned into the queue: the due time is the
+/// author's now plus the compensation delay. A delivery that had already
+/// started makes this a failed attempt, so the record sets `attempted` and
+/// bumps the retry count; a session no delivery ever reached — an abandoned
+/// creation — repeats without it (§6.4).
+fn repeatExpiredSession(frame: *Frame, session_id: u128) void {
     const logic = frame.logic orelse return;
     const host = ownHost(frame);
     const delay = frame.ctrl.cfg.compensation_delay.value();
     const retry_time = std.math.add(u64, resources.nowRealtimeNs(), @as(u64, @intCast(@max(delay, 0)))) catch
         std.math.maxInt(u64);
 
-    const plans = logic.onMutation(host, .{ .park = .{
+    const plans = logic.onMutation(host, .{ .repeat = .{
         .session_id = session_id,
         .retry_time = retry_time,
-        .bump = deliveryStarted(frame, session_id),
+        .attempted = deliveryStarted(frame, session_id),
     } }) catch |err| {
-        frame.logger.logger.warn("session park could not be planned", .{
+        frame.logger.logger.warn("session repeat could not be planned", .{
             .ring_idx = frame.ring_idx,
             .err = @errorName(err),
         });
         return;
     };
 
+    clearSessionOwner(frame, session_id);
     commitPlans(frame, host, plans.slice());
     finishBatch(frame, host);
     answerReady(frame);
@@ -3477,7 +3578,6 @@ fn onConsensusFrame(
         cluster_transport.OP_NOP,
         cluster_transport.OP_BASE,
         cluster_transport.OP_DELAY,
-        cluster_transport.OP_PARK,
         => onRecordFrame(frame, entry, view),
         // A consensus code this build does not know: a newer peer may send it.
         else => .retry,
@@ -3823,7 +3923,6 @@ fn recordOpCode(kind: state.LogOpTag) u8 {
         .nop => cluster_transport.OP_NOP,
         .base => cluster_transport.OP_BASE,
         .delay => cluster_transport.OP_DELAY,
-        .park => cluster_transport.OP_PARK,
     };
 }
 

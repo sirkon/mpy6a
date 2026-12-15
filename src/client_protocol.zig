@@ -299,7 +299,7 @@ pub const CloseSession = struct {
     session_id: u128,
 };
 
-/// `0x14`: the session parked until `timeout_secs` from the author's now.
+/// `0x14`: the session queued for compensation until `timeout_secs` from the author's now.
 pub const Repeat = struct {
     session_id: u128,
     timeout_secs: u64,

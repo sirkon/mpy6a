@@ -359,7 +359,7 @@ pub const Delivery = struct {
         pending,
         /// The attempt rides a connection and may send more frames.
         riding,
-        /// The attempt broke and owes its session a `park` or a `close`.
+        /// The attempt broke and owes its session a `repeat` or a `close`.
         failed,
     };
 
@@ -378,7 +378,7 @@ pub const Delivery = struct {
     /// The deadline of the pending acknowledgement, `0` when none is pending.
     ack_due_ns: u64 = 0,
     /// Whether the head frame left the socket. Only then is a broken attempt an
-    /// attempt that started, which is what `park.bump` reports (§6.4).
+    /// attempt that started, which is what `repeat` reports as `attempted` (§6.4).
     started: bool = false,
 };
 
@@ -423,7 +423,7 @@ pub const ClientPool = struct {
     /// The compensations this index is delivering right now: at most
     /// `max_deliveries` sessions, found by a linear pass. A full list drops the
     /// attempt that needs the slot; its session stays active and the pulse
-    /// wheel parks it, so nothing is lost silently.
+    /// wheel repeats it, so nothing is lost silently.
     deliveries: [max_deliveries]Delivery = @splat(.{}),
     delivery_len: usize = 0,
 
@@ -2841,8 +2841,7 @@ pub const Controller = struct {
             .append => |value| value.session_id,
             .overwrite => |value| value.session_id,
             .close => |value| value.session_id,
-            .restart_at => |value| value.session_id,
-            .park => |value| value.session_id,
+            .repeat => |value| value.session_id,
         };
     }
 
@@ -2889,6 +2888,8 @@ pub const Controller = struct {
                     // The create is applied, but its answer (and with it the
                     // flush the client waits for) is still to come.
                     .state = .ExpectAcceptedFlush,
+                    .owner_conn_idx = state.Session.no_owner,
+                    .owner_generation = 0,
                     .data = .{
                         .original_id = id,
                         .compensator = compensator,
@@ -2962,19 +2963,16 @@ pub const Controller = struct {
                 }
                 return .{ .applied = null };
             },
-            .restart_at => |restart| {
+            .repeat => |repeat| {
                 // The due time is the record author's: applying it never reads
-                // the clock, so two replicas park into the same queue order.
-                if (foreignSession(st, restart.session_id)) return .{ .rejected = .foreign_index };
-                self.parkSession(st, restart.session_id, restart.retry_time, false) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => return .{ .rejected = .unknown_session },
-                };
-                return .{ .applied = null };
-            },
-            .park => |park| {
-                if (foreignSession(st, park.session_id)) return .{ .rejected = .foreign_index };
-                self.parkSession(st, park.session_id, park.retry_time, park.bump) catch |err| switch (err) {
+                // the clock, so two replicas enqueue into the same queue order.
+                if (foreignSession(st, repeat.session_id)) return .{ .rejected = .foreign_index };
+                self.enqueueRepeatedSession(
+                    st,
+                    repeat.session_id,
+                    repeat.retry_time,
+                    repeat.attempted,
+                ) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => return .{ .rejected = .unknown_session },
                 };
@@ -2991,7 +2989,14 @@ pub const Controller = struct {
     /// Turns the outcome of one applied record into the answer its connection
     /// waits for. A position this index did not record (a foreign log, a
     /// session of another index) answers nothing.
-    pub fn noteOutcome(self: *Self, index_idx: u16, host: u8, position: u64, outcome: Outcome) void {
+    pub fn noteOutcome(
+        self: *Self,
+        index_idx: u16,
+        host: u8,
+        position: u64,
+        outcome: Outcome,
+        st: *state.IndexState,
+    ) void {
         if (index_idx >= self.client_pools.len) return;
         const pool = &self.client_pools[index_idx];
         const pending = pool.takePendingOp(host, position) orelse return;
@@ -3000,6 +3005,15 @@ pub const Controller = struct {
             .applied => |minted| minted orelse pending.session_id,
             .rejected => pending.session_id,
         };
+        switch (outcome) {
+            .applied => |minted| if (minted) |id| {
+                if (st.sessions.get(id)) |session| {
+                    session.owner_conn_idx = pending.conn_idx;
+                    session.owner_generation = pending.generation;
+                }
+            },
+            .rejected => {},
+        }
         pool.pushAnswer(.{
             .generation = pending.generation,
             .conn_idx = pending.conn_idx,
@@ -3014,19 +3028,19 @@ pub const Controller = struct {
     }
 
     /// Moves one active session into the data set's replay queue with the
-    /// given absolute due time. `bump` raises `retry_count`: only a failed
+    /// given absolute due time. `attempted` raises `retry_count`: only a failed
     /// delivery, whose attempt had already started, says so.
-    fn parkSession(
+    fn enqueueRepeatedSession(
         self: *Self,
         st: *state.IndexState,
         session_id: u128,
         retry_time: u64,
-        bump: bool,
+        attempted: bool,
     ) !void {
         const session = st.sessions.get(session_id) orelse
             return error.UnknownSession;
 
-        if (bump) session.data.retry_count +|= 1;
+        if (attempted) session.data.retry_count +|= 1;
 
         const sd_bytes = try self.encodeSessionData(&session.data);
         defer self.allocator.free(sd_bytes);
@@ -3068,13 +3082,14 @@ pub const Controller = struct {
         return reactivated;
     }
 
-    /// Parking: the first `count` sessions of `source`'s order list move into
-    /// `dest`'s replay queue with the due time the record carries. The
-    /// session order is the order list's, and every session of one call gets
-    /// the same due time. No clock is read: the author of the record computed
-    /// the deadline, so every replica parks identically. Membership and
-    /// payload are copied into the blob, so the runtime session is freed here.
-    pub fn parkSessions(
+    /// Capture enqueueing: the first `count` sessions of `source`'s order list
+    /// move into `dest`'s replay queue with the due time the record carries.
+    /// The session order is the order list's, and every session of one call
+    /// gets the same due time. No clock is read: the author of the record
+    /// computed the deadline, so every replica enqueues identically. Membership
+    /// and payload are copied into the blob with `attempted = false`, so the
+    /// runtime session is freed here without touching `retry_count`.
+    pub fn enqueueCapturedSessions(
         self: *Self,
         source: *state.IndexState,
         dest: *state.IndexState,
@@ -3150,6 +3165,8 @@ pub const Controller = struct {
             .upgrade_idx = new_id,
             .wheel_idx = state.Session.no_wheel_handle,
             .state = .ExpectOp,
+            .owner_conn_idx = state.Session.no_owner,
+            .owner_generation = 0,
             .data = sd,
         };
 
@@ -3363,6 +3380,8 @@ pub const Controller = struct {
                 .upgrade_idx = id,
                 .wheel_idx = state.Session.no_wheel_handle,
                 .state = .ExpectOp,
+                .owner_conn_idx = state.Session.no_owner,
+                .owner_generation = 0,
                 .data = sd,
             };
             try loaded.st.sessions.put(id, session);
@@ -3611,6 +3630,8 @@ pub const Controller = struct {
             const source = bucket.val;
             const session = try arena.create(state.Session);
             session.* = source.*;
+            session.owner_conn_idx = state.Session.no_owner;
+            session.owner_generation = 0;
             session.data.compensator = try arena.dupe(u8, source.data.compensator);
             session.data.data.backing = try arena.dupe(u8, source.data.data.backing);
             try clone.sessions.put(bucket.key, session);
@@ -3987,6 +4008,8 @@ pub const Controller = struct {
     }
 
     fn freeSession(self: *Self, session: *state.Session) void {
+        session.owner_conn_idx = state.Session.no_owner;
+        session.owner_generation = 0;
         self.allocator.free(session.data.compensator);
         self.allocator.free(session.data.data.backing);
         self.allocator.destroy(session);

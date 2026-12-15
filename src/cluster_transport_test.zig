@@ -57,7 +57,7 @@ test "the verdict, op and link state numbers are the pinned ones" {
     try expectEqual(@as(u8, 0x2A), file.OP_CAPTURE_FINISH);
     try expectEqual(@as(u8, 0x2B), file.OP_BASE);
     try expectEqual(@as(u8, 0x2C), file.OP_DELAY);
-    try expectEqual(@as(u8, 0x2D), file.OP_PARK);
+    // 0x2D is deliberately unassigned: no consensus op code uses it.
 
     try expectEqual(@as(u8, 0), @backingInt(file.DecisionKind.confirmed));
     try expectEqual(@as(u8, 1), @backingInt(file.DecisionKind.rejected_update_yourself));
@@ -101,13 +101,13 @@ test "every op code maps to its wire class" {
     try expectEqual(@as(?file.FrameClass, .consensus), file.frameClass(file.OP_CAPTURE_FINISH));
     try expectEqual(@as(?file.FrameClass, .consensus), file.frameClass(file.OP_BASE));
     try expectEqual(@as(?file.FrameClass, .consensus), file.frameClass(file.OP_DELAY));
-    try expectEqual(@as(?file.FrameClass, .consensus), file.frameClass(file.OP_PARK));
 
     // Reserved values inside a valid range still belong to that class.
     try expectEqual(@as(?file.FrameClass, .control), file.frameClass(0x04));
     try expectEqual(@as(?file.FrameClass, .control), file.frameClass(0x0F));
     try expectEqual(@as(?file.FrameClass, .transport), file.frameClass(0x16));
     try expectEqual(@as(?file.FrameClass, .transport), file.frameClass(0x1F));
+    try expectEqual(@as(?file.FrameClass, .consensus), file.frameClass(0x2D));
     try expectEqual(@as(?file.FrameClass, .consensus), file.frameClass(0x2E));
     try expectEqual(@as(?file.FrameClass, .consensus), file.frameClass(0x7F));
 

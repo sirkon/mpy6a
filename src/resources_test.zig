@@ -476,7 +476,7 @@ test "create restart and drain preserve identity and retry count" {
 
     const due = file.nowRealtimeNs();
     st.state += 1;
-    _ = try ctx.ctrl.applyIndexOp(&st, .{ .restart_at = .{ .session_id = original_id, .retry_time = due } });
+    _ = try ctx.ctrl.applyIndexOp(&st, .{ .repeat = .{ .session_id = original_id, .retry_time = due, .attempted = false } });
     try std.testing.expectEqual(@as(usize, 0), st.sessions.count());
     try std.testing.expectEqual(@as(usize, 1), st.replay_queue.count());
     try std.testing.expectEqual(@as(?u64, due), try st.replay_queue.peekRetryTime());
@@ -526,7 +526,7 @@ test "close removes an active session and then a queued one" {
     _ = try ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "marker", .payload = "x" } });
 
     st.state = 21;
-    _ = try ctx.ctrl.applyIndexOp(&st, .{ .restart_at = .{ .session_id = 20, .retry_time = 60 } });
+    _ = try ctx.ctrl.applyIndexOp(&st, .{ .repeat = .{ .session_id = 20, .retry_time = 60, .attempted = false } });
     try std.testing.expectEqual(@as(usize, 1), st.replay_queue.count());
 
     // A queued session is closed by id without an active entry.
@@ -534,6 +534,42 @@ test "close removes an active session and then a queued one" {
     try std.testing.expectEqual(@as(usize, 0), st.replay_queue.count());
     const again = try ctx.ctrl.applyIndexOp(&st, .{ .close = .{ .session_id = 20 } });
     try std.testing.expectEqual(client_protocol.Code.unknown_session, again.rejected);
+}
+
+test "repeat leaves a queued blob and unknown or foreign sessions alone" {
+    var ctx: file.TestController = .{};
+    try ctx.init();
+    defer ctx.deinit();
+
+    var st: state.IndexState = undefined;
+    try ctx.ctrl.initIndexState(&st);
+    defer ctx.ctrl.deinitIndexState(&st);
+
+    st.state = 20;
+    _ = try ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "marker", .payload = "x" } });
+    _ = try ctx.ctrl.applyIndexOp(&st, .{ .repeat = .{ .session_id = 20, .retry_time = 60, .attempted = false } });
+    const before = try std.testing.allocator.dupe(u8, (try st.replay_queue.peek()).?);
+    defer std.testing.allocator.free(before);
+
+    const queued = try ctx.ctrl.applyIndexOp(&st, .{
+        .repeat = .{ .session_id = 20, .retry_time = 999, .attempted = true },
+    });
+    try std.testing.expectEqual(client_protocol.Code.unknown_session, queued.rejected);
+    try std.testing.expectEqual(@as(?u64, 60), try st.replay_queue.peekRetryTime());
+
+    const foreign_id = (@as(u128, 2) << 104) | 20;
+    const foreign = try ctx.ctrl.applyIndexOp(&st, .{
+        .repeat = .{ .session_id = foreign_id, .retry_time = 500, .attempted = true },
+    });
+    try std.testing.expectEqual(client_protocol.Code.foreign_index, foreign.rejected);
+
+    const unknown = try ctx.ctrl.applyIndexOp(&st, .{
+        .repeat = .{ .session_id = 999, .retry_time = 400, .attempted = true },
+    });
+    try std.testing.expectEqual(client_protocol.Code.unknown_session, unknown.rejected);
+
+    try std.testing.expectEqual(@as(usize, 1), st.replay_queue.count());
+    try std.testing.expectEqualSlices(u8, before, (try st.replay_queue.peek()).?);
 }
 
 test "the registry is filled from the config and numbered by alphabet" {
@@ -706,8 +742,8 @@ test "the drain is deterministic for the same queue and state" {
 
     first.state = 101;
     second.state = 101;
-    _ = try ctx.ctrl.applyIndexOp(&first, .{ .restart_at = .{ .session_id = 100, .retry_time = 60 } });
-    _ = try ctx.ctrl.applyIndexOp(&second, .{ .restart_at = .{ .session_id = 100, .retry_time = 60 } });
+    _ = try ctx.ctrl.applyIndexOp(&first, .{ .repeat = .{ .session_id = 100, .retry_time = 60, .attempted = false } });
+    _ = try ctx.ctrl.applyIndexOp(&second, .{ .repeat = .{ .session_id = 100, .retry_time = 60, .attempted = false } });
 
     first.state = 102;
     second.state = 102;
@@ -737,7 +773,7 @@ test "dump and load round trip the whole data set" {
     st.state = 41;
     _ = try ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "marker", .payload = "second" } });
     st.state = 42;
-    _ = try ctx.ctrl.applyIndexOp(&st, .{ .restart_at = .{ .session_id = 41, .retry_time = 60 } });
+    _ = try ctx.ctrl.applyIndexOp(&st, .{ .repeat = .{ .session_id = 41, .retry_time = 60, .attempted = false } });
 
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(std.testing.allocator);
@@ -868,6 +904,56 @@ test "cloneIndexState is a deep copy" {
     try std.testing.expect(out.items.len > 0);
 }
 
+test "session ownership is runtime-only and starts unowned" {
+    var ctx: file.TestController = .{};
+    try ctx.init();
+    defer ctx.deinit();
+
+    var st: state.IndexState = undefined;
+    try ctx.ctrl.initIndexState(&st);
+    defer ctx.ctrl.deinitIndexState(&st);
+
+    st.state = 60;
+    _ = try ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "marker", .payload = "x" } });
+    const session = st.sessions.get(60).?;
+    try std.testing.expectEqual(state.Session.no_owner, session.owner_conn_idx);
+    try std.testing.expectEqual(@as(u32, 0), session.owner_generation);
+
+    var first: std.ArrayList(u8) = .empty;
+    defer first.deinit(std.testing.allocator);
+    try ctx.ctrl.dumpIndexState(&st, &.{}, &first);
+
+    session.owner_conn_idx = 2;
+    session.owner_generation = 9;
+    var second: std.ArrayList(u8) = .empty;
+    defer second.deinit(std.testing.allocator);
+    try ctx.ctrl.dumpIndexState(&st, &.{}, &second);
+    try std.testing.expectEqualSlices(u8, first.items, second.items);
+
+    var loaded = try ctx.ctrl.loadIndexState(first.items);
+    defer ctx.ctrl.deinitLoadedIndex(&loaded);
+    const restored = loaded.st.sessions.get(60).?;
+    try std.testing.expectEqual(state.Session.no_owner, restored.owner_conn_idx);
+    try std.testing.expectEqual(@as(u32, 0), restored.owner_generation);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const clone = try ctx.ctrl.cloneIndexState(&st, arena.allocator());
+    const copied = clone.sessions.get(60).?;
+    try std.testing.expectEqual(state.Session.no_owner, copied.owner_conn_idx);
+    try std.testing.expectEqual(@as(u32, 0), copied.owner_generation);
+
+    st.state = 61;
+    _ = try ctx.ctrl.applyIndexOp(&st, .{ .repeat = .{
+        .session_id = 60,
+        .retry_time = 100,
+        .attempted = false,
+    } });
+    const reactivated = (try ctx.ctrl.popReplayHead(&st)).?;
+    try std.testing.expectEqual(state.Session.no_owner, reactivated.session.owner_conn_idx);
+    try std.testing.expectEqual(@as(u32, 0), reactivated.session.owner_generation);
+}
+
 test "the replay blob is the head plus the session bytes" {
     var ctx: file.TestController = .{};
     try ctx.init();
@@ -903,7 +989,7 @@ test "a queued session can be removed and re-armed with a new deadline" {
     st.state = 70;
     _ = try ctx.ctrl.applyIndexOp(&st, .{ .create = .{ .compensator = "marker", .payload = "x" } });
     st.state = 71;
-    _ = try ctx.ctrl.applyIndexOp(&st, .{ .restart_at = .{ .session_id = 70, .retry_time = 60 } });
+    _ = try ctx.ctrl.applyIndexOp(&st, .{ .repeat = .{ .session_id = 70, .retry_time = 60, .attempted = false } });
 
     const old = (try st.replay_queue.removeSessionId(70)).?;
     defer std.testing.allocator.free(old);
@@ -930,9 +1016,9 @@ test "dump and load preserve the queue order" {
 
     // The later-created session is due first; the dump must sort by due time.
     st.state = 82;
-    _ = try ctx.ctrl.applyIndexOp(&st, .{ .restart_at = .{ .session_id = 80, .retry_time = 200 } });
+    _ = try ctx.ctrl.applyIndexOp(&st, .{ .repeat = .{ .session_id = 80, .retry_time = 200, .attempted = false } });
     st.state = 83;
-    _ = try ctx.ctrl.applyIndexOp(&st, .{ .restart_at = .{ .session_id = 81, .retry_time = 100 } });
+    _ = try ctx.ctrl.applyIndexOp(&st, .{ .repeat = .{ .session_id = 81, .retry_time = 100, .attempted = false } });
 
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(std.testing.allocator);

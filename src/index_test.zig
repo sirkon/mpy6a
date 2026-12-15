@@ -635,8 +635,13 @@ fn sendOpOn(fx: *ClientFixture, peer_idx: usize, op: client_protocol.Op, args: c
 
 /// Reads and decodes one answer frame.
 pub fn readOp(fx: *ClientFixture, deadline_ns: u64) !file.AnswerView {
+    return readOpOn(fx, 0, deadline_ns);
+}
+
+/// Reads and decodes one answer frame from the peer end at `peer_idx`.
+pub fn readOpOn(fx: *ClientFixture, peer_idx: usize, deadline_ns: u64) !file.AnswerView {
     var body: [client_protocol.FRAME_CAP]u8 = undefined;
-    const len = try file.readAnswer(fx.peer(0), &body, deadline_ns);
+    const len = try file.readAnswer(fx.peer(peer_idx), &body, deadline_ns);
     const decoded = try client_protocol.decode(body[0..len]);
 
     var view: file.AnswerView = .{ .op = decoded.op };
@@ -691,14 +696,50 @@ pub fn createNamed(fx: *ClientFixture, name: []const u8, payload: []const u8, de
     return answer.session_id;
 }
 
-/// Parks the session in the replay queue and then lets the driver compensate it
+/// Asserts the single queued blob repeats `session_id` with `want_retry_count`
+/// and the author's compensation delay between the two clock reads.
+pub fn expectQueuedRepeat(
+    fx: *ClientFixture,
+    session_id: u128,
+    want_retry_count: u32,
+    before_ns: u64,
+    after_ns: u64,
+) !void {
+    const testing = std.testing;
+    try testing.expectEqual(@as(usize, 1), fx.set.replay_queue.count());
+    const blob = (try fx.set.replay_queue.peek()) orelse return error.MissingQueuedBlob;
+    const sd = try consensus_driver.blobSession(&fx.ctrl, blob);
+    defer consensus_driver.freeSessionData(sd);
+    try testing.expectEqual(session_id, sd.original_id);
+    try testing.expectEqual(want_retry_count, sd.retry_count);
+    const delay_ns: u64 = @intCast(@max(fx.cfg.compensation_delay.value(), 0));
+    const due = (try fx.set.replay_queue.peekRetryTime()).?;
+    try testing.expect(due >= std.math.add(u64, before_ns, delay_ns) catch std.math.maxInt(u64));
+    try testing.expect(due <= std.math.add(u64, after_ns, delay_ns) catch std.math.maxInt(u64));
+}
+
+/// Drives the connection's completions until its slot is no longer live,
+/// without running a `drainClientConns` pass in between.
+fn pumpUntilConnClosed(fx: *ClientFixture, slot: u16, deadline_ns: u64) !void {
+    const pool = fx.frame.pool.?;
+    while (zigring.monotonicNs() < deadline_ns) {
+        while (fx.ctrl.rings[1].ring.popCQE()) |cqe| file.stepCQE(&fx.frame, cqe);
+        const conn = pool.at(slot) orelse return;
+        if (!conn.live) return;
+        std.atomic.spinLoopHint();
+    }
+    return error.ConnectionStillLive;
+}
+
+/// Queues the session in the replay queue and then lets the driver compensate it
 /// under `new_id`: exactly the state a delivery attempt starts from.
 pub fn compensateQueued(fx: *ClientFixture, session_id: u128, new_id: u128) !void {
-    const parked = try fx.logic.onMutation(0, .{ .repeat = .{
+    const queued = try fx.logic.onMutation(0, .{ .repeat = .{
         .session_id = session_id,
         .retry_time = 1,
+        .attempted = false,
     } });
-    file.commitPlans(&fx.frame, 0, parked.slice());
+    file.commitPlans(&fx.frame, 0, queued.slice());
     file.finishBatch(&fx.frame, 0);
     try std.testing.expectEqual(@as(usize, 1), fx.set.replay_queue.count());
 
@@ -761,7 +802,7 @@ pub fn driveUntilGone(fx: *ClientFixture, session_id: u128, deadline_ns: u64) !v
 }
 
 /// Drives the index until the session is no longer active, or the deadline
-/// passes: the applied `park` or `close` the caller waits for is what ends it.
+/// passes: the applied `repeat` or `close` the caller waits for is what ends it.
 pub fn driveUntilInactive(fx: *ClientFixture, session_id: u128, deadline_ns: u64) !void {
     while (zigring.monotonicNs() < deadline_ns) {
         if (fx.set.sessions.get(session_id) == null) return;
@@ -1182,7 +1223,9 @@ test "an unknown op code closes the connection after a protocol error frame" {
     defer fx.deinit();
     const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
 
-    try fx.install(0, null);
+    try fx.install(1, null);
+    const session_id = try createSession(&fx, deadline, "kept");
+    const before = resources.nowRealtimeNs();
 
     // `0x7f` belongs to no class at all.
     const bad = [_]u8{ 0x01, 0x00, 0x7f };
@@ -1205,8 +1248,10 @@ test "an unknown op code closes the connection after a protocol error frame" {
     // Then the close: the frame's completion starts it, and the close-direct
     // completion frees the slot and the descriptor.
     driveIndex(&fx, deadline);
+    const after = resources.nowRealtimeNs();
     try std.testing.expectEqual(@as(usize, 4), fx.frame.pool.?.free_len);
     try std.testing.expect(try file.readsEndOfStream(fx.peer(0)));
+    try expectQueuedRepeat(&fx, session_id, 0, before, after);
 }
 
 test "the index starts at the first frame after the greeting" {
@@ -1258,6 +1303,7 @@ test "a silent client is closed after two shard ping timeouts" {
     try fx.install(1, null);
     const pool = fx.frame.pool.?;
     const conn = pool.at(installedSlot(&fx)).?;
+    const session_id = try createSession(&fx, deadline, "silent");
     conn.last_frame_ns = zigring.monotonicNs();
 
     // Before the timeout nothing happens.
@@ -1276,12 +1322,15 @@ test "a silent client is closed after two shard ping timeouts" {
     try std.testing.expect(!conn.live);
     try std.testing.expect(conn.closing);
 
+    const before = resources.nowRealtimeNs();
     driveIndex(&fx, deadline);
+    const after = resources.nowRealtimeNs();
 
     var body: [client_protocol.FRAME_CAP]u8 = undefined;
     const body_len = try file.readAnswer(fx.peer(0), &body, deadline);
     const decoded = try client_protocol.decode(body[0..body_len]);
     try std.testing.expectEqual(client_protocol.Op.ping, decoded.op);
+    try expectQueuedRepeat(&fx, session_id, 0, before, after);
 }
 
 test "a client receive lands its bytes and re-arms the read" {
@@ -1332,6 +1381,8 @@ test "a client receive reports the peer's close as an ended connection" {
     try fx.install(1, null);
     const pool = fx.frame.pool.?;
     const conn = pool.at(installedSlot(&fx)).?;
+    const session_id = try createSession(&fx, deadline, "eof");
+    const before = resources.nowRealtimeNs();
 
     // The peer half-closes its write side: the armed receive completes with a
     // zero result, which the projection reads as `recv_closed`. The close is
@@ -1341,12 +1392,14 @@ test "a client receive reports the peer's close as an ended connection" {
         std.os.linux.errno(std.os.linux.shutdown(fx.peer(0), 1)),
     );
     driveIndex(&fx, deadline);
+    const after = resources.nowRealtimeNs();
 
     // The close-direct completion then returns the pool slot, which clears the
     // connection and hands the descriptor over to the close.
     try std.testing.expect(!conn.live);
     try std.testing.expectEqual(@as(usize, 4), pool.free_len);
     try std.testing.expect(try file.readsEndOfStream(fx.peer(0)));
+    try expectQueuedRepeat(&fx, session_id, 0, before, after);
 }
 
 test "a rejected client receive closes the connection" {
@@ -1363,7 +1416,9 @@ test "a rejected client receive closes the connection" {
     try fx.install(1, null);
     const pool = fx.frame.pool.?;
     const conn = pool.at(installedSlot(&fx)).?;
+    const session_id = try createSession(&fx, deadline, "rejected");
     const task = conn.recv_task orelse return error.ExpectedArmedRecv;
+    const before = resources.nowRealtimeNs();
 
     // The kernel refuses the armed receive. The reject branch is routed by the
     // slot, so the connection it names is still readable when the refusal
@@ -1380,8 +1435,10 @@ test "a rejected client receive closes the connection" {
     // peer sees no end of stream here: the completion was refused, not
     // delivered, so the receive the kernel still holds pins the socket.
     driveIndex(&fx, deadline);
+    const after = resources.nowRealtimeNs();
     try std.testing.expect(!conn.live);
     try std.testing.expectEqual(@as(usize, 4), pool.free_len);
+    try expectQueuedRepeat(&fx, session_id, 0, before, after);
 }
 
 test "a whole client answer clears the send buffer" {
@@ -1428,6 +1485,7 @@ test "a short client answer closes the connection" {
     try fx.install(1, null);
     const pool = fx.frame.pool.?;
     const conn = pool.at(installedSlot(&fx)).?;
+    const session_id = try createSession(&fx, deadline, "short-send");
 
     // A send that leaves less than the queued frame: the peer would wait for a
     // body that never comes, so the connection goes. The completion is
@@ -1441,9 +1499,12 @@ test "a short client answer closes the connection" {
     try std.testing.expect(!conn.live);
     try std.testing.expect(conn.closing);
 
+    const before = resources.nowRealtimeNs();
     driveIndex(&fx, deadline);
+    const after = resources.nowRealtimeNs();
     try std.testing.expectEqual(@as(usize, 4), pool.free_len);
     try std.testing.expect(try file.readsEndOfStream(fx.peer(0)));
+    try expectQueuedRepeat(&fx, session_id, 0, before, after);
 }
 
 test "a rejected client answer closes the connection" {
@@ -1460,6 +1521,7 @@ test "a rejected client answer closes the connection" {
     try fx.install(1, null);
     const pool = fx.frame.pool.?;
     const conn = pool.at(installedSlot(&fx)).?;
+    const session_id = try createSession(&fx, deadline, "rejected-send");
 
     // A refused send: routed by the slot, so the connection it belonged to is
     // named by the context, not by the completion.
@@ -1477,9 +1539,12 @@ test "a rejected client answer closes the connection" {
     try std.testing.expect(!conn.live);
     try std.testing.expect(conn.closing);
 
+    const before = resources.nowRealtimeNs();
     driveIndex(&fx, deadline);
+    const after = resources.nowRealtimeNs();
     try std.testing.expectEqual(@as(usize, 4), pool.free_len);
     try std.testing.expect(try file.readsEndOfStream(fx.peer(0)));
+    try expectQueuedRepeat(&fx, session_id, 0, before, after);
 }
 
 test "the client close-direct frees the pool slot" {
@@ -4955,7 +5020,7 @@ test "a pulse resets the session timer and keeps its state" {
     try std.testing.expect(fx.set.sessions.get(session_id) != null);
 }
 
-test "a dropped session is parked only by the pulse expiry" {
+test "a dropped session is queued only by the pulse expiry" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
@@ -4979,13 +5044,13 @@ test "a dropped session is parked only by the pulse expiry" {
     try std.testing.expectEqual(@as(usize, 0), fx.set.sessions.count());
     try std.testing.expectEqual(@as(usize, 1), fx.set.replay_queue.count());
 
-    // A second pass finds nothing more to park.
+    // A second pass finds nothing more to queue.
     i = 0;
     while (i < 8) : (i += 1) file.tickSessionWheel(&fx.frame, zigring.monotonicNs());
     try std.testing.expectEqual(@as(usize, 1), fx.set.replay_queue.count());
 }
 
-test "a closed connection parks nothing and scans nothing" {
+test "a closed connection repeats its active session with attempted false" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
@@ -4998,22 +5063,25 @@ test "a closed connection parks nothing and scans nothing" {
 
     try fx.install(1, null);
     const session_id = try createSession(&fx, deadline, "kept");
-    const session = fx.set.sessions.get(session_id).?;
-    const handle_before = session.wheel_idx;
-    const tail_before = fx.logic.logs[0].status.tail;
+    const before = resources.nowRealtimeNs();
 
     try sendOp(&fx, .close_conn, .close_conn);
     driveIndex(&fx, deadline);
+    const after = resources.nowRealtimeNs();
 
-    // The session survives the connection: it is parked by its pulse, not by
-    // the close, and no scan touched the queue.
-    try std.testing.expect(fx.set.sessions.get(session_id) != null);
-    try std.testing.expectEqual(@as(usize, 0), fx.set.replay_queue.count());
-    try std.testing.expectEqual(handle_before, session.wheel_idx);
-    try std.testing.expectEqual(@as(u64, tail_before), fx.logic.logs[0].status.tail);
+    // The close itself writes nothing; the pass after it queues the session
+    // with the author's compensation delay and no failed-attempt bump.
+    try std.testing.expect(fx.set.sessions.get(session_id) == null);
+    try expectQueuedRepeat(&fx, session_id, 0, before, after);
+
+    // Further passes find no second record for the session.
+    const tail = fx.logic.logs[0].status.tail;
+    driveIndex(&fx, deadline);
+    try std.testing.expectEqual(tail, fx.logic.logs[0].status.tail);
+    try std.testing.expectEqual(@as(usize, 1), fx.set.replay_queue.count());
 }
 
-test "a repeat parks the session at the deadline its record carries" {
+test "a repeat queues the session at the deadline its record carries" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
@@ -5039,10 +5107,367 @@ test "a repeat parks the session at the deadline its record carries" {
     try std.testing.expectEqual(@as(usize, 1), fx.set.replay_queue.count());
 
     // The due time is the author's now plus the client's interval: it is in
-    // the record, so every replica parks into the same order.
+    // the record, so every replica queues into the same order.
     const due = (try fx.set.replay_queue.peekRetryTime()).?;
     try std.testing.expect(due >= before + 60 * std.time.ns_per_s);
     try std.testing.expect(due <= after + 60 * std.time.ns_per_s);
+}
+
+test "a client repeat carries attempted false and leaves retry_count alone" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    try fx.install(1, null);
+    const session_id = try createSession(&fx, deadline, "quiet");
+    const session = fx.set.sessions.get(session_id).?;
+    session.data.retry_count = 3;
+    session.delivery_started = true;
+
+    try sendOp(&fx, .repeat, .{ .repeat = .{ .session_id = session_id, .timeout_secs = 5 } });
+    driveIndex(&fx, deadline);
+    const answer = try readOp(&fx, deadline);
+    try std.testing.expectEqual(client_protocol.Op.commit_repeat, answer.op);
+    try std.testing.expectEqual(@as(?client_protocol.Code, null), answer.code);
+    try std.testing.expectEqual(@as(usize, 1), fx.set.replay_queue.count());
+
+    const blob = (try fx.set.replay_queue.peek()).?;
+    try std.testing.expectEqual(@as(u32, 3), try replay_queue.retryCountOf(blob));
+}
+
+test "a pulse expiry carries attempted from delivery_started" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    try fx.install(1, null);
+    const quiet_id = try createSession(&fx, deadline, "quiet");
+    const loud_id = try createSession(&fx, deadline, "loud");
+    const quiet = fx.set.sessions.get(quiet_id).?;
+    quiet.data.retry_count = 2;
+    quiet.delivery_started = false;
+    quiet.last_active_ns = 1;
+    const loud = fx.set.sessions.get(loud_id).?;
+    loud.data.retry_count = 2;
+    loud.delivery_started = true;
+    loud.last_active_ns = 1;
+
+    var i: usize = 0;
+    while (i < 8) : (i += 1) file.tickSessionWheel(&fx.frame, zigring.monotonicNs());
+    try std.testing.expectEqual(@as(usize, 0), fx.set.sessions.count());
+    try std.testing.expectEqual(@as(usize, 2), fx.set.replay_queue.count());
+
+    var seen: usize = 0;
+    while (try fx.set.replay_queue.pop()) |blob| {
+        defer std.testing.allocator.free(blob);
+        const sd = try consensus_driver.blobSession(&fx.ctrl, blob);
+        defer consensus_driver.freeSessionData(sd);
+        if (sd.original_id == quiet_id) {
+            try std.testing.expectEqual(@as(u32, 2), sd.retry_count);
+        } else if (sd.original_id == loud_id) {
+            try std.testing.expectEqual(@as(u32, 3), sd.retry_count);
+        } else return error.UnknownSession;
+        seen += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), seen);
+}
+
+test "a create binds the session to the sender connection" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    try fx.install(1, null);
+    const slot = installedSlot(&fx);
+    const conn = fx.frame.pool.?.at(slot).?;
+    const session_id = try createSession(&fx, deadline, "owned");
+    const session = fx.set.sessions.get(session_id).?;
+    try std.testing.expectEqual(slot, session.owner_conn_idx);
+    try std.testing.expectEqual(conn.generation, session.owner_generation);
+}
+
+test "pulse append and overwrite rebind the session to their connection" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    const pool = fx.frame.pool.?;
+
+    try fx.install(1, null);
+    const first_slot = installedSlot(&fx);
+    const first_gen = pool.at(first_slot).?.generation;
+    const session_id = try createSession(&fx, deadline, "owned");
+    const session = fx.set.sessions.get(session_id).?;
+
+    try fx.install(1, null);
+    var second_slot: ?u16 = null;
+    for (pool.conns, 0..) |*conn, idx| {
+        if (!conn.live or idx == first_slot) continue;
+        second_slot = @intCast(idx);
+        break;
+    }
+    const second = second_slot orelse return error.MissingSecondConn;
+    const second_gen = pool.at(second).?.generation;
+    try std.testing.expect(second != first_slot);
+
+    try sendOpOn(&fx, 1, .pulse, .{ .pulse = .{ .session_id = session_id } });
+    driveIndex(&fx, deadline);
+    const pulse_answer = try readOpOn(&fx, 1, deadline);
+    try std.testing.expectEqual(client_protocol.Op.commit_pulse, pulse_answer.op);
+    try std.testing.expectEqual(second, session.owner_conn_idx);
+    try std.testing.expectEqual(second_gen, session.owner_generation);
+
+    try sendOpOn(&fx, 0, .append, .{ .append = .{ .session_id = session_id, .payload = "a" } });
+    driveIndex(&fx, deadline);
+    const append_answer = try readOp(&fx, deadline);
+    try std.testing.expectEqual(client_protocol.Op.commit_append, append_answer.op);
+    try std.testing.expectEqual(first_slot, session.owner_conn_idx);
+    try std.testing.expectEqual(first_gen, session.owner_generation);
+
+    try sendOpOn(&fx, 1, .overwrite, .{ .overwrite = .{ .session_id = session_id, .payload = "b" } });
+    driveIndex(&fx, deadline);
+    const overwrite_answer = try readOpOn(&fx, 1, deadline);
+    try std.testing.expectEqual(client_protocol.Op.commit_overwrite, overwrite_answer.op);
+    try std.testing.expectEqual(second, session.owner_conn_idx);
+    try std.testing.expectEqual(second_gen, session.owner_generation);
+
+    // Closing the old connection does not touch a session rebound elsewhere.
+    try sendOpOn(&fx, 0, .close_conn, .close_conn);
+    driveIndex(&fx, deadline);
+    try std.testing.expect(fx.set.sessions.get(session_id) != null);
+    try std.testing.expectEqual(second, session.owner_conn_idx);
+    try std.testing.expectEqual(@as(usize, 0), fx.set.replay_queue.count());
+}
+
+test "a completed delivery binds the session to the delivery connection" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    try fx.install(1, null);
+    const slot = installedSlot(&fx);
+    const generation = fx.frame.pool.?.at(slot).?.generation;
+    const session_id = try createSession(&fx, deadline, "delivered");
+    try compensateQueued(&fx, session_id, 1000);
+
+    driveIndex(&fx, deadline);
+    const head = try readDelivery(&fx, 0, deadline);
+    try std.testing.expect(head.final);
+    try sendAck(&fx, 1000, 0);
+    try driveUntilGone(&fx, 1000, deadline);
+
+    const session = fx.set.sessions.get(1000) orelse return error.MissingSession;
+    try std.testing.expectEqual(slot, session.owner_conn_idx);
+    try std.testing.expectEqual(generation, session.owner_generation);
+    try std.testing.expect(session.delivery_started);
+
+    // Once the attempt left the pool, the connection closing later is a plain
+    // broken-owner repeat: attempted is false even though a delivery started,
+    // so the retry count stays where it was.
+    const before = resources.nowRealtimeNs();
+    try sendOp(&fx, .close_conn, .close_conn);
+    driveIndex(&fx, deadline);
+    const after = resources.nowRealtimeNs();
+    try std.testing.expect(fx.set.sessions.get(1000) == null);
+    try expectQueuedRepeat(&fx, session_id, 0, before, after);
+}
+
+test "a backpressured repeat or close keeps the session owner" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    const pool = fx.frame.pool.?;
+
+    try fx.install(1, null);
+    const slot = installedSlot(&fx);
+    const generation = pool.at(slot).?.generation;
+    const session_id = try createSession(&fx, deadline, "busy");
+    const session = fx.set.sessions.get(session_id).?;
+
+    const log = &fx.logic.logs[0];
+    while (log.canAccept()) _ = log.pushSlot(0);
+
+    try sendOp(&fx, .repeat, .{ .repeat = .{ .session_id = session_id, .timeout_secs = 5 } });
+    driveIndex(&fx, deadline);
+    const repeat_answer = try readOp(&fx, deadline);
+    try std.testing.expectEqual(client_protocol.Op.commit_repeat, repeat_answer.op);
+    try std.testing.expectEqual(client_protocol.Code.backpressured, repeat_answer.code.?);
+    try std.testing.expectEqual(slot, session.owner_conn_idx);
+    try std.testing.expectEqual(generation, session.owner_generation);
+
+    try sendOp(&fx, .close_session, .{ .close_session = .{ .session_id = session_id } });
+    driveIndex(&fx, deadline);
+    const close_answer = try readOp(&fx, deadline);
+    try std.testing.expectEqual(client_protocol.Op.commit_close, close_answer.op);
+    try std.testing.expectEqual(client_protocol.Code.backpressured, close_answer.code.?);
+    try std.testing.expectEqual(slot, session.owner_conn_idx);
+    try std.testing.expectEqual(generation, session.owner_generation);
+}
+
+test "placing repeat or close clears the runtime owner" {
+    var author: file.ReplicaFixture = undefined;
+    try author.init(0);
+    defer author.deinit();
+
+    const st = &author.sets[0];
+    st.state = 1;
+    const first = try author.ctrl.applyIndexOp(st, .{
+        .create = .{ .compensator = "marker", .payload = "one" },
+    });
+    const first_id = first.applied orelse return error.MissingSession;
+    const first_session = st.sessions.get(first_id).?;
+    first_session.state = .ExpectOp;
+    first_session.owner_conn_idx = 0;
+    first_session.owner_generation = 7;
+
+    st.state = 10;
+    const second = try author.ctrl.applyIndexOp(st, .{
+        .create = .{ .compensator = "marker", .payload = "two" },
+    });
+    const second_id = second.applied orelse return error.MissingSession;
+    const second_session = st.sessions.get(second_id).?;
+    second_session.state = .ExpectOp;
+    second_session.owner_conn_idx = 0;
+    second_session.owner_generation = 7;
+
+    const pool = author.frame.pool.?;
+    pool.at(0).?.generation = 7;
+
+    file.recordClientOp(&author.frame, pool, 0, .{
+        .op = .repeat,
+        .args = .{ .repeat = .{ .session_id = first_id, .timeout_secs = 5 } },
+    });
+    try std.testing.expectEqual(state.Session.no_owner, first_session.owner_conn_idx);
+    try std.testing.expectEqual(@as(u32, 0), first_session.owner_generation);
+    try std.testing.expect(st.sessions.get(first_id) != null);
+
+    file.recordClientOp(&author.frame, pool, 0, .{
+        .op = .close_session,
+        .args = .{ .close_session = .{ .session_id = second_id } },
+    });
+    try std.testing.expectEqual(state.Session.no_owner, second_session.owner_conn_idx);
+    try std.testing.expectEqual(@as(u32, 0), second_session.owner_generation);
+    try std.testing.expect(st.sessions.get(second_id) != null);
+}
+
+test "a delivery without a connection settles unstarted and never closes" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var cfg = try file.testConfig(dir, 1, 0, .{});
+    cfg.compensation_max_attempts = 1;
+
+    var fx: ClientFixture = undefined;
+    try fx.initWith(cfg);
+    defer fx.deinit();
+
+    fx.set.state = 1;
+    const created = try fx.ctrl.applyIndexOp(&fx.set, .{
+        .create = .{ .compensator = "marker", .payload = "x" },
+    });
+    const session_id = created.applied orelse return error.MissingSession;
+    try compensateQueued(&fx, session_id, 1000);
+
+    // No connection of the name exists: attach fails the attempt before its
+    // head ever leaves, and the next pass settles it as an unstarted repeat
+    // rather than a terminal close.
+    file.drainClientConns(&fx.frame);
+    file.drainClientConns(&fx.frame);
+
+    try std.testing.expect(fx.frame.pool.?.findDelivery(1000) == null);
+    try std.testing.expect(fx.set.sessions.get(1000) == null);
+    try std.testing.expectEqual(@as(usize, 1), fx.set.replay_queue.count());
+    const blob = (try fx.set.replay_queue.peek()).?;
+    try std.testing.expectEqual(@as(u32, 0), try replay_queue.retryCountOf(blob));
+}
+
+test "a backpressured delivery settlement stays failed and retries" {
+    const testing = std.testing;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+
+    fx.set.state = 1;
+    const created = try fx.ctrl.applyIndexOp(&fx.set, .{
+        .create = .{ .compensator = "marker", .payload = "x" },
+    });
+    const session_id = created.applied orelse return error.MissingSession;
+    const session = fx.set.sessions.get(session_id).?;
+    session.data.retry_count = 2;
+    session.delivery_started = true;
+
+    const pool = fx.frame.pool.?;
+    const delivery = pool.addDelivery(session_id) orelse return error.DeliveryListFull;
+    delivery.stage = .failed;
+    delivery.started = true;
+
+    const log = &fx.logic.logs[0];
+    while (log.canAccept()) _ = log.pushSlot(0);
+    const tail_before = log.status.tail;
+
+    file.drainClientConns(&fx.frame);
+
+    // The record could not be placed: the attempt keeps its failed stage and
+    // its verdict for the next pass.
+    const kept = pool.findDelivery(session_id) orelse return error.DeliveryLost;
+    try testing.expectEqual(resources.Delivery.Stage.failed, kept.stage);
+    try testing.expect(kept.started);
+    try std.testing.expectEqual(tail_before, log.status.tail);
+    try std.testing.expect(fx.set.sessions.get(session_id) != null);
+    try std.testing.expectEqual(@as(usize, 0), fx.set.replay_queue.count());
+
+    // Release the log again and the next pass places the record.
+    log.status.head = log.status.tail;
+    log.ring.head = log.ring.tail;
+    file.drainClientConns(&fx.frame);
+
+    try std.testing.expect(pool.findDelivery(session_id) == null);
+    try std.testing.expect(fx.set.sessions.get(session_id) == null);
+    try std.testing.expectEqual(@as(usize, 1), fx.set.replay_queue.count());
+    const blob = (try fx.set.replay_queue.peek()).?;
+    try std.testing.expectEqual(@as(u32, 3), try replay_queue.retryCountOf(blob));
 }
 
 test "the head frame carries the original id and the repeats" {
@@ -5216,7 +5641,7 @@ test "a lost frame is resent from the last confirmed sequence" {
     try std.testing.expectEqual(@as(u8, 1), delivery.retransmits);
 }
 
-test "a commit error parks the session and counts one failed attempt" {
+test "a commit error queues the session and counts one failed attempt" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
@@ -5235,7 +5660,7 @@ test "a commit error parks the session and counts one failed attempt" {
     _ = try readDelivery(&fx, 0, deadline);
 
     // A refusal in the acknowledgement is a broken attempt, not a reason to
-    // resend forever: the session parks with one more retry behind it.
+    // resend forever: the session is queued with one more retry behind it.
     try sendAckError(&fx, 1000, 0, .internal);
     try driveUntilInactive(&fx, 1000, deadline);
 
@@ -5276,7 +5701,7 @@ test "the attempt limit closes the session terminally" {
     try std.testing.expectEqual(@as(usize, 0), fx.set.replay_queue.count());
 }
 
-test "respect_red parks without delivering, ignore_red delivers to a red link" {
+test "respect_red queues without delivering, ignore_red delivers to a red link" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
@@ -5323,8 +5748,8 @@ test "respect_red parks without delivering, ignore_red delivers to a red link" {
     try std.testing.expect(fx.frame.pool.?.findDelivery(2000) == null);
     try std.testing.expect(fx.set.sessions.get(2000) == null);
     try std.testing.expectEqual(@as(usize, 1), fx.set.replay_queue.count());
-    const parked = (try fx.set.replay_queue.peek()).?;
-    try std.testing.expectEqual(@as(u32, 0), try replay_queue.retryCountOf(parked));
+    const queued = (try fx.set.replay_queue.peek()).?;
+    try std.testing.expectEqual(@as(u32, 0), try replay_queue.retryCountOf(queued));
 
     // The loose name takes the red connection anyway, and its session stays
     // where it is, so only the strict one is in the queue.
@@ -5408,8 +5833,8 @@ test "a session that lost its client is delivered after its pulse expires" {
     defer fx.deinit();
     const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
 
-    // The client writes one session and then its connection dies. The break
-    // itself parks nothing: the session stays active with its bytes.
+    // The client writes one session and then its connection dies. The pass
+    // after the close moves the session into the queue with its bytes.
     try fx.install(1, null);
     const session_id = try createSession(&fx, deadline, "ab");
     try sendOp(&fx, .append, .{ .append = .{ .session_id = session_id, .payload = "cde" } });
@@ -5417,20 +5842,14 @@ test "a session that lost its client is delivered after its pulse expires" {
     const appended = try readOp(&fx, deadline);
     try std.testing.expectEqual(client_protocol.Op.commit_append, appended.op);
 
+    const before = resources.nowRealtimeNs();
     try sendOp(&fx, .close_conn, .close_conn);
     driveIndex(&fx, deadline);
-    try std.testing.expect(fx.set.sessions.get(session_id) != null);
-    try std.testing.expectEqual(@as(usize, 0), fx.set.replay_queue.count());
+    const after = resources.nowRealtimeNs();
+    try std.testing.expect(fx.set.sessions.get(session_id) == null);
+    try expectQueuedRepeat(&fx, session_id, 0, before, after);
 
-    // The pulse runs out one full turn of the wheel later and the session
-    // parks with the author's due time.
-    fx.set.sessions.get(session_id).?.last_active_ns = 1;
-    var i: usize = 0;
-    while (i < 8) : (i += 1) file.tickSessionWheel(&fx.frame, zigring.monotonicNs());
-    try std.testing.expectEqual(@as(usize, 0), fx.set.sessions.count());
-    try std.testing.expectEqual(@as(usize, 1), fx.set.replay_queue.count());
-
-    // The parked flush waits for its due time; here it has already passed.
+    // The queued flush waits for its due time; here it has already passed.
     try file.ageQueueHead(&fx.set.replay_queue);
 
     // A replacement connection of the same name is what the ticker finds: the
@@ -5454,7 +5873,7 @@ test "a session that lost its client is delivered after its pulse expires" {
     try std.testing.expectEqual(@as(usize, 0), fx.set.replay_queue.count());
 }
 
-test "a parked session is delivered after the index restarts" {
+test "a queued session is delivered after the index restarts" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
@@ -6676,4 +7095,211 @@ test "consecutive WAL completions never alias a slot" {
     const other = try frame.ring.slots.add(.idle);
     frame.ring.slots.del(other);
     try testing.expect(other != second_task);
+}
+
+test "closing a pooled compensator connection repeats its active session" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    try fx.install(1, 0);
+    try std.testing.expect(fx.frame.pool.?.findKey(1, 0) != null);
+    const session_id = try createSession(&fx, deadline, "pooled");
+    const before = resources.nowRealtimeNs();
+
+    try sendOp(&fx, .close_conn, .close_conn);
+    driveIndex(&fx, deadline);
+    const after = resources.nowRealtimeNs();
+
+    try std.testing.expect(fx.set.sessions.get(session_id) == null);
+    try expectQueuedRepeat(&fx, session_id, 0, before, after);
+}
+
+test "teardown at stop places no repeat records" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    try fx.install(1, null);
+    const session_id = try createSession(&fx, deadline, "teardown");
+    const tail_before = fx.logic.logs[0].status.tail;
+
+    fx.frame.stopping = true;
+    file.teardownLinks(&fx.frame);
+    driveIndex(&fx, deadline);
+
+    try std.testing.expect(fx.set.sessions.get(session_id) != null);
+    try std.testing.expectEqual(@as(usize, 0), fx.set.replay_queue.count());
+    try std.testing.expectEqual(tail_before, fx.logic.logs[0].status.tail);
+}
+
+test "a connection break queues at most one repeat per pass" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    try fx.install(1, null);
+    const slot = installedSlot(&fx);
+    _ = try createSession(&fx, deadline, "one");
+    _ = try createSession(&fx, deadline, "two");
+
+    try sendOp(&fx, .close_conn, .close_conn);
+    try pumpUntilConnClosed(&fx, slot, deadline);
+    try std.testing.expectEqual(@as(usize, 2), fx.set.sessions.count());
+
+    file.drainClientConns(&fx.frame);
+    try std.testing.expectEqual(@as(usize, 1), fx.set.sessions.count());
+    try std.testing.expectEqual(@as(usize, 1), fx.set.replay_queue.count());
+
+    file.drainClientConns(&fx.frame);
+    try std.testing.expectEqual(@as(usize, 0), fx.set.sessions.count());
+    try std.testing.expectEqual(@as(usize, 2), fx.set.replay_queue.count());
+}
+
+test "a backpressured broken-owner repeat keeps the owner for the next pass" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    const pool = fx.frame.pool.?;
+
+    try fx.install(1, null);
+    const slot = installedSlot(&fx);
+    const generation = pool.at(slot).?.generation;
+    const session_id = try createSession(&fx, deadline, "busy");
+    const session = fx.set.sessions.get(session_id).?;
+
+    const log = &fx.logic.logs[0];
+    while (log.canAccept()) _ = log.pushSlot(0);
+    const tail_before = log.status.tail;
+
+    try sendOp(&fx, .close_conn, .close_conn);
+    try pumpUntilConnClosed(&fx, slot, deadline);
+    file.drainClientConns(&fx.frame);
+
+    try std.testing.expect(fx.set.sessions.get(session_id) != null);
+    try std.testing.expectEqual(slot, session.owner_conn_idx);
+    try std.testing.expectEqual(generation, session.owner_generation);
+    try std.testing.expectEqual(@as(usize, 0), fx.set.replay_queue.count());
+    try std.testing.expectEqual(tail_before, log.status.tail);
+
+    log.status.head = log.status.tail;
+    log.ring.head = log.ring.tail;
+    const before = resources.nowRealtimeNs();
+    file.drainClientConns(&fx.frame);
+    const after = resources.nowRealtimeNs();
+
+    try std.testing.expect(fx.set.sessions.get(session_id) == null);
+    try expectQueuedRepeat(&fx, session_id, 0, before, after);
+}
+
+test "a live delivery is the only transition source on a broken connection" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.initWith(try file.testConfigLongAck(dir));
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    const pool = fx.frame.pool.?;
+
+    try fx.install(1, null);
+    const slot = installedSlot(&fx);
+    const session_id = try createSession(&fx, deadline, "delivering");
+    const session = fx.set.sessions.get(session_id).?;
+    session.data.retry_count = 2;
+    session.delivery_started = true;
+
+    const delivery = pool.addDelivery(session_id) orelse return error.DeliveryListFull;
+    delivery.started = true;
+
+    try sendOp(&fx, .close_conn, .close_conn);
+    try pumpUntilConnClosed(&fx, slot, deadline);
+
+    // The pending attempt moves to failed in this pass; the owner scan sees a
+    // live delivery and leaves the transition to `deliverySettle`.
+    const tail_before = fx.logic.logs[0].status.tail;
+    file.drainClientConns(&fx.frame);
+    try std.testing.expect(fx.set.sessions.get(session_id) != null);
+    try std.testing.expectEqual(@as(usize, 0), fx.set.replay_queue.count());
+    try std.testing.expectEqual(tail_before, fx.logic.logs[0].status.tail);
+    try std.testing.expectEqual(resources.Delivery.Stage.failed, pool.findDelivery(session_id).?.stage);
+
+    // The next pass settles it with attempted = true: the retry count grows,
+    // which the owner scan's repeat would not have done.
+    const before = resources.nowRealtimeNs();
+    file.drainClientConns(&fx.frame);
+    const after = resources.nowRealtimeNs();
+    try std.testing.expect(pool.findDelivery(session_id) == null);
+    try std.testing.expect(fx.set.sessions.get(session_id) == null);
+    try expectQueuedRepeat(&fx, session_id, 3, before, after);
+}
+
+test "a snapshot session without an owner is not scanned on a connection break" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    try fx.install(1, null);
+    const slot = installedSlot(&fx);
+    const session_id = try createSession(&fx, deadline, "snap");
+
+    var dump: std.ArrayList(u8) = .empty;
+    defer dump.deinit(std.testing.allocator);
+    try fx.ctrl.dumpIndexState(&fx.set, &.{}, &dump);
+    var loaded = try fx.ctrl.loadIndexState(dump.items);
+    defer fx.ctrl.deinitLoadedIndex(&loaded);
+    var cold = try fx.ctrl.initConsensus(1, fx.cfg.ring_ops_exponent);
+    defer fx.ctrl.deinitConsensus(&cold);
+    var cold_ptrs = [1]*state.IndexState{&loaded.st};
+    var cold_logic = consensus_driver.IndexLogic.init(&fx.ctrl, &cold, &cold_ptrs, 0);
+    const slice = @as([*]state.IndexState, @ptrCast(&loaded.st))[0..1];
+    var frame = file.testFrame(&fx.ctrl, 1, fx.logger, slice);
+    frame.logic = &cold_logic;
+    frame.pool = fx.frame.pool.?;
+
+    // The restore carries the session without any connection binding.
+    const restored = loaded.st.sessions.get(session_id) orelse return error.MissingSession;
+    try std.testing.expectEqual(state.Session.no_owner, restored.owner_conn_idx);
+    try std.testing.expectEqual(@as(u32, 0), restored.owner_generation);
+
+    try sendOp(&fx, .close_conn, .close_conn);
+    try pumpUntilConnClosed(&fx, slot, deadline);
+    const tail_before = cold.logs[0].status.tail;
+    file.drainClientConns(&frame);
+
+    try std.testing.expect(loaded.st.sessions.get(session_id) != null);
+    try std.testing.expectEqual(@as(usize, 0), loaded.st.replay_queue.count());
+    try std.testing.expectEqual(tail_before, cold.logs[0].status.tail);
 }

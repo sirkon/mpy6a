@@ -23,18 +23,18 @@
 
 | Сценарий                                                                                                      | Тест                                                                                                                     | Что проверяется                                                                                                                            |
 | ------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| create → append → обрыв → истечение пульса → тик → доставка                                                   | `a session that lost its client is delivered after its pulse expires`                                                    | обрыв не паркует; пульс паркует; тик планирует `compensate`; доставка несёт хранимые байты с префиксами чанков; ack оставляет сессию живой |
-| сорванная доставка → парковка с `bump`                                                                        | `a commit error parks the session and counts one failed attempt`                                                         | отказ в ack — сорванная попытка; сессия уходит в очередь, `retry_count` = 1, доставка снята                                                |
+| create → append → обрыв → истечение пульса → тик → доставка                                                   | `a session that lost its client is delivered after its pulse expires`                                                    | обрыв соединения ставит `repeat{ attempted = false }` в проходе; тик планирует `compensate`; доставка несёт хранимые байты с префиксами чанков; ack оставляет сессию живой |
+| сорванная доставка → `repeat{ attempted = true }`                                                                        | `a commit error queues the session and counts one failed attempt`                                                         | отказ в ack — сорванная попытка; сессия уходит в очередь, `retry_count` = 1, доставка снята                                                |
 | предел попыток                                                                                                | `the attempt limit closes the session terminally`                                                                        | `compensation_max_attempts = 1`: сессия удаляется записью `close`, очередь пуста                                                           |
-| `respect_red` и `ignore_red`                                                                                  | `respect_red parks without delivering, ignore_red delivers to a red link`                                                | строгое имя паркует без попытки (`retry_count` = 0), нестрогое доставляет на красное подключение                                           |
-| рестарт индекса между парковкой и доставкой                                                                   | `a parked session is delivered after the index restarts`                                                                 | дамп/загрузка сохраняют блоб и срок; свежий лог и драйвер начинают доставку с тика                                                         |
+| `respect_red` и `ignore_red`                                                                                  | `respect_red queues without delivering, ignore_red delivers to a red link`                                                | строгое имя ставит в очередь без попытки (`retry_count` = 0), нестрогое доставляет на красное подключение                                           |
+| рестарт индекса между постановкой в очередь и доставкой                                                                   | `a queued session is delivered after the index restarts`                                                                 | дамп/загрузка сохраняют блоб и срок; свежий лог и драйвер начинают доставку с тика                                                         |
 | дубль слота                                                                                                   | `a duplicate pool key closes the later connection and logs it`                                                           | второй ключ `(compensator_id, addr_idx)` закрывается с записью в лог, живое подключение адрес не занимает                                  |
 | детерминизм двух реплик на одной очереди                                                                      | `two replicas apply one delay and keep the same order`, `two replicas capture one terminal slice into byte-equal queues` | одинаковые записи дают побайтово равные очереди в одинаковом порядке                                                                       |
 | изоляция хоста с непустой очередью: `repeat` → изоляция → `capture` → `capture_compensate` → `capture_finish` | `an isolated host hands both halves of its slice to the capturer`                                                        | обе половины среза у захватчика (3 блоба), очередь изолированного хоста пуста, перенесённый блоб побайтово равен исходному                 |
 
 Счётчики и порядок детерминизма: `retry_count survives delay`, `delay moves the head without touching the session data`,
 `a compensated capture moves blobs without decoding them`,
-`a capture does not skip a session that was parked before the isolation`.
+`a capture does not skip a session that was queued before the isolation`.
 
 ## 2. Исходы приёма сессионной операции (§9)
 
@@ -52,7 +52,7 @@
 | `protocol_error` (неизвестный код, битый кадр) | нет      | диагностический кадр, затем закрытие                | `an unknown op code closes the connection after a protocol error frame` |
 
 Живучесть и пульс: `a pulse resets the session timer and keeps its state`,
-`a dropped session is parked only by the pulse expiry`, `a closed connection parks nothing and scans nothing`,
+`a dropped session is queued only by the pulse expiry`, `a closed connection repeats its active session with attempted false`, `a connection break queues at most one repeat per pass`, `teardown at stop places no repeat records`,
 `a silent client is closed after two shard ping timeouts`.
 
 ## 3. Машина доставки (§10)
@@ -64,9 +64,9 @@
 | ack = 0                              | `an ack of zero confirms the head`                                                                        | нулевой ack подтверждает голову до первого `SeqID`                         |
 | накопительные ack                    | `acks are cumulative and a stale ack is ignored`                                                          | подтверждение второго кадра закрывает первый; старое значение игнорируется |
 | потеря кадра                         | `a lost frame is resent from the last confirmed sequence`                                                 | переотправка с `confirmed + 1`, бюджет `compensation_max_retransmits`      |
-| отказ клиента                        | `a commit error parks the session and counts one failed attempt`                                          | `park{bump = true}` и одна потраченная попытка                             |
+| отказ клиента                        | `a commit error queues the session and counts one failed attempt`                                          | `repeat{ attempted = true }` и одна потраченная попытка                             |
 | предел попыток                       | `the attempt limit closes the session terminally`                                                         | терминальное удаление записью `close`                                      |
-| `respect_red` / `ignore_red`         | `respect_red parks without delivering, ignore_red delivers to a red link`                                 | красное подключение: парковка без доставки либо доставка                   |
+| `respect_red` / `ignore_red`         | `respect_red queues without delivering, ignore_red delivers to a red link`                                 | красное подключение: постановка в очередь без доставки либо доставка                   |
 | две компенсации на одном подключении | `two deliveries on one connection interleave and stay separate`                                           | последовательности независимы, ack относится к своей сессии                |
 | выбор подключения                    | `the winning timeouts travel in the link slot`, `the client pool keys an address and remembers its dials` | ключ `(compensator_id, addr_idx)`, числа из слота доезжают до пула         |
 
@@ -100,19 +100,24 @@
 
 `delay moves the head without touching the session data`, `delay on an empty queue is a no-op`,
 `delay at or below the head time is corruption`, `two replicas apply one delay and keep the same order`,
-`retry_count survives delay`, `repeat parks with the record's due time, not with now`,
-`park bumps retry_count only when the record says so`,
-`a capture parks the head with the record's due time, not with now`,
+`retry_count survives delay`, `repeat queues with the record's due time, not with now`,
+`repeat bumps retry_count only when the record says so`,
+`repeat leaves a queued blob and unknown or foreign sessions alone`,
+`repeat rejects a bad attempted byte and the old short body`,
+`a client repeat carries attempted false and leaves retry_count alone`,
+`a pulse expiry carries attempted from delivery_started`,
+`a capture queues the head with the record's due time, not with now`,
+`a capture never bumps retry_count even when delivery started`,
 `a compensated capture moves blobs without decoding them`, `capture of a mixed order list takes every session`,
 `two replicas capture one terminal slice into byte-equal queues`,
 `a live capture lands in the capturer's queue with the record's due time`,
-`a capture does not skip a session that was parked before the isolation`,
+`a capture does not skip a session that was queued before the isolation`,
 `a capture finish requires the isolated queue to be empty`, `an unknown tag is fifteen`.
 
 ### 4.4 Тикер (§6)
 
 `compensation resumes on the wheel ticker`, `the ticker asks for an address before it compensates`,
-`the ticker parks the head when the name has no free address`,
+`the ticker delays the head when the name has no free address`,
 `backpressure leaves the queue and the head untouched and asks for nothing`,
 `a second pass before the record applies plans nothing`, `a decided record lets the ticker plan again`,
 `an applied delay wakes the ticker without waiting for the tick`, `a head without a known compensator is closed`,
@@ -162,7 +167,7 @@
 | 2   | §10: `NetworkAddr` из zunit                                                        | типа нет; `state.NetworkAddr`, в конфиге строки `"host:port"`                                                                                              |
 | 3   | §4.3 против §10: одно имя `client_ping_timeout` для шардовой и клиентской величины | шардовые ключи — `shard_ping_timeout`/`shard_pulse_timeout`; `HandshakeResult` несёт оба значения                                                          |
 | 4   | §4.1: индекс сам читает приветствие и при этом отказывает по `excluded`            | оба расшаркивания делает фронт; индекс получает согласованные числа в слоте                                                                                |
-| 5   | §7.1: `park` назван операцией, тега нет                                            | `LogOpTag.park = 14`, `delay = 13`; тест пинит 15 как неизвестный тег                                                                                      |
+| 5   | §7.1: `park` больше не операция; тег `14` зарезервирован                          | отдельного тега нет: `repeat = 5`, `delay = 13`; тег `14` отвергается как зарезервированный, тест пинит 15 как неизвестный тег                |
 | 6   | §7.1/§7.3: живой захват не описан                                                  | источник команд разведён по месту хранения; `CaptureFinish` требует пустыми `order` и очередь                                                              |
 | 7   | §7.2 драйвера: `Capture.timeout_seconds`                                           | поля нет; нормативен абсолютный `retry_time` в теле записи                                                                                                 |
 | 8   | §7.1 клиентского протокола: срок у `CaptureCompensate`                             | срок несёт `Capture`; перенос блоба срок не меняет                                                                                                         |
@@ -170,14 +175,15 @@
 | 10  | §7.3-7.4: `onWheelTicker` обязан знать пул                                         | узкое представление `TickerView` с тремя функциями                                                                                                         |
 | 11  | §9.2: дозвон фронта                                                                | отсутствовал; заведён во фронте (`comp_*` контексты, таблица дозвонов)                                                                                     |
 | 12  | §11 не называет клиентские операции индекса                                        | входят в работу: приём кадров, ответы, доставка                                                                                                            |
-| 13  | §11: ссылки на код                                                                 | устарели; актуальные — `applyIndexOp` (`resources.zig:2510`), `parkSessions` (`2734`), `moveQueue` (`2764`), `onWheelTicker` (`consensus_driver.zig:1007`) |
+| 13  | §11: ссылки на код                                                                 | актуальные — `applyIndexOp` (`resources.zig:2852`), `enqueueRepeatedSession` (`3033`), `enqueueCapturedSessions` (`3092`), `moveQueue` (`3122`), `onWheelTicker` (`consensus_driver.zig:1007`) |
 | 14  | `FRAME_CAP` уже есть в `cluster_transport.zig`                                     | своя константа в кодеке плюс тест равенства                                                                                                                |
 
 Дополнительно, обнаружено при приёмке:
 
-- `delay` и `park` не являются операциями `state.Op` в применении индекса: у них отдельные ветки драйвера (`applyDelay`,
-  `applyPark`), а `applyIndexOp` остаётся клиентскими операциями. Это следует из §5.1 плана и зафиксировано тестами
-  `delay moves the head without touching the session data` и `park bumps retry_count only when the record says so`.
+- `repeat` является операцией `state.Op` и применяется общим путём `applyDecoded` → `applyIndexOp` → `applyOpBody`
+  (`resources.zig:2862`); `delay` остаётся отдельной веткой драйвера (`applyDelay`) и сдвигает только срок головы. Это
+  зафиксировано тестами `delay moves the head without touching the session data`,
+  `repeat bumps retry_count only when the record says so` и `repeat leaves a queued blob and unknown or foreign sessions alone`.
 - Пришедший из слота `CompensationRequest` с `addr_idx >= conns.len` отбрасывается молча, без слота ответа; на индексе
   это тот же отказ, что и у неизвестного имени (`compensation request dropped: ...` в логе).
 - Пустая строка `compensator` не является именем: `compensatorIdOf("") == 0`, и постор действия с ней получает
@@ -185,8 +191,9 @@
 
 ## 6. Принятый разрыв WAL
 
-Тела записей `repeat` и `capture` получили по 8 байт (`retry_time: u64`), `Op.restart_in` заменён на `Op.restart_at`, а
-`park` заведён отдельным тегом `14`. Старый WAL не декодируется.
+Тело записи `repeat` — `session_id: u128`, `retry_time: u64`, `attempted: u8` (0 или 1); `capture` несёт `retry_time: u64`.
+Отдельные `Op.restart_at` и операция/тег `park` удалены, тег `14` зарезервирован и не декодируется, как и старое
+17-байтное тело `repeat`. Старый WAL не декодируется.
 
 Разрыв принят осознанно: репозиторий в разработке, WAL пересоздаётся, снапшот и блоб очереди формат не меняли.
 Восстановление старых файлов не поддерживается и не эмулируется; `zig build test` покрывает только новый формат

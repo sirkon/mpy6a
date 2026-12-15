@@ -275,7 +275,6 @@ pub const PeerFrame = union(enum) {
             cluster_transport.OP_NOP,
             cluster_transport.OP_BASE,
             cluster_transport.OP_DELAY,
-            cluster_transport.OP_PARK,
             => .{ .record = view },
             else => .{ .unknown_op = view.op_code },
         };

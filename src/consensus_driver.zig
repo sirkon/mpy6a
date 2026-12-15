@@ -25,8 +25,9 @@ pub const Append = struct { session_id: u128, payload: []const u8 };
 pub const Overwrite = struct { session_id: u128, payload: []const u8 };
 pub const Close = struct { session_id: u128 };
 /// The client's `Repeat` carries relative `timeout_seconds`; the record the
-/// author writes carries the absolute due time it computed from them.
-pub const Repeat = struct { session_id: u128, retry_time: u64 };
+/// author writes carries the absolute due time it computed from them and whether
+/// a delivery attempt had started.
+pub const Repeat = struct { session_id: u128, retry_time: u64, attempted: bool };
 pub const Compensate = struct { new_id: u128, original_id: u128 };
 pub const Isolate = struct { host_id: u8, lost_host_state_id: u128 };
 pub const Capture = struct {
@@ -41,9 +42,6 @@ pub const CaptureFinish = struct { lost_host_id: u8, host_id: u8, host_state_id:
 /// Moves the archived head's due time. No session id: the addressee is
 /// whatever sits at the queue's head when the record applies.
 pub const Delay = struct { retry_time: u64 };
-/// Parks one active session with the author's due time. `bump` raises
-/// `retry_count`: only a delivery attempt that had started says so.
-pub const Park = struct { session_id: u128, retry_time: u64, bump: bool };
 pub const Base = struct { frontier: []const u128 };
 
 pub const LogOp = union(enum) {
@@ -58,7 +56,6 @@ pub const LogOp = union(enum) {
     capture_compensate: CaptureCompensate,
     capture_finish: CaptureFinish,
     delay: Delay,
-    park: Park,
     nop: void,
     base: Base,
 };
@@ -76,7 +73,6 @@ pub fn tagOf(op: LogOp) state.LogOpTag {
         .capture_compensate => .capture_compensate,
         .capture_finish => .capture_finish,
         .delay => .delay,
-        .park => .park,
         .nop => .nop,
         .base => .base,
     };
@@ -206,7 +202,6 @@ pub fn encodeLogBody(w: *binary.Writer, op: LogOp, envelope: ?Envelope) LogBodyE
         .capture_compensate => |v| try putLogCaptureCompensate(&payload, v),
         .capture_finish => |v| try putLogCaptureFinish(&payload, v),
         .delay => |v| try putLogDelay(&payload, v),
-        .park => |v| try putLogPark(&payload, v),
         .nop => {},
         .base => |v| try putLogBase(&payload, v),
     }
@@ -263,7 +258,6 @@ pub fn decodeLogBody(r: *binary.Reader, frontier_scratch: []u128) LogBodyError!D
         .capture_compensate => .{ .capture_compensate = try getLogCaptureCompensate(&pr) },
         .capture_finish => .{ .capture_finish = try getLogCaptureFinish(&pr) },
         .delay => .{ .delay = try getLogDelay(&pr) },
-        .park => .{ .park = try getLogPark(&pr) },
         .nop => .nop,
         .base => .{ .base = try getLogBase(&pr, frontier_scratch) },
     };
@@ -310,6 +304,7 @@ fn putLogClose(w: *binary.Writer, v: anytype) binary.Error!void {
 fn putLogRepeat(w: *binary.Writer, v: anytype) binary.Error!void {
     try w.putU128(v.session_id);
     try w.putScalar(v.retry_time);
+    try w.putScalar(@as(u8, @intFromBool(v.attempted)));
 }
 
 fn putLogCompensate(w: *binary.Writer, v: anytype) binary.Error!void {
@@ -341,12 +336,6 @@ fn putLogCaptureCompensate(w: *binary.Writer, v: anytype) LogBodyError!void {
 
 fn putLogDelay(w: *binary.Writer, v: anytype) binary.Error!void {
     try w.putScalar(v.retry_time);
-}
-
-fn putLogPark(w: *binary.Writer, v: anytype) binary.Error!void {
-    try w.putU128(v.session_id);
-    try w.putScalar(v.retry_time);
-    try w.putScalar(@as(u8, @intFromBool(v.bump)));
 }
 
 fn putLogCaptureFinish(w: *binary.Writer, v: anytype) binary.Error!void {
@@ -385,9 +374,15 @@ fn getLogClose(r: *binary.Reader) binary.Error!Close {
 }
 
 fn getLogRepeat(r: *binary.Reader) binary.Error!Repeat {
+    if (r.rest().len != 25) return error.CorruptInput;
+    const session_id = try r.getU128();
+    const retry_time = try r.getScalar(u64);
+    const attempted = try r.getScalar(u8);
+    if (attempted > 1) return error.CorruptInput;
     return .{
-        .session_id = try r.getU128(),
-        .retry_time = try r.getScalar(u64),
+        .session_id = session_id,
+        .retry_time = retry_time,
+        .attempted = attempted == 1,
     };
 }
 
@@ -444,14 +439,6 @@ fn getLogCaptureFinish(r: *binary.Reader) binary.Error!CaptureFinish {
 
 fn getLogDelay(r: *binary.Reader) binary.Error!Delay {
     return .{ .retry_time = try r.getScalar(u64) };
-}
-
-fn getLogPark(r: *binary.Reader) binary.Error!Park {
-    const session_id = try r.getU128();
-    const retry_time = try r.getScalar(u64);
-    const bump = try r.getScalar(u8);
-    if (bump > 1) return error.CorruptInput;
-    return .{ .session_id = session_id, .retry_time = retry_time, .bump = bump == 1 };
 }
 
 fn getLogBase(r: *binary.Reader, frontier_scratch: []u128) LogBodyError!Base {
@@ -793,13 +780,12 @@ pub const IndexLogic = struct {
         switch (decoded.op) {
             .compensate => |record| try self.applyCompensate(plan.host, plan.slice, record),
             .delay => |record| try self.applyDelay(plan.host, plan.slice, record),
-            .park => |record| try self.applyPark(plan.host, plan.slice, record),
             else => {
                 const outcome = applyDecoded(self.ctrl, self.states[plan.host], plan.slice, decoded.op) catch |err| {
-                    self.ctrl.noteOutcome(self.index_idx, plan.host, plan.position, .{ .rejected = .internal });
+                    self.ctrl.noteOutcome(self.index_idx, plan.host, plan.position, .{ .rejected = .internal }, self.states[plan.host]);
                     return err;
                 };
-                if (outcome) |value| self.ctrl.noteOutcome(self.index_idx, plan.host, plan.position, value);
+                if (outcome) |value| self.ctrl.noteOutcome(self.index_idx, plan.host, plan.position, value, self.states[plan.host]);
             },
         }
     }
@@ -1016,7 +1002,7 @@ pub const IndexLogic = struct {
     ///
     /// Branch order is significant (§7.5): a suitable connection compensates,
     /// a free address is dialled after the head is delayed, and otherwise the
-    /// head is parked without delivery. A name that left the registry since the
+    /// head stays queued without delivery. A name that left the registry since the
     /// session was created closes it terminally, whatever the connection state.
     pub fn onWheelTicker(
         self: *IndexLogic,
@@ -1338,23 +1324,12 @@ pub const IndexLogic = struct {
                 };
                 try self.applyDelay(host, slice, record);
             },
-            .park => {
-                if (status != .committed) return;
-                if (!self.mayApply(host, slice)) return;
-                var r = binary.Reader.init(body);
-                const decoded = try decodeLogBody(&r, &.{});
-                const record = switch (decoded.op) {
-                    .park => |v| v,
-                    else => return error.CorruptInput,
-                };
-                try self.applyPark(host, slice, record);
-            },
             else => {
                 // A record the consensus refused, or one fenced out by the
                 // epoch, is still an answer: the client hears the verdict and
                 // the session is free for its next operation.
                 if (status != .committed or !self.mayApply(host, slice)) {
-                    self.ctrl.noteOutcome(self.index_idx, host, pos, .{ .rejected = .consensus_refused });
+                    self.ctrl.noteOutcome(self.index_idx, host, pos, .{ .rejected = .consensus_refused }, self.states[host]);
                     return;
                 }
                 var r = binary.Reader.init(body);
@@ -1362,10 +1337,10 @@ pub const IndexLogic = struct {
                 const outcome = applyDecoded(self.ctrl, self.states[host], slice, decoded.op) catch |err| {
                     // The record is on the log but the apply failed: the client
                     // hears an internal refusal instead of waiting forever.
-                    self.ctrl.noteOutcome(self.index_idx, host, pos, .{ .rejected = .internal });
+                    self.ctrl.noteOutcome(self.index_idx, host, pos, .{ .rejected = .internal }, self.states[host]);
                     return err;
                 };
-                if (outcome) |value| self.ctrl.noteOutcome(self.index_idx, host, pos, value);
+                if (outcome) |value| self.ctrl.noteOutcome(self.index_idx, host, pos, value, self.states[host]);
             },
         }
     }
@@ -1507,7 +1482,7 @@ pub const IndexLogic = struct {
 
         try chain.members.append(self.ctrl.allocator, slice);
         switch (cmd.kind) {
-            .capture => try self.ctrl.parkSessions(
+            .capture => try self.ctrl.enqueueCapturedSessions(
                 st,
                 self.states[author],
                 cmd.n,
@@ -1527,7 +1502,7 @@ pub const IndexLogic = struct {
         chain.parked.clearRetainingCapacity();
     }
 
-    /// Applying a `Compensate`: the parked session leaves the queue and comes
+    /// Applying a `Compensate`: the queued session leaves the queue and comes
     /// back under `new_id`, which the plan minted as this record's slice. On
     /// this thread's own log the session becomes a live compensation, which the
     /// index turns into a delivery attempt.
@@ -1551,7 +1526,7 @@ pub const IndexLogic = struct {
     }
 
     /// Remembers one session that became a live compensation. A full list drops
-    /// the mention: the session stays active, and the pulse wheel parks it if no
+    /// the mention: the session stays active, and the pulse wheel queues it if no
     /// delivery ever reaches it.
     fn noteCompensated(self: *IndexLogic, session_id: u128) void {
         if (self.compensated_len == self.compensated.len) return;
@@ -1580,18 +1555,6 @@ pub const IndexLogic = struct {
         const st = self.states[host];
         if (slice > st.state) st.state = slice;
         _ = try st.replay_queue.delayHead(record.retry_time);
-    }
-
-    /// Applying a `Park`: an active session moves into its own data set's
-    /// replay queue with the author's due time and, when the record says the
-    /// delivery attempt had started, one more retry.
-    fn applyPark(
-        self: *IndexLogic,
-        host: u8,
-        slice: u128,
-        record: Park,
-    ) ApplyError!void {
-        _ = try applyDecoded(self.ctrl, self.states[host], slice, .{ .park = record });
     }
 
     fn buildCarrier(self: *IndexLogic, host: u8) ApplyError!?Plan {
@@ -1951,8 +1914,7 @@ pub fn applyDecoded(
         .append => |v| .{ .append = .{ .session_id = v.session_id, .payload = v.payload } },
         .overwrite => |v| .{ .overwrite = .{ .session_id = v.session_id, .payload = v.payload } },
         .close => |v| .{ .close = .{ .session_id = v.session_id } },
-        .repeat => |v| .{ .restart_at = .{ .session_id = v.session_id, .retry_time = v.retry_time } },
-        .park => |v| .{ .park = .{ .session_id = v.session_id, .retry_time = v.retry_time, .bump = v.bump } },
+        .repeat => |v| .{ .repeat = .{ .session_id = v.session_id, .retry_time = v.retry_time, .attempted = v.attempted } },
         .compensate,
         .isolate,
         .capture,
@@ -1991,6 +1953,7 @@ pub fn expectOpEqual(expected: LogOp, actual: LogOp) !void {
             const a = actual.repeat;
             try testing.expectEqual(e.session_id, a.session_id);
             try testing.expectEqual(e.retry_time, a.retry_time);
+            try testing.expectEqual(e.attempted, a.attempted);
         },
         .compensate => |e| {
             const a = actual.compensate;
@@ -2024,12 +1987,6 @@ pub fn expectOpEqual(expected: LogOp, actual: LogOp) !void {
             try testing.expectEqual(e.host_state_id, a.host_state_id);
         },
         .delay => |e| try testing.expectEqual(e.retry_time, actual.delay.retry_time),
-        .park => |e| {
-            const a = actual.park;
-            try testing.expectEqual(e.session_id, a.session_id);
-            try testing.expectEqual(e.retry_time, a.retry_time);
-            try testing.expectEqual(e.bump, a.bump);
-        },
         .nop => {},
         .base => |e| {
             const a = actual.base;
@@ -2318,13 +2275,13 @@ pub fn isolate(fixture: *ClusterFixture, author: u8, lost: u8, terminal: u128) !
     try fixture.apply(author, .{ .isolate = .{ .host_id = lost, .lost_host_state_id = terminal } }, 1);
 }
 
-/// Parks session `id` of host 1 with a record carrying an absolute due time.
-pub fn parkBeforeIsolation(fixture: *ClusterFixture, id: u128, due: u64) !u128 {
+/// Queues session `id` of host 1 with a record carrying an absolute due time.
+pub fn queueBeforeIsolation(fixture: *ClusterFixture, id: u128, due: u64) !u128 {
     const slice = fixture.sets[1].state + 1;
-    try fixture.apply(1, .{ .park = .{
+    try fixture.apply(1, .{ .repeat = .{
         .session_id = id,
         .retry_time = due,
-        .bump = false,
+        .attempted = false,
     } }, slice);
     return slice;
 }

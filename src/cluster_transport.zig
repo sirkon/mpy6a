@@ -98,11 +98,10 @@ pub const OP_CAPTURE_COMPENSATE: u8 = 0x28;
 pub const OP_NOP: u8 = 0x29;
 pub const OP_CAPTURE_FINISH: u8 = 0x2A;
 pub const OP_BASE: u8 = 0x2B;
-/// The two records the compensation queue authors. They carry no separate
-/// payload codec: a record travels as its own log body, so the frame's op code
-/// only names the kind (`state.LogOpTag.delay`/`.park`).
+/// The `delay` record the compensation queue authors. It carries no separate
+/// payload codec: the record travels as its own log body, so the frame's op
+/// code only names the kind (`state.LogOpTag.delay`).
 pub const OP_DELAY: u8 = 0x2C;
-pub const OP_PARK: u8 = 0x2D;
 
 /// The flat `Decision` kind byte. Tags `5..255` are reserved and malformed at
 /// decode.

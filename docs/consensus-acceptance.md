@@ -67,7 +67,7 @@
 | I15 | `a base appears under a continuous stream`, `the horizon is monotone`, `a base that would need the reserve is deferred`, `chain history survives until capture finish and the horizons`                                                                                                                                  |
 | I16 | `chain history survives until capture finish and the horizons`, `truncation never cuts an undecided isolation`, `dump and load roundtrip every new section`, `a snapshot without the new tail is rejected as corrupt`                                                                                                    |
 | I17 | Аргумент: `classify(session, terminal)` — чистая функция терминального среза; `each session is captured exactly once in order`                                                                                                                                                                                           |
-| I18 | Аргумент: событие смены владельца удалено (§15), захват паркует сессии; `a captured session lands in the replay queue with the configured delay`                                                                                                                                                                         |
+| I18 | Аргумент: событие смены владельца удалено (§15), захват ставит активные сессии в очередь записью `capture` с `retry_time` и `attempted = false`; `a live capture lands in the capturer's queue with the record's due time`, `a capture never bumps retry_count even when delivery started`                                                                      |
 | I19 | `a foreign log tail replay skips slices at or below applied`, `truncation never cuts an undecided isolation`, `a cold start equals continuous operation`                                                                                                                                                                 |
 | I20 | `a full ring refuses before writing and keeps the accepted positions`, `the ring boundary refuses with Backpressured and writes nothing`                                                                                                                                                                                 |
 | I21 | `ring keeps tail minus head at most N`, `a bit is set once`, `none never enters an envelope`, `an envelope applies its bits in slice order`                                                                                                                                                                              |
@@ -99,9 +99,9 @@
 | 15  | закрыто     | Режим выводится из `config.cluster`; отдельного ключа нет; в `dev` статус всегда `committed`, конвертов и задач довоза нет                                                                                                                                                            |
 | 16  | расхождение | Payload-ы `docs/consensus-network-protocol.md` не совпадают с `cluster_transport`: `Isolate{HostID}` вместо `{host_id, lost_host_state_id}`, `Compensate{HostID, Count}` вместо `{new_id, original_id}`, `Create` с `SessionID` вместо `compensator + payload`                        |
 | 17  | расхождение | `docs/consensus-network-protocol.md` не описывает `Capture`, `CaptureCompensate`, `CaptureFinish`, `Base`, `Nop`, `Decision`, `CommitEnvelope`, разбор кадра через `FrameView`, greet/reply и `ring_ops_exponent`                                                                     |
-| 18  | расхождение | `docs/consensus.md` не описывает `Compensate`, а команду повтора называет `RestartIn`/`Restart`; канон — `repeat{session_id, timeout_seconds}` и `compensate{new_id, original_id}`                                                                                                    |
+| 18  | расхождение | `docs/consensus.md` не описывает `Compensate`, а команду повтора называет `RestartIn`/`Restart`; канон — `repeat{session_id, retry_time, attempted}` и `compensate{new_id, original_id}`                                                                                                    |
 
-Дополнительные расхождения, уже принятые реализацией (impl §15): захват паркует сессии, а не активирует их; события
+Дополнительные расхождения, уже принятые реализацией (impl §15): захват ставит сессии в очередь, а не активирует их; события
 смены владельца нет; `Capture.timeout_seconds` удалён в пользу `compensation_delay`; `VERSION` и `SNAPSHOT_VERSION`
 остались `1`.
 
@@ -134,8 +134,9 @@
 
 - **Закрыто (C7).** `src/index.zig` создаёт `IndexLogic` в `run`, разбирает консенсусные кадры через `FrameView` и ведёт
   батчевый цикл: `onRecordFrame`/`onDecisionFrame` — приём, `finishBatch` — применение и носитель. Запись едет по
-  проводу собственным телом лога, поэтому срок, вычисленный автором, не пересчитывается на репликах; оп-коды
-  `OP_DELAY`/`OP_PARK` (`0x2C`, `0x2D`) добавлены для двух видов записей очереди компенсации. `Op`-пейлоады
+  проводу собственным телом лога, поэтому срок, вычисленный автором, не пересчитывается на репликах; оп-код
+  `OP_DELAY` (`0x2C`) добавлен для записи сдвига срока головы, `repeat` едет телом записи, а `0x2D` остаётся
+  незанятым. `Op`-пейлоады
   `cluster_transport` для остальных видов записей остаются неиспользуемыми: тело записи — её канон.
 - Переходы состояний сессии (`ExpectOp → ExpectConsensus → ExpectAcceptedFlush`), `onFlush` и клиентский ответ не
   реализованы: это клиентский протокол и диспетчер `IndexInbox` (impl §1, §16).
