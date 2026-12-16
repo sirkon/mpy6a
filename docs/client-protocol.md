@@ -59,8 +59,8 @@ varints are decoder errors.
 A `commit_error` is a protocol refusal:
 
 ```
-u16le    code
-bytes    desc, without a length prefix, occupying the rest of the frame
+u16le     code
+rawbytes  desc, without a length prefix, occupying the rest of the frame
 ```
 
 The description is the tail of the frame. It may contain 0 to 256 bytes; more than 256 bytes is a
