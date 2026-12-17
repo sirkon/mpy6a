@@ -2543,3 +2543,2132 @@ test "an envelope applies its bits in slice order" {
     try testing.expectEqual(@as(u64, 0), fixture.logic.counters(0).rejected_by_explicit_vote);
     try testing.expectEqual(@as(u64, 0), fixture.logic.counters(0).rejected_by_delivery_loss);
 }
+
+test "an envelope skips a covered prefix and applies later decisions" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const log = &fixture.logic.logs[0];
+    // Four positions: the first two are already decided and covered, as a
+    // replica does after applying them independently before the carrier
+    // envelope arrives.
+    try fixture.place(0, .{ .create = .{ .compensator = "marker", .payload = "a" } }, 1, .committed);
+    try fixture.place(0, .{ .create = .{ .compensator = "marker", .payload = "b" } }, 2, .committed);
+    try fixture.place(0, .{ .create = .{ .compensator = "marker", .payload = "c" } }, 3, .none);
+    try fixture.place(0, .nop, 4, .none);
+    log.cover(2);
+    try testing.expectEqual(@as(u64, 3), log.status.head);
+
+    const bits = [_]u8{0b0000_1111};
+    fixture.logic.onEnvelope(0, .{
+        .start_state_idx = 1,
+        .no_of_decisions = 4,
+        .decisions = &bits,
+    });
+    try testing.expectEqual(state.OpStatus.committed, log.statusAt(3).status);
+    try testing.expectEqual(state.OpStatus.committed, log.statusAt(4).status);
+}
+
+test "structured logging acceptance contract covers author chain commits" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try file.seedSessions(&fixture, 1, 3);
+    const queued = try file.queueBeforeIsolation(&fixture, 3, 0x33);
+    var queued_buf: [40]u8 = undefined;
+    const queued_text = try std.fmt.bufPrint(&queued_buf, "{d}", .{queued});
+    fixture.logic.carrier = .{};
+
+    var capture = try LifecycleCapture.begin();
+    defer capture.cancel();
+
+    try file.isolate(&fixture, 0, 1, queued);
+    const seq1 = (try fixture.logic.onChainTick(100)).?;
+    try applyChainPlanStepped(&fixture, &seq1);
+    const seq2 = (try fixture.logic.onChainTick(200)).?;
+    try applyChainPlanStepped(&fixture, &seq2);
+    const seq3 = (try fixture.logic.onChainTick(300)).?;
+    try applyChainPlanStepped(&fixture, &seq3);
+
+    const text = try capture.finish();
+    defer testing.allocator.free(text);
+    const events = try parseCapturedEvents(text);
+    defer freeCapturedEvents(events);
+
+    var start_commit: usize = 0;
+    var capture_commits: usize = 0;
+    var compensate_commits: usize = 0;
+    var finish_commit: usize = 0;
+    var isolation_finish: usize = 0;
+    for (events) |*event| {
+        const name = event.eventName() orelse return error.MissingEventName;
+        if (std.mem.eql(u8, name, "isolation_start")) {
+            try expectCommonLifecycle(event, "isolation_start", 1, 0, "commit", "applied");
+            try testing.expectEqualStrings(queued_text, event.text("cutoff") orelse return error.MissingCutoff);
+            try testing.expectEqual(@as(u64, 0), event.number("point_host") orelse return error.MissingPointHost);
+            try testing.expectEqualStrings("1", event.text("point_slice") orelse return error.MissingPointSlice);
+            start_commit += 1;
+        } else if (std.mem.eql(u8, name, "isolation_capture_step")) {
+            try expectCommonLifecycle(event, "isolation_capture_step", 1, 0, "commit", "applied");
+            const kind = event.text("kind") orelse return error.MissingKind;
+            if (std.mem.eql(u8, kind, "capture")) {
+                try testing.expectEqual(@as(u64, 2), event.number("n") orelse return error.MissingN);
+                capture_commits += 1;
+            } else if (std.mem.eql(u8, kind, "capture_compensate")) {
+                try testing.expectEqual(@as(u64, 1), event.number("n") orelse return error.MissingN);
+                compensate_commits += 1;
+            } else return error.UnexpectedKind;
+        } else if (std.mem.eql(u8, name, "isolation_capture_finish")) {
+            try expectCommonLifecycle(event, "isolation_capture_finish", 1, 0, "commit", "applied");
+            try testing.expectEqualStrings("capture_finish", event.text("kind") orelse return error.MissingKind);
+            try testing.expectEqual(@as(u64, 0), event.number("n") orelse return error.MissingN);
+            finish_commit += 1;
+        } else if (std.mem.eql(u8, name, "isolation_finish")) {
+            try expectCommonLifecycle(event, "isolation_finish", 1, 0, "apply", "applied");
+            isolation_finish += 1;
+        } else return error.UnexpectedLifecycleEvent;
+    }
+    try testing.expectEqual(@as(usize, 1), start_commit);
+    try testing.expectEqual(@as(usize, 1), capture_commits);
+    try testing.expectEqual(@as(usize, 1), compensate_commits);
+    try testing.expectEqual(@as(usize, 1), finish_commit);
+    try testing.expectEqual(@as(usize, 1), isolation_finish);
+    try testing.expect(fixture.logic.chainOf(1, 0).?.finished);
+}
+
+/// Redirects the process stderr descriptor to an anonymous memory file while
+/// the JSON logging sink writes lifecycle records. Reading it yields exactly
+/// the rendered JSONL lines the configured sink produced.
+const LifecycleCapture = struct {
+    file_fd: posix.fd_t,
+    saved_fd: posix.fd_t,
+    active: bool = true,
+
+    fn begin() !LifecycleCapture {
+        const raw = std.os.linux.memfd_create("mpy6a-lifecycle-test", 0);
+        const mem_errno = std.os.linux.errno(raw);
+        if (mem_errno != .SUCCESS) return std.posix.unexpectedErrno(mem_errno);
+        const file_fd: posix.fd_t = @intCast(raw);
+        errdefer _ = std.os.linux.close(file_fd);
+
+        const saved_raw = std.os.linux.dup(2);
+        const dup_errno = std.os.linux.errno(saved_raw);
+        if (dup_errno != .SUCCESS) return std.posix.unexpectedErrno(dup_errno);
+        const saved_fd: posix.fd_t = @intCast(saved_raw);
+        errdefer _ = std.os.linux.close(saved_fd);
+
+        const replaced = std.os.linux.dup2(file_fd, 2);
+        const replace_errno = std.os.linux.errno(replaced);
+        if (replace_errno != .SUCCESS) return std.posix.unexpectedErrno(replace_errno);
+        return .{ .file_fd = file_fd, .saved_fd = saved_fd };
+    }
+
+    fn restore(self: *LifecycleCapture) !void {
+        if (!self.active) return;
+        const replaced = std.os.linux.dup2(self.saved_fd, 2);
+        const errno = std.os.linux.errno(replaced);
+        if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
+        _ = std.os.linux.close(self.saved_fd);
+        self.active = false;
+    }
+
+    fn finish(self: *LifecycleCapture) ![]u8 {
+        try self.restore();
+        defer _ = std.os.linux.close(self.file_fd);
+
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(testing.allocator);
+        var buf: [4096]u8 = undefined;
+        var offset: usize = 0;
+        while (true) {
+            const res = std.os.linux.pread(self.file_fd, &buf, buf.len, @intCast(offset));
+            const errno = std.os.linux.errno(res);
+            if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
+            if (res == 0) break;
+            try out.appendSlice(testing.allocator, buf[0..res]);
+            offset += res;
+        }
+        return out.toOwnedSlice(testing.allocator);
+    }
+
+    fn cancel(self: *LifecycleCapture) void {
+        if (!self.active) return;
+        _ = std.os.linux.dup2(self.saved_fd, 2);
+        _ = std.os.linux.close(self.saved_fd);
+        _ = std.os.linux.close(self.file_fd);
+        self.active = false;
+    }
+};
+
+const CapturedEvent = struct {
+    parsed: std.json.Parsed(std.json.Value),
+
+    fn deinit(self: *CapturedEvent) void {
+        self.parsed.deinit();
+    }
+
+    fn field(self: *const CapturedEvent, name: []const u8) ?std.json.Value {
+        return self.parsed.value.object.get(name);
+    }
+
+    fn text(self: *const CapturedEvent, name: []const u8) ?[]const u8 {
+        const value = self.field(name) orelse return null;
+        return switch (value) {
+            .string => |s| s,
+            else => null,
+        };
+    }
+
+    fn number(self: *const CapturedEvent, name: []const u8) ?u64 {
+        const value = self.field(name) orelse return null;
+        return switch (value) {
+            .integer => |i| if (i >= 0) @intCast(i) else null,
+            else => null,
+        };
+    }
+
+    fn eventName(self: *const CapturedEvent) ?[]const u8 {
+        return self.text("event");
+    }
+};
+
+fn parseCapturedEvents(text: []const u8) ![]CapturedEvent {
+    var events: std.ArrayList(CapturedEvent) = .empty;
+    errdefer {
+        for (events.items) |*event| event.deinit();
+        events.deinit(testing.allocator);
+    }
+
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \r\t");
+        if (line.len == 0) continue;
+        try testing.expectEqual(@as(u8, '{'), line[0]);
+        try testing.expectEqual(@as(u8, '}'), line[line.len - 1]);
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, line, .{});
+        try testing.expect(parsed.value == .object);
+        try events.append(testing.allocator, .{ .parsed = parsed });
+    }
+    return events.toOwnedSlice(testing.allocator);
+}
+
+fn freeCapturedEvents(events: []CapturedEvent) void {
+    for (events) |*event| event.deinit();
+    testing.allocator.free(events);
+}
+
+fn expectCommonLifecycle(
+    event: *const CapturedEvent,
+    name: []const u8,
+    lost_host: u64,
+    epoch: u64,
+    phase: []const u8,
+    outcome: []const u8,
+) !void {
+    try testing.expectEqualStrings(name, event.eventName() orelse return error.MissingEventName);
+    try testing.expectEqual(@as(u64, 0), event.number("ring_idx") orelse return error.MissingRingIdx);
+    try testing.expectEqual(@as(u64, 0), event.number("index_idx") orelse return error.MissingIndexIdx);
+    try testing.expectEqual(lost_host, event.number("lost_host_id") orelse return error.MissingLostHost);
+    try testing.expectEqual(epoch, event.number("epoch") orelse return error.MissingEpoch);
+    try testing.expectEqualStrings(phase, event.text("phase") orelse return error.MissingPhase);
+    try testing.expectEqualStrings(outcome, event.text("outcome") orelse return error.MissingOutcome);
+}
+
+test "isolation lifecycle emits the full JSON contract on author and replica" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try file.seedSessions(&fixture, 1, 3);
+    const queued = try file.queueBeforeIsolation(&fixture, 3, 0x33);
+    const isolate_op: file.LogOp = .{ .isolate = .{ .host_id = 1, .lost_host_state_id = queued } };
+
+    var capture = try LifecycleCapture.begin();
+    defer capture.cancel();
+
+    // Author commit: the author's own log carries the record and its commit
+    // event is emitted as soon as the plan is committed.
+    const seq = try fixture.logic.onMutation(0, isolate_op);
+    try testing.expectEqual(@as(u8, 1), seq.len);
+    try testing.expectEqual(state.LogOpTag.isolate, seq.items[0].kind);
+    fixture.logic.commitMutation(seq.slice(), 2, 0);
+
+    // Replica apply: the same isolate record applied on host 2 opens the
+    // chain there; every chain command below is applied by that replica.
+    try fixture.apply(2, isolate_op, seq.items[0].slice);
+    try fixture.apply(2, .{ .capture = .{
+        .lost_host_id = 1,
+        .host_id = 2,
+        .host_state_id = seq.items[0].slice,
+        .n = 2,
+        .retry_time = 0x44,
+    } }, 3);
+    try fixture.apply(2, .{ .capture_compensate = .{
+        .lost_host_id = 1,
+        .host_id = 2,
+        .host_state_id = 3,
+        .n = 1,
+    } }, 5);
+    try fixture.apply(2, .{ .capture_finish = .{
+        .lost_host_id = 1,
+        .host_id = 2,
+        .host_state_id = 5,
+    } }, 7);
+
+    // A chain that is not yet past the horizon survives; GC itself is tested
+    // separately below and must never emit another finish.
+    fixture.logic.collectChains();
+
+    const text = try capture.finish();
+    defer testing.allocator.free(text);
+    const events = try parseCapturedEvents(text);
+    defer freeCapturedEvents(events);
+
+    var starts: usize = 0;
+    var steps: usize = 0;
+    var finishes: usize = 0;
+    var isolation_finishes: usize = 0;
+    for (events) |*event| {
+        const name = event.eventName() orelse return error.MissingEventName;
+        if (std.mem.eql(u8, name, "isolation_start")) {
+            try expectCommonLifecycle(event, "isolation_start", 1, 0, if (starts == 0) "commit" else "apply", "applied");
+            try testing.expectEqualStrings("4", event.text("cutoff") orelse return error.MissingCutoff);
+            try testing.expectEqual(if (starts == 0) @as(u64, 0) else @as(u64, 2), event.number("point_host") orelse return error.MissingPointHost);
+            try testing.expectEqualStrings("1", event.text("point_slice") orelse return error.MissingPointSlice);
+            starts += 1;
+        } else if (std.mem.eql(u8, name, "isolation_capture_step")) {
+            try expectCommonLifecycle(event, "isolation_capture_step", 1, 0, "apply", "applied");
+            if (steps == 0) {
+                try testing.expectEqualStrings("capture", event.text("kind") orelse return error.MissingKind);
+                try testing.expectEqual(@as(u64, 2), event.number("n") orelse return error.MissingN);
+                try testing.expectEqualStrings("1", event.text("point_slice") orelse return error.MissingPointSlice);
+            } else {
+                try testing.expectEqualStrings("capture_compensate", event.text("kind") orelse return error.MissingKind);
+                try testing.expectEqual(@as(u64, 1), event.number("n") orelse return error.MissingN);
+                try testing.expectEqualStrings("3", event.text("point_slice") orelse return error.MissingPointSlice);
+            }
+            try testing.expectEqual(@as(u64, 2), event.number("point_host") orelse return error.MissingPointHost);
+            steps += 1;
+        } else if (std.mem.eql(u8, name, "isolation_capture_finish")) {
+            try expectCommonLifecycle(event, "isolation_capture_finish", 1, 0, "apply", "applied");
+            try testing.expectEqualStrings("capture_finish", event.text("kind") orelse return error.MissingKind);
+            try testing.expectEqual(@as(u64, 0), event.number("n") orelse return error.MissingN);
+            try testing.expectEqual(@as(u64, 2), event.number("point_host") orelse return error.MissingPointHost);
+            try testing.expectEqualStrings("5", event.text("point_slice") orelse return error.MissingPointSlice);
+            finishes += 1;
+        } else if (std.mem.eql(u8, name, "isolation_finish")) {
+            try expectCommonLifecycle(event, "isolation_finish", 1, 0, "apply", "applied");
+            isolation_finishes += 1;
+        } else {
+            return error.UnexpectedLifecycleEvent;
+        }
+    }
+
+    try testing.expectEqual(@as(usize, 2), starts);
+    try testing.expectEqual(@as(usize, 2), steps);
+    try testing.expectEqual(@as(usize, 1), finishes);
+    try testing.expectEqual(@as(usize, 1), isolation_finishes);
+}
+
+test "a rejected isolate emits rejection and creates no chain events" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    var capture = try LifecycleCapture.begin();
+    defer capture.cancel();
+
+    const isolate_op: file.LogOp = .{ .isolate = .{ .host_id = 1, .lost_host_state_id = 4 } };
+    try fixture.place(2, isolate_op, 1, .rejected);
+    try fixture.place(2, .nop, 2, .committed);
+    _ = try fixture.logic.onBatchEnd(2);
+
+    try testing.expect(fixture.logic.chainOf(1, 0) == null);
+
+    const text = try capture.finish();
+    defer testing.allocator.free(text);
+    const events = try parseCapturedEvents(text);
+    defer freeCapturedEvents(events);
+
+    try testing.expectEqual(@as(usize, 1), events.len);
+    const event = &events[0];
+    try expectCommonLifecycle(event, "isolation_start", 1, 0, "apply", "rejected");
+    try testing.expectEqualStrings("4", event.text("cutoff") orelse return error.MissingCutoff);
+    try testing.expectEqual(@as(u64, 2), event.number("point_host") orelse return error.MissingPointHost);
+    try testing.expectEqualStrings("1", event.text("point_slice") orelse return error.MissingPointSlice);
+}
+
+test "a rejected chain record still emits its stable capture step" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try file.seedSessions(&fixture, 1, 2);
+    try fixture.apply(2, .{ .isolate = .{ .host_id = 1, .lost_host_state_id = 2 } }, 1);
+
+    var capture = try LifecycleCapture.begin();
+    defer capture.cancel();
+
+    try fixture.place(2, .{ .capture = .{
+        .lost_host_id = 1,
+        .host_id = 2,
+        .host_state_id = 1,
+        .n = 1,
+        .retry_time = 0x11,
+    } }, 3, .rejected);
+    try fixture.place(2, .nop, 4, .committed);
+    _ = try fixture.logic.onBatchEnd(2);
+
+    const text = try capture.finish();
+    defer testing.allocator.free(text);
+    const events = try parseCapturedEvents(text);
+    defer freeCapturedEvents(events);
+
+    try testing.expectEqual(@as(usize, 1), events.len);
+    try expectCommonLifecycle(&events[0], "isolation_capture_step", 1, 0, "apply", "rejected");
+    try testing.expectEqualStrings("capture", events[0].text("kind") orelse return error.MissingKind);
+    try testing.expectEqual(@as(u64, 1), events[0].number("n") orelse return error.MissingN);
+    try testing.expectEqual(@as(u64, 2), events[0].number("point_host") orelse return error.MissingPointHost);
+    try testing.expectEqualStrings("1", events[0].text("point_slice") orelse return error.MissingPointSlice);
+}
+
+test "a chain apply failure emits outcome err with stable fields" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try file.seedSessions(&fixture, 1, 2);
+    try fixture.apply(2, .{ .isolate = .{ .host_id = 1, .lost_host_state_id = 2 } }, 1);
+
+    var capture = try LifecycleCapture.begin();
+    defer capture.cancel();
+
+    try fixture.place(2, .{ .capture = .{
+        .lost_host_id = 1,
+        .host_id = 2,
+        .host_state_id = 1,
+        .n = 9,
+        .retry_time = 0x11,
+    } }, 3, .committed);
+    try fixture.place(2, .nop, 4, .committed);
+    try testing.expectError(error.CorruptInput, fixture.logic.onBatchEnd(2));
+
+    const text = try capture.finish();
+    defer testing.allocator.free(text);
+    const events = try parseCapturedEvents(text);
+    defer freeCapturedEvents(events);
+
+    try testing.expectEqual(@as(usize, 1), events.len);
+    try expectCommonLifecycle(&events[0], "isolation_capture_step", 1, 0, "apply", "err");
+    try testing.expectEqualStrings("capture", events[0].text("kind") orelse return error.MissingKind);
+    try testing.expectEqual(@as(u64, 9), events[0].number("n") orelse return error.MissingN);
+    try testing.expectEqual(@as(u64, 2), events[0].number("point_host") orelse return error.MissingPointHost);
+    try testing.expectEqualStrings("1", events[0].text("point_slice") orelse return error.MissingPointSlice);
+}
+
+test "operational isolation event is structured JSON with a dedup key" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    var capture = try LifecycleCapture.begin();
+    defer capture.cancel();
+
+    const emitter = fixture.logic.lifecycle orelse return error.MissingLifecycle;
+    emitter.operational(
+        .{ .lost_host_id = 1, .epoch = 2 },
+        .failover,
+        "next survivor adopted the chain",
+        0xdead_beef,
+    );
+
+    const text = try capture.finish();
+    defer testing.allocator.free(text);
+    const events = try parseCapturedEvents(text);
+    defer freeCapturedEvents(events);
+
+    try testing.expectEqual(@as(usize, 1), events.len);
+    const event = &events[0];
+    try testing.expectEqualStrings(
+        "isolation_operational",
+        event.eventName() orelse return error.MissingEventName,
+    );
+    try testing.expectEqual(@as(u64, 0), event.number("ring_idx") orelse return error.MissingRingIdx);
+    try testing.expectEqual(@as(u64, 0), event.number("index_idx") orelse return error.MissingIndexIdx);
+    try testing.expectEqual(@as(u64, 1), event.number("lost_host_id") orelse return error.MissingLostHost);
+    try testing.expectEqual(@as(u64, 2), event.number("epoch") orelse return error.MissingEpoch);
+    try testing.expectEqualStrings("failover", event.text("op") orelse return error.MissingOp);
+    try testing.expectEqualStrings("next survivor adopted the chain", event.text("detail") orelse return error.MissingDetail);
+    try testing.expectEqual(@as(u64, 0xdead_beef), event.number("dedup_key") orelse return error.MissingDedupKey);
+}
+
+test "chain GC emits no isolation_finish event" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const key = state.ChainKey{ .lost_host = 1, .epoch = 2 };
+    const got = try fixture.logic.logs[0].chains.getOrPut(key);
+    got.value_ptr.* = .{
+        .terminal = 10,
+        .last_host = 0,
+        .last_state = 20,
+        .finished = true,
+    };
+
+    var high = [_]u128{ 21, 21, 21 };
+    for (fixture.logic.logs) |*log| try fixture.ctrl.installBase(log, 21, &high);
+
+    var capture = try LifecycleCapture.begin();
+    defer capture.cancel();
+
+    fixture.logic.collectChains();
+    try testing.expect(fixture.logic.logs[0].chains.getPtr(key) == null);
+
+    const text = try capture.finish();
+    defer testing.allocator.free(text);
+    const events = try parseCapturedEvents(text);
+    defer freeCapturedEvents(events);
+    try testing.expectEqual(@as(usize, 0), events.len);
+}
+
+test "an apply-fenced chain record emits its rejection after decoding" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try file.seedSessions(&fixture, 1, 2);
+    try fixture.apply(2, .{ .isolate = .{ .host_id = 1, .lost_host_state_id = 2 } }, 1);
+
+    var capture = try LifecycleCapture.begin();
+    defer capture.cancel();
+
+    // An epoch above the current one is fenced out at application.
+    const future_slice: u128 = @as(u128, 1) << 64;
+    try fixture.place(2, .{ .capture = .{
+        .lost_host_id = 1,
+        .host_id = 2,
+        .host_state_id = 1,
+        .n = 1,
+        .retry_time = 0x11,
+    } }, future_slice, .committed);
+    try fixture.place(2, .nop, future_slice + 1, .committed);
+    _ = try fixture.logic.onBatchEnd(2);
+
+    const text = try capture.finish();
+    defer testing.allocator.free(text);
+    const events = try parseCapturedEvents(text);
+    defer freeCapturedEvents(events);
+
+    try testing.expectEqual(@as(usize, 1), events.len);
+    try expectCommonLifecycle(&events[0], "isolation_capture_step", 1, 0, "apply", "rejected");
+    try testing.expectEqualStrings("capture", events[0].text("kind") orelse return error.MissingKind);
+    try testing.expectEqual(@as(u64, 1), events[0].number("n") orelse return error.MissingN);
+    try testing.expectEqual(@as(u64, 2), events[0].number("point_host") orelse return error.MissingPointHost);
+    try testing.expectEqualStrings("1", events[0].text("point_slice") orelse return error.MissingPointSlice);
+}
+
+test "a planning failure emits outcome err for a lifecycle record" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const log = &fixture.logic.logs[0];
+    const accepted: u64 = log.status.window() - 1;
+    var i: u64 = 0;
+    while (i < accepted) : (i += 1) {
+        const seq = try fixture.logic.onMutation(0, .{
+            .create = .{ .compensator = "marker", .payload = "x" },
+        });
+        fixture.logic.commitMutation(seq.slice(), 2, 0);
+    }
+
+    var capture = try LifecycleCapture.begin();
+    defer capture.cancel();
+
+    try testing.expectError(error.Backpressured, fixture.logic.onMutation(0, .{
+        .isolate = .{ .host_id = 1, .lost_host_state_id = 4 },
+    }));
+
+    const text = try capture.finish();
+    defer testing.allocator.free(text);
+    const events = try parseCapturedEvents(text);
+    defer freeCapturedEvents(events);
+
+    try testing.expectEqual(@as(usize, 1), events.len);
+    try expectCommonLifecycle(&events[0], "isolation_start", 1, 0, "commit", "err");
+    try testing.expectEqualStrings("4", events[0].text("cutoff") orelse return error.MissingCutoff);
+    _ = events[0].number("point_host") orelse return error.MissingPointHost;
+    _ = events[0].text("point_slice") orelse return error.MissingPointSlice;
+}
+
+fn makeView(reachable: []const u8, silent: []const u8) file.SurvivorView {
+    var view = file.SurvivorView{};
+    for (reachable) |host| view.reachable.set(host);
+    for (silent) |host| view.silent.set(host);
+    return view;
+}
+
+fn isolatePlan(plan: file.Plan) !file.Isolate {
+    var r = binary.Reader.init(plan.body);
+    const decoded = try file.decodeLogBody(&r, &.{});
+    return switch (decoded.op) {
+        .isolate => |record| record,
+        else => error.ExpectedIsolate,
+    };
+}
+
+const wide_hosts: u8 = 5;
+const wide_peers = [_][]const u8{
+    "127.0.0.1",
+    "127.0.0.1",
+    "127.0.0.1",
+    "127.0.0.1",
+    "127.0.0.1",
+};
+
+/// A five-host fixture for survivor tests that need quorum to survive the
+/// loss of one target and the initiator (quorum is three of five).
+const WideFixture = struct {
+    tmp: std.testing.TmpDir = undefined,
+    dir: []u8 = &.{},
+    cfg: config.Config = undefined,
+    ctrl: resources.Controller = undefined,
+    consensus: resources.Controller.Consensus = undefined,
+    sets: [wide_hosts]state.IndexState = undefined,
+    pointers: [wide_hosts]*state.IndexState = undefined,
+    logger: *resources.LoggerStuff = undefined,
+    logic: file.IndexLogic = undefined,
+
+    fn init(self: *WideFixture, own: u16) !void {
+        self.tmp = std.testing.tmpDir(.{});
+        self.dir = try std.fmt.allocPrint(
+            testing.allocator,
+            ".zig-cache/tmp/{s}",
+            .{self.tmp.sub_path[0..]},
+        );
+        const shm = resources.testShmFor(self.dir) orelse return error.SkipZigTest;
+        self.cfg = .{
+            .indexes = 1,
+            .elephants = 1,
+            .queue_depth = 64,
+            .cross_task_slots = 8,
+            .sqpoll_threads = 1,
+            .ring_slots_capacity = 4096,
+            .ring_ops_exponent = 4,
+            .base_interval = 1024,
+            .host_index = own,
+            .wal = .{ .shmem = .{
+                .shm = shm,
+                .dir = self.dir,
+                .buffers = 32,
+                .hosts = wide_hosts,
+                .lba = config.kib(1),
+            } },
+            .logging = .{
+                .method = .{ .json = {} },
+                .pool_capacity = 64,
+                .pool_frame_size = config.bytes(1024),
+            },
+            .cluster = .{
+                .peer_port = 0,
+                .peers = &wide_peers,
+            },
+            .compensators = config.Compensators.marker,
+        };
+        try self.ctrl.init(testing.allocator, &self.cfg);
+        self.logger = try self.ctrl.getInitLogger();
+        self.consensus = try self.ctrl.initConsensus(wide_hosts, self.cfg.ring_ops_exponent);
+        for (&self.sets, 0..) |*st, idx| {
+            try self.ctrl.initIndexState(st);
+            self.pointers[idx] = st;
+        }
+        self.logic = file.IndexLogic.init(&self.ctrl, &self.consensus, &self.pointers, 0);
+        self.logic.lifecycle = file.LifecycleEmitter.init(self.logger, 0, 0);
+    }
+
+    fn deinit(self: *WideFixture) void {
+        self.logic.deinitIsolation();
+        self.ctrl.deinitConsensus(&self.consensus);
+        for (&self.sets) |*st| self.ctrl.deinitIndexState(st);
+        self.ctrl.releaseLogger(self.logger);
+        self.ctrl.deinit();
+        testing.allocator.free(self.dir);
+        self.tmp.cleanup();
+    }
+
+    fn place(
+        self: *WideFixture,
+        host: u8,
+        op: file.LogOp,
+        slice: u128,
+        status: state.OpStatus,
+    ) !void {
+        const log = &self.logic.logs[host];
+        const pushed = log.pushSlot(0);
+        pushed.slot.status = status;
+        if (status != .none) log.noteDecided(pushed.pos);
+
+        const entry = log.entry(pushed.pos);
+        const buffer = try self.ctrl.allocOpBuffer(&self.consensus);
+        var w = binary.Writer.init(buffer);
+        try file.encodeLogBody(&w, op, null);
+        entry.* = .{ .slice = slice, .body = buffer[0..w.pos], .kind = file.tagOf(op) };
+    }
+
+    fn apply(self: *WideFixture, host: u8, op: file.LogOp, slice: u128) !void {
+        try self.place(host, op, slice, .committed);
+        try self.place(host, .nop, slice + 1, .committed);
+        _ = try self.logic.onBatchEnd(host);
+    }
+};
+
+test "lowest non-silent survivor proposes once and higher survivors do not" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const view = makeView(&.{ 0, 1 }, &.{2});
+    const seq = (try fixture.logic.onSurvivorTick(view, 100)).?;
+    try testing.expectEqual(@as(u8, 1), seq.len);
+    const record = try isolatePlan(seq.items[0]);
+    try testing.expectEqual(@as(u8, 2), record.host_id);
+    try testing.expectEqual(@as(u128, 0), record.lost_host_state_id);
+
+    fixture.logic.commitMutation(seq.slice(), 1, 0);
+    // A second pass before the planned isolation is decided must not author a
+    // competing record for the same target.
+    try testing.expect((try fixture.logic.onSurvivorTick(view, 200)) == null);
+    try testing.expectEqual(@as(usize, 1), fixture.logic.isolation.targets.items.len);
+    const target = fixture.logic.isolation.targets.items[0];
+    try testing.expectEqual(@as(u8, 2), target.lost_host);
+    try testing.expectEqual(@as(u32, 0), target.epoch);
+    try testing.expectEqual(file.SurvivorRole.initiator, target.role);
+    try testing.expectEqual(@as(?u8, 0), target.elected_host);
+    try testing.expectEqual(@as(?u128, 0), target.cutoff);
+    try testing.expectEqual(@as(?u64, 1), target.isolate_position);
+
+    // A higher survivor elects host 0 and observes without authoring.
+    var higher: WideFixture = undefined;
+    try higher.init(1);
+    defer higher.deinit();
+
+    const higher_view = makeView(&.{ 0, 1, 2 }, &.{4});
+    try testing.expect((try higher.logic.onSurvivorTick(higher_view, 100)) == null);
+    try testing.expectEqual(@as(u64, 1), higher.logic.logs[1].status.tail);
+    try testing.expectEqual(@as(usize, 1), higher.logic.isolation.targets.items.len);
+    const observed = higher.logic.isolation.targets.items[0];
+    try testing.expectEqual(file.SurvivorRole.observer, observed.role);
+    try testing.expectEqual(@as(?u8, 0), observed.elected_host);
+    try testing.expectEqual(@as(?u64, null), observed.isolate_position);
+}
+
+test "quorum is required and losing quorum stops new proposals" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    // Host 0 with two silent peers: only self is reachable, below quorum 2.
+    var view = makeView(&.{0}, &.{ 1, 2 });
+    try testing.expect((try fixture.logic.onSurvivorTick(view, 1)) == null);
+    try testing.expectEqual(@as(usize, 2), fixture.logic.isolation.targets.items.len);
+    for (fixture.logic.isolation.targets.items) |target| {
+        try testing.expectEqual(file.SurvivorRole.observer, target.role);
+        try testing.expectEqual(@as(?u8, null), target.elected_host);
+        try testing.expectEqual(@as(?u64, null), target.isolate_position);
+    }
+    try testing.expectEqual(@as(u64, 1), fixture.logic.logs[0].status.tail);
+
+    // Host 2 is reachable again: quorum 2 holds and the lowest silent target
+    // is proposed.
+    view = makeView(&.{ 0, 2 }, &.{1});
+    const seq = (try fixture.logic.onSurvivorTick(view, 2)).?;
+    const record = try isolatePlan(seq.items[0]);
+    try testing.expectEqual(@as(u8, 1), record.host_id);
+    fixture.logic.commitMutation(seq.slice(), 1, 0);
+
+    // Quorum is lost again: no new proposal for the other silent target.
+    view = makeView(&.{0}, &.{ 1, 2 });
+    try testing.expect((try fixture.logic.onSurvivorTick(view, 3)) == null);
+    try testing.expectEqual(@as(u64, 2), fixture.logic.logs[0].status.tail);
+    var stage_two_planned = false;
+    for (fixture.logic.isolation.targets.items) |target| {
+        if (target.lost_host == 2 and target.isolate_position != null) stage_two_planned = true;
+    }
+    try testing.expect(!stage_two_planned);
+}
+
+test "next-lowest survivor adopts the chain when the initiator fails" {
+    var fixture: WideFixture = undefined;
+    try fixture.init(1);
+    defer fixture.deinit();
+
+    // Lost host 4 has two applied sessions; host 1 already observes it silent
+    // and keeps a pending observer target for epoch 0.
+    try fixture.apply(4, .{ .create = .{ .compensator = "marker", .payload = "x" } }, 1);
+    try fixture.apply(4, .{ .create = .{ .compensator = "marker", .payload = "y" } }, 3);
+
+    const before = makeView(&.{ 0, 1, 2, 3 }, &.{4});
+    try testing.expect((try fixture.logic.onSurvivorTick(before, 10)) == null);
+    try testing.expectEqual(@as(usize, 1), fixture.logic.isolation.targets.items.len);
+    try testing.expectEqual(file.SurvivorRole.observer, fixture.logic.isolation.targets.items[0].role);
+
+    // Host 0 wins the initiator role and applies the isolation, opening the
+    // chain in its log's replica.
+    try fixture.apply(0, .{ .isolate = .{ .host_id = 4, .lost_host_state_id = 2 } }, 1);
+    try testing.expect(fixture.logic.chainOf(4, 0) != null);
+
+    var capture = try LifecycleCapture.begin();
+    defer capture.cancel();
+
+    // Host 0 fails; host 1 is now the lowest reachable survivor with quorum
+    // (1, 2, 3 = three of five) and adopts the already-applied chain.
+    const after = makeView(&.{ 1, 2, 3 }, &.{4});
+    try testing.expect((try fixture.logic.onSurvivorTick(after, 20)) == null);
+    try testing.expectEqual(@as(usize, 1), fixture.logic.isolation.targets.items.len);
+    const target = fixture.logic.isolation.targets.items[0];
+    try testing.expectEqual(file.SurvivorRole.adopter, target.role);
+    try testing.expectEqual(@as(?u8, 1), target.elected_host);
+    try testing.expectEqual(@as(?u8, 0), target.applied_host);
+    try testing.expectEqual(@as(?u128, 1), target.applied_slice);
+    // Adoption does not author a second isolation for the same silent host.
+    try testing.expectEqual(@as(u64, 1), fixture.logic.logs[1].status.tail);
+
+    const text = try capture.finish();
+    defer testing.allocator.free(text);
+    const events = try parseCapturedEvents(text);
+    defer freeCapturedEvents(events);
+    var failovers: usize = 0;
+    for (events) |*event| {
+        const name = event.eventName() orelse continue;
+        if (!std.mem.eql(u8, name, "isolation_operational")) continue;
+        if (!std.mem.eql(u8, event.text("op") orelse "", "failover")) continue;
+        try testing.expectEqual(@as(u64, 4), event.number("lost_host_id") orelse return error.MissingLostHost);
+        try testing.expectEqual(@as(u64, 0), event.number("epoch") orelse return error.MissingEpoch);
+        failovers += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), failovers);
+}
+
+test "independent index drivers keep independent targets and decisions" {
+    var first: file.ClusterFixture = undefined;
+    try first.init();
+    defer first.deinit();
+    var second: file.ClusterFixture = undefined;
+    try second.init();
+    defer second.deinit();
+
+    const first_seq = (try first.logic.onSurvivorTick(makeView(&.{ 0, 1 }, &.{2}), 10)).?;
+    const second_seq = (try second.logic.onSurvivorTick(makeView(&.{ 0, 2 }, &.{1}), 10)).?;
+
+    const first_record = try isolatePlan(first_seq.items[0]);
+    const second_record = try isolatePlan(second_seq.items[0]);
+    try testing.expectEqual(@as(u8, 2), first_record.host_id);
+    try testing.expectEqual(@as(u8, 1), second_record.host_id);
+    try testing.expectEqual(@as(u8, 2), first.logic.isolation.targets.items[0].lost_host);
+    try testing.expectEqual(@as(u8, 1), second.logic.isolation.targets.items[0].lost_host);
+    // Each driver holds only its own pending target.
+    try testing.expectEqual(@as(usize, 1), first.logic.isolation.targets.items.len);
+    try testing.expectEqual(@as(usize, 1), second.logic.isolation.targets.items.len);
+}
+
+test "multiple silent targets are proposed in ascending host order" {
+    var fixture: WideFixture = undefined;
+    try fixture.init(0);
+    defer fixture.deinit();
+
+    // Host 1 has one applied session, host 3 has two.
+    try fixture.apply(1, .{ .create = .{ .compensator = "marker", .payload = "a" } }, 1);
+    try fixture.apply(3, .{ .create = .{ .compensator = "marker", .payload = "b" } }, 1);
+    try fixture.apply(3, .{ .create = .{ .compensator = "marker", .payload = "c" } }, 3);
+
+    const view = makeView(&.{ 0, 2, 4 }, &.{ 1, 3 });
+    const first_seq = (try fixture.logic.onSurvivorTick(view, 10)).?;
+    const first_record = try isolatePlan(first_seq.items[0]);
+    try testing.expectEqual(@as(u8, 1), first_record.host_id);
+    try testing.expectEqual(@as(u128, 1), first_record.lost_host_state_id);
+    fixture.logic.commitMutation(first_seq.slice(), 2, 0);
+
+    const second_seq = (try fixture.logic.onSurvivorTick(view, 20)).?;
+    const second_record = try isolatePlan(second_seq.items[0]);
+    try testing.expectEqual(@as(u8, 3), second_record.host_id);
+    try testing.expectEqual(@as(u128, 3), second_record.lost_host_state_id);
+    fixture.logic.commitMutation(second_seq.slice(), 2, 0);
+
+    // Both targets now have an in-flight isolate; a third pass plans nothing.
+    try testing.expect((try fixture.logic.onSurvivorTick(view, 30)) == null);
+}
+
+test "a lagging replica holds off on an unapplied position and proposes the caught-up cutoff" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try file.seedSessions(&fixture, 1, 2);
+    try testing.expectEqual(@as(u128, 2), fixture.sets[1].state);
+
+    // A decided record at slice 4 has no successor verdict yet: it is seen
+    // but unapplied, so the cutoff must not be proposed at slice 2.
+    try fixture.place(1, .{ .create = .{ .compensator = "marker", .payload = "z" } }, 4, .committed);
+    _ = try fixture.logic.onBatchEnd(1);
+    try testing.expectEqual(@as(u128, 2), fixture.sets[1].state);
+    try testing.expect(!fixture.logic.replicaReadyForIsolation(1));
+
+    const view = makeView(&.{ 0, 2 }, &.{1});
+    try testing.expect((try fixture.logic.onSurvivorTick(view, 10)) == null);
+    try testing.expectEqual(@as(u64, 1), fixture.logic.logs[0].status.tail);
+    try testing.expectEqual(@as(usize, 1), fixture.logic.isolation.targets.items.len);
+    const pending = fixture.logic.isolation.targets.items[0];
+    try testing.expectEqual(file.SurvivorRole.initiator, pending.role);
+    try testing.expectEqual(@as(?u128, null), pending.cutoff);
+    try testing.expectEqual(@as(?u64, null), pending.isolate_position);
+
+    // The successor arrives and the record applies; the cutoff is now slice 4.
+    try fixture.place(1, .nop, 5, .committed);
+    _ = try fixture.logic.onBatchEnd(1);
+    try testing.expectEqual(@as(u128, 4), fixture.sets[1].state);
+    try testing.expect(fixture.logic.replicaReadyForIsolation(1));
+
+    const seq = (try fixture.logic.onSurvivorTick(view, 20)).?;
+    const record = try isolatePlan(seq.items[0]);
+    try testing.expectEqual(@as(u8, 1), record.host_id);
+    try testing.expectEqual(@as(u128, 4), record.lost_host_state_id);
+}
+
+test "a known log gap holds off the cutoff until catch-up reaches it" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try file.seedSessions(&fixture, 1, 2);
+    // A record at position 6 arrived past the local tail: positions 4..6 are
+    // now known to be missing.
+    fixture.logic.logs[1].noteSeen(6);
+    try testing.expect(!fixture.logic.replicaReadyForIsolation(1));
+
+    const view = makeView(&.{ 0, 2 }, &.{1});
+    try testing.expect((try fixture.logic.onSurvivorTick(view, 10)) == null);
+    try testing.expectEqual(@as(u64, 1), fixture.logic.logs[0].status.tail);
+    try testing.expectEqual(@as(?u128, null), fixture.logic.isolation.targets.items[0].cutoff);
+
+    // Catch-up fills the gap and applies every non-rejected position.
+    try fixture.place(1, .{ .create = .{ .compensator = "marker", .payload = "z" } }, 4, .committed);
+    try fixture.place(1, .nop, 5, .committed);
+    try fixture.place(1, .nop, 6, .committed);
+    _ = try fixture.logic.onBatchEnd(1);
+    try testing.expectEqual(@as(u128, 4), fixture.sets[1].state);
+    try testing.expect(fixture.logic.replicaReadyForIsolation(1));
+
+    const seq = (try fixture.logic.onSurvivorTick(view, 20)).?;
+    const record = try isolatePlan(seq.items[0]);
+    try testing.expectEqual(@as(u8, 1), record.host_id);
+    try testing.expectEqual(@as(u128, 4), record.lost_host_state_id);
+}
+
+test "a never-established peer is never proposed" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    // Host 1 is neither reachable nor silent: its link never reached `.up`.
+    const view = makeView(&.{ 0, 2 }, &.{});
+    try testing.expect((try fixture.logic.onSurvivorTick(view, 10)) == null);
+    try testing.expectEqual(@as(usize, 0), fixture.logic.isolation.targets.items.len);
+    try testing.expectEqual(@as(u64, 1), fixture.logic.logs[0].status.tail);
+}
+
+test "a returning host self-isolation wins the race and creates no capture chain" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try file.seedSessions(&fixture, 1, 2);
+    const view = makeView(&.{ 0, 2 }, &.{1});
+    const seq = (try fixture.logic.onSurvivorTick(view, 10)).?;
+    const record = try isolatePlan(seq.items[0]);
+    try testing.expectEqual(@as(u8, 1), record.host_id);
+    try testing.expectEqual(@as(u128, 2), record.lost_host_state_id);
+    fixture.logic.commitMutation(seq.slice(), 1, 0);
+
+    // The returning host 1 has a competing pending self-isolation of the same
+    // epoch with a different terminal slice; replicas reject the survivor's
+    // proposal and the vote path reports the competition.
+    try fixture.place(1, .{ .isolate = .{ .host_id = 1, .lost_host_state_id = 7 } }, 7, .none);
+    try testing.expectEqual(
+        cluster_transport.DecisionKind.rejected_you_are_late,
+        fixture.logic.voteIsolate(1, 2),
+    );
+
+    fixture.logic.onDecision(0, 2, .{
+        .state_id = seq.items[0].slice,
+        .decision = .rejected_you_are_late,
+    });
+    _ = try fixture.logic.onBatchEnd(0);
+
+    try testing.expect(fixture.logic.chainOf(1, 0) == null);
+    try testing.expectEqual(@as(u128, 0), fixture.sets[1].terminal);
+    try testing.expectEqual(@as(u128, 2), fixture.sets[1].state);
+
+    // The host is reachable again: the pending target is cancelled and no
+    // competing isolate or chain is authored.
+    try testing.expect((try fixture.logic.onSurvivorTick(makeView(&.{ 0, 1, 2 }, &.{}), 20)) == null);
+    try testing.expectEqual(@as(usize, 0), fixture.logic.isolation.targets.items.len);
+    try testing.expect(fixture.logic.chainOf(1, 0) == null);
+}
+
+/// Moves the status ring's covered prefix in tests that apply records without
+/// a carrier envelope. Keeps the ring window from filling across long chains.
+fn coverTestStatus(logic: anytype, host: u8) void {
+    const log = &logic.logs[host];
+    if (log.applied_head <= log.status.head) return;
+    // Leave the latest applied position uncovered, the way a live carrier
+    // leaves one pending record for the next envelope.
+    const count_u64 = log.applied_head - log.status.head;
+    if (count_u64 == 0 or count_u64 > log.status.len()) return;
+    log.cover(@intCast(count_u64));
+}
+
+fn applyChainPlanStepped(fixture: anytype, seq: *const file.PlanSeq) !void {
+    const plan = seq.items[seq.len - 1];
+    fixture.logic.commitMutation(seq.slice(), 2, 0);
+
+    var voter: u8 = 0;
+    while (voter < fixture.logic.logs.len) : (voter += 1) {
+        if (voter == plan.host) continue;
+        fixture.logic.onDecision(plan.host, voter, .{
+            .state_id = plan.slice,
+            .decision = .confirmed,
+        });
+        if (fixture.logic.logs[plan.host].statusAt(plan.position).status == .committed) break;
+    }
+
+    const nop = try fixture.logic.onMutation(plan.host, .nop);
+    fixture.logic.commitMutation(nop.slice(), 0, 0);
+    try fixture.logic.applyBatch(plan.host);
+    coverTestStatus(&fixture.logic, plan.host);
+}
+
+fn planLogOp(plan: file.Plan) !file.LogOp {
+    var r = binary.Reader.init(plan.body);
+    const decoded = try file.decodeLogBody(&r, &.{});
+    return decoded.op;
+}
+
+fn seedDirectSessions(fixture: anytype, host: u8, count: u32) !void {
+    var i: u32 = 0;
+    while (i < count) : (i += 1) {
+        fixture.sets[host].state += 1;
+        _ = try fixture.ctrl.applyIndexOp(&fixture.sets[host], .{
+            .create = .{ .compensator = "marker", .payload = "x" },
+        });
+    }
+}
+
+test "chain fixture drives applied isolation through capture to capture_finish" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try file.seedSessions(&fixture, 1, 3);
+    const queued = try file.queueBeforeIsolation(&fixture, 3, 0x33);
+    try testing.expectEqual(@as(u32, 2), fixture.sets[1].order.len());
+    try testing.expectEqual(@as(usize, 1), fixture.sets[1].replay_queue.count());
+    try file.isolate(&fixture, 0, 1, queued);
+    try testing.expect(fixture.logic.chainOf(1, 0) != null);
+    fixture.logic.carrier = .{};
+
+    const now: u64 = 1_234_567_890;
+    const delay_ns: u64 = @intCast(fixture.cfg.compensation_delay.value());
+
+    const seq1 = (try fixture.logic.onChainTick(now)).?;
+    try testing.expectEqual(@as(usize, 1), seq1.len);
+    const plan1 = seq1.items[0];
+    const op1 = try planLogOp(plan1);
+    switch (op1) {
+        .capture => |capture| {
+            try testing.expectEqual(@as(u8, 1), capture.lost_host_id);
+            try testing.expectEqual(@as(u8, 0), capture.host_id);
+            try testing.expectEqual(@as(u128, 1), capture.host_state_id);
+            try testing.expectEqual(@as(u32, 2), capture.n);
+            try testing.expectEqual(now +% delay_ns, capture.retry_time);
+        },
+        else => return error.ExpectedCapture,
+    }
+    try applyChainPlanStepped(&fixture, &seq1);
+    try testing.expectEqual(@as(u32, 2), fixture.logic.chainOf(1, 0).?.position);
+
+    const seq2 = (try fixture.logic.onChainTick(now + 500)).?;
+    const plan2 = seq2.items[0];
+    const op2 = try planLogOp(plan2);
+    switch (op2) {
+        .capture_compensate => |capture| {
+            try testing.expectEqual(@as(u8, 1), capture.lost_host_id);
+            try testing.expectEqual(@as(u8, 0), capture.host_id);
+            try testing.expectEqual(plan1.slice, capture.host_state_id);
+            try testing.expectEqual(@as(u32, 1), capture.n);
+        },
+        else => return error.ExpectedCaptureCompensate,
+    }
+    try applyChainPlanStepped(&fixture, &seq2);
+    try testing.expectEqual(@as(u32, 3), fixture.logic.chainOf(1, 0).?.position);
+
+    const seq3 = (try fixture.logic.onChainTick(now + 1000)).?;
+    const plan3 = seq3.items[0];
+    const op3 = try planLogOp(plan3);
+    switch (op3) {
+        .capture_finish => |capture| {
+            try testing.expectEqual(@as(u8, 1), capture.lost_host_id);
+            try testing.expectEqual(@as(u8, 0), capture.host_id);
+            try testing.expectEqual(plan2.slice, capture.host_state_id);
+        },
+        else => return error.ExpectedCaptureFinish,
+    }
+    try applyChainPlanStepped(&fixture, &seq3);
+
+    const chain = fixture.logic.chainOf(1, 0).?;
+    try testing.expect(chain.finished);
+    try testing.expectEqual(@as(u32, 3), chain.position);
+    try testing.expectEqual(plan3.slice, chain.last_state);
+    try testing.expectEqual(@as(usize, 3), fixture.sets[0].replay_queue.count());
+    try testing.expectEqual(@as(u32, 0), fixture.sets[1].order.len());
+    try testing.expectEqual(@as(usize, 0), fixture.sets[1].replay_queue.count());
+}
+
+test "capture batch is capped at 64 and respects smaller remaining sources" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try seedDirectSessions(&fixture, 1, 65);
+    try file.isolate(&fixture, 0, 1, 65);
+    fixture.logic.carrier = .{};
+
+    const now: u64 = 5_000_000_000;
+    const seq1 = (try fixture.logic.onChainTick(now)).?;
+    const op1 = try planLogOp(seq1.items[0]);
+    switch (op1) {
+        .capture => |capture| try testing.expectEqual(@as(u32, 64), capture.n),
+        else => return error.ExpectedCapture,
+    }
+    try applyChainPlanStepped(&fixture, &seq1);
+    try testing.expectEqual(@as(u32, 64), fixture.logic.chainOf(1, 0).?.position);
+    try testing.expectEqual(@as(u32, 1), fixture.sets[1].order.len());
+
+    const seq2 = (try fixture.logic.onChainTick(now + 500)).?;
+    const op2 = try planLogOp(seq2.items[0]);
+    switch (op2) {
+        .capture => |capture| try testing.expectEqual(@as(u32, 1), capture.n),
+        else => return error.ExpectedCapture,
+    }
+    try applyChainPlanStepped(&fixture, &seq2);
+    try testing.expectEqual(@as(u32, 65), fixture.logic.chainOf(1, 0).?.position);
+}
+
+test "capture batch respects a small source below the cap" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try seedDirectSessions(&fixture, 1, 3);
+    try file.isolate(&fixture, 0, 1, 3);
+    fixture.logic.carrier = .{};
+
+    const seq = (try fixture.logic.onChainTick(100)).?;
+    const op = try planLogOp(seq.items[0]);
+    switch (op) {
+        .capture => |capture| try testing.expectEqual(@as(u32, 3), capture.n),
+        else => return error.ExpectedCapture,
+    }
+}
+
+test "capture stamps retry_time from plan time plus compensation delay" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try seedDirectSessions(&fixture, 1, 1);
+    try file.isolate(&fixture, 0, 1, 1);
+    fixture.logic.carrier = .{};
+
+    const delay_ns: u64 = @intCast(fixture.cfg.compensation_delay.value());
+    const plan_time: u64 = 9_876_543_210;
+    const seq = (try fixture.logic.onChainTick(plan_time)).?;
+    const op = try planLogOp(seq.items[0]);
+    switch (op) {
+        .capture => |capture| {
+            try testing.expectEqual(plan_time +% delay_ns, capture.retry_time);
+        },
+        else => return error.ExpectedCapture,
+    }
+}
+
+test "capture_compensate moves blobs byte-for-byte without recomputing retry_time" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try file.seedSessions(&fixture, 1, 1);
+    const due: u64 = 0x1234_5678_9abc;
+    const queued = try file.queueBeforeIsolation(&fixture, 1, due);
+    try testing.expectEqual(@as(usize, 1), fixture.sets[1].replay_queue.count());
+    try testing.expectEqual(@as(u32, 0), fixture.sets[1].order.len());
+    try file.isolate(&fixture, 0, 1, queued);
+    fixture.logic.carrier = .{};
+
+    const seq = (try fixture.logic.onChainTick(7_000_000_000)).?;
+    const op = try planLogOp(seq.items[0]);
+    switch (op) {
+        .capture_compensate => |capture| {
+            try testing.expectEqual(@as(u8, 1), capture.lost_host_id);
+            try testing.expectEqual(@as(u32, 1), capture.n);
+        },
+        else => return error.ExpectedCaptureCompensate,
+    }
+
+    const borrowed = (try fixture.sets[1].replay_queue.peek()).?;
+    const before = try testing.allocator.dupe(u8, borrowed);
+    defer testing.allocator.free(before);
+
+    try applyChainPlanStepped(&fixture, &seq);
+
+    try testing.expectEqual(@as(usize, 0), fixture.sets[1].replay_queue.count());
+    try testing.expectEqual(@as(usize, 1), fixture.sets[0].replay_queue.count());
+    const moved = (try fixture.sets[0].replay_queue.peek()).?;
+    try testing.expectEqualSlices(u8, before, moved);
+    try testing.expectEqual(due, std.mem.readInt(u64, moved[replay_queue.RETRY_TIME_OFF..][0..8], .little));
+}
+
+test "empty capture sources still plan capture_finish immediately" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try fixture.apply(1, .{ .create = .{ .compensator = "marker", .payload = "x" } }, 1);
+    const id = fixture.sets[1].state;
+    try fixture.apply(1, .{ .close = .{ .session_id = id } }, 3);
+    try testing.expectEqual(@as(usize, 0), fixture.sets[1].sessions.count());
+    try testing.expectEqual(@as(u32, 0), fixture.sets[1].order.len());
+    try testing.expectEqual(@as(usize, 0), fixture.sets[1].replay_queue.count());
+    const terminal = fixture.sets[1].state;
+    try testing.expect(terminal > 0);
+    try file.isolate(&fixture, 0, 1, terminal);
+    fixture.logic.carrier = .{};
+
+    const seq = (try fixture.logic.onChainTick(42)).?;
+    const op = try planLogOp(seq.items[0]);
+    switch (op) {
+        .capture_finish => |finish| {
+            try testing.expectEqual(@as(u8, 1), finish.lost_host_id);
+            try testing.expectEqual(@as(u8, 0), finish.host_id);
+            try testing.expectEqual(@as(u128, 1), finish.host_state_id);
+        },
+        else => return error.ExpectedCaptureFinish,
+    }
+    try applyChainPlanStepped(&fixture, &seq);
+    try testing.expect(fixture.logic.chainOf(1, 0).?.finished);
+}
+
+test "next chain command is not planned until the prior applied point is visible" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try file.seedSessions(&fixture, 1, 2);
+    const queued = try file.queueBeforeIsolation(&fixture, 2, 0x33);
+    try file.isolate(&fixture, 0, 1, queued);
+    fixture.logic.carrier = .{};
+
+    const seq1 = (try fixture.logic.onChainTick(100)).?;
+    const plan1 = seq1.items[0];
+    const op1 = try planLogOp(plan1);
+    try testing.expect(op1 == .capture);
+
+    // The first plan is committed but undecided: no second record may be
+    // authored for the same chain position.
+    fixture.logic.commitMutation(seq1.slice(), 2, 0);
+    const tail_after_first = fixture.logic.logs[0].status.tail;
+    try testing.expect((try fixture.logic.onChainTick(200)) == null);
+    try testing.expectEqual(tail_after_first, fixture.logic.logs[0].status.tail);
+
+    // Decided but not yet applied: still waits for the applied point.
+    fixture.logic.onDecision(0, 1, .{
+        .state_id = plan1.slice,
+        .decision = .confirmed,
+    });
+    try testing.expect((try fixture.logic.onChainTick(300)) == null);
+    try testing.expectEqual(tail_after_first, fixture.logic.logs[0].status.tail);
+
+    // Apply the first command with its successor; the next plan now starts
+    // from the first command's applied slice.
+    const nop = try fixture.logic.onMutation(0, .nop);
+    fixture.logic.commitMutation(nop.slice(), 0, 0);
+    try fixture.logic.applyBatch(0);
+    coverTestStatus(&fixture.logic, 0);
+
+    const seq2 = (try fixture.logic.onChainTick(400)).?;
+    const plan2 = seq2.items[0];
+    const op2 = try planLogOp(plan2);
+    switch (op2) {
+        .capture_compensate => |capture| {
+            try testing.expectEqual(plan1.slice, capture.host_state_id);
+            try testing.expectEqual(@as(u32, 1), capture.n);
+        },
+        else => return error.ExpectedCaptureCompensate,
+    }
+    try testing.expect(plan2.position > plan1.position);
+}
+
+test "at most one chain record per pass round-robins across two lost hosts" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try seedDirectSessions(&fixture, 1, 1);
+    try seedDirectSessions(&fixture, 2, 1);
+    try fixture.apply(0, .{ .isolate = .{ .host_id = 1, .lost_host_state_id = 1 } }, 1);
+    try fixture.apply(0, .{ .isolate = .{ .host_id = 2, .lost_host_state_id = 1 } }, 3);
+    try testing.expect(fixture.logic.chainOf(1, 0) != null);
+    try testing.expect(fixture.logic.chainOf(2, 0) != null);
+    fixture.logic.carrier = .{};
+
+    var last_lost: ?u8 = null;
+    var planned_total: usize = 0;
+    var round: usize = 0;
+    while (round < 4) : (round += 1) {
+        const seq = (try fixture.logic.onChainTick(100 + round)).?;
+        try testing.expectEqual(@as(usize, 1), seq.len);
+        const op = try planLogOp(seq.items[0]);
+        const lost = switch (op) {
+            .capture => |record| record.lost_host_id,
+            .capture_finish => |record| record.lost_host_id,
+            else => return error.ExpectedChainCommand,
+        };
+        if (last_lost) |previous| try testing.expect(lost != previous);
+        last_lost = lost;
+        planned_total += 1;
+        try applyChainPlanStepped(&fixture, &seq);
+    }
+    try testing.expectEqual(@as(usize, 4), planned_total);
+    try testing.expect(fixture.logic.chainOf(1, 0).?.finished);
+    try testing.expect(fixture.logic.chainOf(2, 0).?.finished);
+}
+
+test "applied chain continues to finish after the isolated host reconnects" {
+    var fixture: WideFixture = undefined;
+    try fixture.init(1);
+    defer fixture.deinit();
+
+    try seedDirectSessions(&fixture, 0, 1);
+    try fixture.apply(1, .{ .isolate = .{ .host_id = 0, .lost_host_state_id = 1 } }, 1);
+    try testing.expect(fixture.logic.chainOf(0, 0) != null);
+    fixture.logic.carrier = .{};
+
+    // The isolated host is back: it is now the lowest reachable host, but the
+    // already-applied chain stays with its capturer and continues.
+    const reconnected = makeView(&.{ 0, 1, 2, 3, 4 }, &.{});
+    try testing.expect((try fixture.logic.onSurvivorTick(reconnected, 10)) == null);
+
+    const seq1 = (try fixture.logic.onChainTick(100)).?;
+    const op1 = try planLogOp(seq1.items[0]);
+    switch (op1) {
+        .capture => |capture| try testing.expectEqual(@as(u8, 0), capture.lost_host_id),
+        else => return error.ExpectedCapture,
+    }
+    try applyChainPlanStepped(&fixture, &seq1);
+
+    const seq2 = (try fixture.logic.onChainTick(200)).?;
+    const op2 = try planLogOp(seq2.items[0]);
+    switch (op2) {
+        .capture_finish => |finish| try testing.expectEqual(@as(u8, 0), finish.lost_host_id),
+        else => return error.ExpectedCaptureFinish,
+    }
+    try applyChainPlanStepped(&fixture, &seq2);
+    try testing.expect(fixture.logic.chainOf(0, 0).?.finished);
+}
+
+test "rejected isolation creates no chain and plans no capture" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try seedDirectSessions(&fixture, 1, 1);
+    try fixture.place(0, .{ .isolate = .{ .host_id = 1, .lost_host_state_id = 1 } }, 1, .rejected);
+    try fixture.place(0, .nop, 2, .committed);
+    try fixture.logic.applyBatch(0);
+    coverTestStatus(&fixture.logic, 0);
+
+    try testing.expect(fixture.logic.chainOf(1, 0) == null);
+    const tail_before = fixture.logic.logs[0].status.tail;
+    try testing.expect((try fixture.logic.onChainTick(100)) == null);
+    try testing.expectEqual(tail_before, fixture.logic.logs[0].status.tail);
+    try testing.expectEqual(@as(u32, 1), fixture.sets[1].order.len());
+    try testing.expectEqual(@as(usize, 0), fixture.sets[0].replay_queue.count());
+}
+
+fn countOperationalOp(events: []const CapturedEvent, op: []const u8) usize {
+    var count: usize = 0;
+    for (events) |*event| {
+        if (!std.mem.eql(u8, event.eventName() orelse "", "isolation_operational")) continue;
+        if (std.mem.eql(u8, event.text("op") orelse "", op)) count += 1;
+    }
+    return count;
+}
+
+fn fillOwnLogToBackpressure(fixture: anytype) !void {
+    fixture.logic.carrier = .{};
+    const log = &fixture.logic.logs[0];
+    while (log.canAccept()) {
+        const seq = try fixture.logic.onMutation(0, .nop);
+        fixture.logic.commitMutation(seq.slice(), 0, 0);
+    }
+}
+
+test "backpressured isolate plan retries with bounded pacing and deduplicated logs" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try file.seedSessions(&fixture, 1, 1);
+    try fillOwnLogToBackpressure(&fixture);
+    const log = &fixture.logic.logs[0];
+    const tail_before = log.status.tail;
+
+    const view = makeView(&.{ 0, 2 }, &.{1});
+    var capture = try LifecycleCapture.begin();
+    defer capture.cancel();
+
+    try testing.expectError(error.Backpressured, fixture.logic.onSurvivorTick(view, 10));
+    try testing.expectEqual(tail_before, log.status.tail);
+
+    var round: usize = 0;
+    while (round < 12) : (round += 1) {
+        const result = fixture.logic.onSurvivorTick(view, 20 + round);
+        if (result) |maybe| {
+            try testing.expect(maybe == null);
+        } else |err| {
+            try testing.expectEqual(error.Backpressured, err);
+        }
+    }
+    try testing.expectEqual(tail_before, log.status.tail);
+    try testing.expectEqual(@as(usize, 1), fixture.logic.isolation.targets.items.len);
+    const target = &fixture.logic.isolation.targets.items[0];
+    try testing.expect(target.backpressured);
+    try testing.expect(target.retry_backoff_ticks != 0);
+    try testing.expect(target.retry_backoff_ticks <= file.retry_backoff_cap);
+
+    // Capacity returns: the pending target plans without waiting for the
+    // backoff to expire, and no duplicate record was authored before it.
+    log.cover(1);
+    const seq = (try fixture.logic.onSurvivorTick(view, 100)).?;
+    try testing.expectEqual(tail_before, seq.items[seq.len - 1].position);
+    const op = try planLogOp(seq.items[seq.len - 1]);
+    switch (op) {
+        .isolate => |record| try testing.expectEqual(@as(u8, 1), record.host_id),
+        else => return error.ExpectedIsolate,
+    }
+    fixture.logic.commitMutation(seq.slice(), 0, 0);
+    try testing.expectEqual(tail_before + 1, log.status.tail);
+
+    const text = try capture.finish();
+    defer testing.allocator.free(text);
+    const events = try parseCapturedEvents(text);
+    defer freeCapturedEvents(events);
+    try testing.expectEqual(@as(usize, 1), countOperationalOp(events, "retry"));
+    try testing.expectEqual(@as(usize, 1), countOperationalOp(events, "recovery"));
+}
+
+test "backpressured chain plan retries with bounded pacing and deduplicated logs" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try file.seedSessions(&fixture, 1, 1);
+    try file.isolate(&fixture, 0, 1, 1);
+    fixture.logic.carrier = .{};
+    try testing.expect(fixture.logic.chainOf(1, 0) != null);
+
+    try fillOwnLogToBackpressure(&fixture);
+    const log = &fixture.logic.logs[0];
+    const tail_before = log.status.tail;
+
+    var capture = try LifecycleCapture.begin();
+    defer capture.cancel();
+
+    try testing.expectError(error.Backpressured, fixture.logic.onChainTick(100));
+    try testing.expectEqual(tail_before, log.status.tail);
+
+    var round: usize = 0;
+    while (round < 12) : (round += 1) {
+        const result = fixture.logic.onChainTick(200 + round);
+        if (result) |maybe| {
+            try testing.expect(maybe == null);
+        } else |err| {
+            try testing.expectEqual(error.Backpressured, err);
+        }
+    }
+    try testing.expectEqual(tail_before, log.status.tail);
+    try testing.expectEqual(@as(usize, 1), fixture.logic.isolation.chains.items.len);
+    const drive = &fixture.logic.isolation.chains.items[0];
+    try testing.expect(drive.backpressured);
+    try testing.expect(drive.retry_backoff_ticks != 0);
+    try testing.expect(drive.retry_backoff_ticks <= file.retry_backoff_cap);
+
+    log.cover(1);
+    const seq = (try fixture.logic.onChainTick(1000)).?;
+    const plan = seq.items[seq.len - 1];
+    try testing.expectEqual(tail_before, plan.position);
+    const op = try planLogOp(plan);
+    switch (op) {
+        .capture => |record| {
+            try testing.expectEqual(@as(u8, 1), record.lost_host_id);
+            try testing.expectEqual(@as(u8, 0), record.host_id);
+            try testing.expectEqual(@as(u128, 1), record.host_state_id);
+            try testing.expectEqual(@as(u32, 1), record.n);
+        },
+        else => return error.ExpectedCapture,
+    }
+
+    const text = try capture.finish();
+    defer testing.allocator.free(text);
+    const events = try parseCapturedEvents(text);
+    defer freeCapturedEvents(events);
+    try testing.expectEqual(@as(usize, 1), countOperationalOp(events, "retry"));
+    try testing.expectEqual(@as(usize, 1), countOperationalOp(events, "recovery"));
+}
+
+test "rejected isolation re-proposes while the peer stays silent" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try file.seedSessions(&fixture, 1, 1);
+    const view = makeView(&.{ 0, 2 }, &.{1});
+    const first = (try fixture.logic.onSurvivorTick(view, 10)).?;
+    const first_plan = first.items[0];
+    try testing.expectEqual(state.LogOpTag.isolate, first_plan.kind);
+    fixture.logic.commitMutation(first.slice(), 0, 0);
+    const log = &fixture.logic.logs[0];
+    try testing.expectEqual(state.OpStatus.rejected, log.statusAt(first_plan.position).status);
+    const tail_after_reject = log.status.tail;
+
+    var capture = try LifecycleCapture.begin();
+    defer capture.cancel();
+
+    // The first pass after rejection re-reads link/silence state and waits
+    // for the next retry step before authoring again.
+    try testing.expect((try fixture.logic.onSurvivorTick(view, 20)) == null);
+    try testing.expectEqual(tail_after_reject, log.status.tail);
+    const target = &fixture.logic.isolation.targets.items[0];
+    try testing.expectEqual(@as(?u64, null), target.isolate_position);
+    try testing.expect(target.proposal_rejected);
+
+    // The peer is still silent and no isolation applied: re-propose once.
+    const second = (try fixture.logic.onSurvivorTick(view, 30)).?;
+    const second_plan = second.items[second.len - 1];
+    try testing.expectEqual(tail_after_reject, second_plan.position);
+    const op = try planLogOp(second_plan);
+    switch (op) {
+        .isolate => |record| {
+            try testing.expectEqual(@as(u8, 1), record.host_id);
+            try testing.expectEqual(@as(u128, 1), record.lost_host_state_id);
+        },
+        else => return error.ExpectedIsolate,
+    }
+    fixture.logic.commitMutation(second.slice(), 0, 0);
+    try testing.expectEqual(tail_after_reject + 1, log.status.tail);
+
+    const text = try capture.finish();
+    defer testing.allocator.free(text);
+    const events = try parseCapturedEvents(text);
+    defer freeCapturedEvents(events);
+    try testing.expectEqual(@as(usize, 1), countOperationalOp(events, "retry"));
+    try testing.expectEqual(@as(usize, 1), countOperationalOp(events, "recovery"));
+}
+
+test "rejected isolation is abandoned when a competing isolation won the epoch" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try file.seedSessions(&fixture, 1, 1);
+    const terminal = fixture.sets[1].state;
+    const view = makeView(&.{ 0, 2 }, &.{1});
+    const first = (try fixture.logic.onSurvivorTick(view, 10)).?;
+    const first_plan = first.items[0];
+    fixture.logic.commitMutation(first.slice(), 0, 0);
+    const log = &fixture.logic.logs[0];
+    try testing.expectEqual(state.OpStatus.rejected, log.statusAt(first_plan.position).status);
+    const tail_after_reject = log.status.tail;
+
+    var capture = try LifecycleCapture.begin();
+    defer capture.cancel();
+
+    // The returning host's self-isolation wins the same epoch while the
+    // survivor's proposal is rejected.
+    try fixture.apply(2, .{ .isolate = .{ .host_id = 1, .lost_host_state_id = terminal } }, 1);
+    try testing.expect(fixture.logic.chainOf(1, 0) != null);
+
+    try testing.expect((try fixture.logic.onSurvivorTick(view, 20)) == null);
+    try testing.expectEqual(tail_after_reject, log.status.tail);
+    const target = &fixture.logic.isolation.targets.items[0];
+    try testing.expect(target.abandoned);
+    try testing.expectEqual(@as(?u64, null), target.isolate_position);
+
+    // Later ticks keep the abandonment: no competing isolate is authored.
+    try testing.expect((try fixture.logic.onSurvivorTick(view, 30)) == null);
+    try testing.expectEqual(tail_after_reject, log.status.tail);
+
+    const text = try capture.finish();
+    defer testing.allocator.free(text);
+    const events = try parseCapturedEvents(text);
+    defer freeCapturedEvents(events);
+    try testing.expectEqual(@as(usize, 1), countOperationalOp(events, "abandonment"));
+}
+
+test "stale chain command falls back to the current applied point" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try file.seedSessions(&fixture, 1, 1);
+    try file.isolate(&fixture, 0, 1, 1);
+    fixture.logic.carrier = .{};
+    try testing.expect(fixture.logic.chainOf(1, 0) != null);
+
+    const seq1 = (try fixture.logic.onChainTick(100)).?;
+    const plan1 = seq1.items[seq1.len - 1];
+    try testing.expectEqual(state.LogOpTag.capture, plan1.kind);
+    fixture.logic.commitMutation(seq1.slice(), 0, 0);
+    const log = &fixture.logic.logs[0];
+    try testing.expectEqual(state.OpStatus.rejected, log.statusAt(plan1.position).status);
+    const tail_after_reject = log.status.tail;
+
+    const seq2 = (try fixture.logic.onChainTick(200)).?;
+    const plan2 = seq2.items[seq2.len - 1];
+    try testing.expectEqual(tail_after_reject, plan2.position);
+    try testing.expect(plan2.slice != plan1.slice);
+    const chain = fixture.logic.chainOf(1, 0).?;
+    try testing.expectEqual(@as(u32, 0), chain.position);
+    const op = try planLogOp(plan2);
+    switch (op) {
+        .capture => |record| {
+            // The replacement command points at the chain's applied point,
+            // not at the rejected plan's stale slice.
+            try testing.expectEqual(@as(u8, 0), record.host_id);
+            try testing.expectEqual(@as(u128, 1), record.host_state_id);
+            try testing.expectEqual(@as(u32, 1), record.n);
+        },
+        else => return error.ExpectedCapture,
+    }
+    try testing.expectEqual(@as(usize, 1), fixture.logic.isolation.chains.items.len);
+}
+
+test "initiator loss mid-chain is adopted and finishes without duplicate captures" {
+    var fixture: WideFixture = undefined;
+    try fixture.init(1);
+    defer fixture.deinit();
+
+    try fixture.apply(4, .{ .create = .{ .compensator = "marker", .payload = "a" } }, 1);
+    try fixture.apply(4, .{ .create = .{ .compensator = "marker", .payload = "b" } }, 3);
+    try testing.expectEqual(@as(u32, 2), fixture.sets[4].order.len());
+    const terminal = fixture.sets[4].state;
+
+    // Host 1 observes the silent target before host 0 wins the isolation and
+    // then fails.
+    const before = makeView(&.{ 0, 1, 2, 3 }, &.{4});
+    try testing.expect((try fixture.logic.onSurvivorTick(before, 5)) == null);
+    try testing.expectEqual(@as(usize, 1), fixture.logic.isolation.targets.items.len);
+    try fixture.apply(0, .{ .isolate = .{ .host_id = 4, .lost_host_state_id = terminal } }, 1);
+    try testing.expect(fixture.logic.chainOf(4, 0) != null);
+    const initial_chain = fixture.logic.chainOf(4, 0).?;
+    try testing.expectEqual(@as(u8, 0), initial_chain.last_host);
+    try testing.expectEqual(@as(u128, 1), initial_chain.last_state);
+    fixture.logic.carrier = .{};
+
+    // Host 0 authored the isolation and then failed; host 1 is the lowest
+    // remaining non-silent survivor and adopts from the applied point.
+    const after = makeView(&.{ 1, 2, 3 }, &.{4});
+    try testing.expect((try fixture.logic.onSurvivorTick(after, 10)) == null);
+    const target = fixture.logic.isolation.targets.items[0];
+    try testing.expectEqual(file.SurvivorRole.adopter, target.role);
+    try testing.expectEqual(@as(?u8, 1), target.elected_host);
+
+    const seq1 = (try fixture.logic.onChainTick(100)).?;
+    const plan1 = seq1.items[seq1.len - 1];
+    const op1 = try planLogOp(plan1);
+    switch (op1) {
+        .capture => |record| {
+            try testing.expectEqual(@as(u8, 4), record.lost_host_id);
+            try testing.expectEqual(@as(u8, 0), record.host_id);
+            try testing.expectEqual(@as(u128, 1), record.host_state_id);
+            try testing.expectEqual(@as(u32, 2), record.n);
+        },
+        else => return error.ExpectedCapture,
+    }
+    try applyChainPlanStepped(&fixture, &seq1);
+    const moved = fixture.logic.chainOf(4, 0).?;
+    try testing.expectEqual(@as(u8, 1), moved.last_host);
+    try testing.expectEqual(@as(u32, 2), moved.position);
+    try testing.expectEqual(@as(u32, 2), fixture.sets[1].replay_queue.count());
+    try testing.expectEqual(@as(u32, 0), fixture.sets[4].order.len());
+
+    const seq2 = (try fixture.logic.onChainTick(200)).?;
+    const plan2 = seq2.items[seq2.len - 1];
+    const op2 = try planLogOp(plan2);
+    switch (op2) {
+        .capture_finish => |finish| {
+            try testing.expectEqual(@as(u8, 4), finish.lost_host_id);
+            try testing.expectEqual(@as(u8, 1), finish.host_id);
+            try testing.expectEqual(moved.last_state, finish.host_state_id);
+        },
+        else => return error.ExpectedCaptureFinish,
+    }
+    try applyChainPlanStepped(&fixture, &seq2);
+    try testing.expect(fixture.logic.chainOf(4, 0).?.finished);
+    try testing.expectEqual(@as(u32, 2), fixture.sets[1].replay_queue.count());
+    try testing.expectEqual(@as(u32, 0), fixture.sets[4].order.len());
+
+    // No duplicate capture and no rewritten isolation on the adopter's log.
+    var reg = fixture.logic.logs[1].registry.iterator();
+    try testing.expect(reg.next() == null);
+}
+
+test "two silent targets progress as independent chains round-robin" {
+    var fixture: WideFixture = undefined;
+    try fixture.init(0);
+    defer fixture.deinit();
+
+    try fixture.apply(1, .{ .create = .{ .compensator = "marker", .payload = "a" } }, 1);
+    try fixture.apply(3, .{ .create = .{ .compensator = "marker", .payload = "b" } }, 1);
+    fixture.logic.carrier = .{};
+    const view = makeView(&.{ 0, 2, 4 }, &.{ 1, 3 });
+
+    const iso1 = (try fixture.logic.onSurvivorTick(view, 10)).?;
+    try testing.expectEqual(state.LogOpTag.isolate, iso1.items[iso1.len - 1].kind);
+    try applyChainPlanStepped(&fixture, &iso1);
+    try testing.expect(fixture.logic.chainOf(1, 0) != null);
+
+    const iso2 = (try fixture.logic.onSurvivorTick(view, 20)).?;
+    try testing.expectEqual(state.LogOpTag.isolate, iso2.items[iso2.len - 1].kind);
+    try applyChainPlanStepped(&fixture, &iso2);
+    try testing.expect(fixture.logic.chainOf(3, 0) != null);
+    fixture.logic.carrier = .{};
+
+    const seq1 = (try fixture.logic.onChainTick(100)).?;
+    const lost1 = switch (try planLogOp(seq1.items[seq1.len - 1])) {
+        .capture => |record| record.lost_host_id,
+        else => return error.ExpectedCapture,
+    };
+    try applyChainPlanStepped(&fixture, &seq1);
+
+    const seq2 = (try fixture.logic.onChainTick(200)).?;
+    const lost2 = switch (try planLogOp(seq2.items[seq2.len - 1])) {
+        .capture => |record| record.lost_host_id,
+        else => return error.ExpectedCapture,
+    };
+    try testing.expect(lost1 != lost2);
+    try applyChainPlanStepped(&fixture, &seq2);
+
+    // Both independent chains reach capture_finish.
+    var round: usize = 0;
+    while (round < 2) : (round += 1) {
+        const seq = (try fixture.logic.onChainTick(300 + round)).?;
+        switch (try planLogOp(seq.items[seq.len - 1])) {
+            .capture_finish => {},
+            else => return error.ExpectedCaptureFinish,
+        }
+        try applyChainPlanStepped(&fixture, &seq);
+    }
+    try testing.expect(fixture.logic.chainOf(1, 0).?.finished);
+    try testing.expect(fixture.logic.chainOf(3, 0).?.finished);
+}
+
+/// Restores `source`'s snapshotted data sets and consensus sections into a
+/// fresh `target` driver, keeping the target's chain-drive gate closed until
+/// the caller runs the survivor recovery scan.
+fn restoreSnapshotsInto(target: anytype, source: anytype) !void {
+    target.logic.beginRecovery();
+    for (0..source.sets.len) |host| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const persisted = try source.ctrl.cloneLogPersisted(
+            source.logic.logs,
+            @intCast(host),
+            arena.allocator(),
+        );
+        var dump: std.ArrayList(u8) = .empty;
+        defer dump.deinit(testing.allocator);
+        try source.ctrl.dumpIndexState(&source.sets[host], &persisted, &dump);
+
+        var loaded = try target.ctrl.loadIndexState(dump.items);
+        target.ctrl.deinitIndexState(&target.sets[host]);
+        target.sets[host] = loaded.st;
+        target.sets[host].state = source.sets[host].state;
+        target.ctrl.installLogPersisted(
+            target.logic.logs,
+            @intCast(host),
+            &loaded.log,
+        ) catch |err| {
+            target.ctrl.freeLogPersisted(&loaded.log);
+            return err;
+        };
+        target.ctrl.freeLogPersisted(&loaded.log);
+    }
+}
+
+test "restored unfinished chain resumes at moved position and skips captured sessions and queue entries" {
+    var source: file.ClusterFixture = undefined;
+    try source.init();
+    defer source.deinit();
+
+    // Two active sessions and two queued entries on the lost host.
+    try file.seedSessions(&source, 1, 4);
+    _ = try file.queueBeforeIsolation(&source, 3, 0x33);
+    const queued_b = try file.queueBeforeIsolation(&source, 4, 0x44);
+    try testing.expectEqual(@as(u32, 2), source.sets[1].order.len());
+    try testing.expectEqual(@as(usize, 2), source.sets[1].replay_queue.count());
+    try file.isolate(&source, 0, 1, queued_b);
+    source.logic.carrier = .{};
+
+    // Apply the first capture and one of the two capture_compensate entries.
+    const capture_seq = (try source.logic.onChainTick(100)).?;
+    try applyChainPlanStepped(&source, &capture_seq);
+    const chain_after_capture = source.logic.chainOf(1, 0).?;
+    try testing.expectEqual(@as(u32, 2), chain_after_capture.position);
+    try testing.expectEqual(@as(usize, 2), source.sets[0].replay_queue.count());
+    const capture_slice = chain_after_capture.last_state;
+
+    try source.place(0, .{ .capture_compensate = .{
+        .lost_host_id = 1,
+        .host_id = 0,
+        .host_state_id = capture_slice,
+        .n = 1,
+    } }, 5, .committed);
+    try source.place(0, .nop, 6, .committed);
+    _ = try source.logic.onBatchEnd(0);
+    coverTestStatus(&source.logic, 0);
+    const moved = source.logic.chainOf(1, 0).?;
+    try testing.expectEqual(@as(u32, 3), moved.position);
+    try testing.expectEqual(@as(usize, 1), source.sets[1].replay_queue.count());
+    try testing.expectEqual(@as(usize, 3), source.sets[0].replay_queue.count());
+    try testing.expectEqual(@as(u32, 0), source.sets[1].order.len());
+    const moved_last_state = moved.last_state;
+
+    var target: file.ClusterFixture = undefined;
+    try target.init();
+    defer target.deinit();
+    try restoreSnapshotsInto(&target, &source);
+
+    // The restored chain is gated closed until the survivor recovery pass.
+    try testing.expect((try target.logic.onChainTick(200)) == null);
+    try testing.expectEqual(@as(u64, 1), target.logic.logs[0].status.tail);
+
+    const view = makeView(&.{ 0, 2 }, &.{1});
+    try testing.expect(try target.logic.resumeRecoveredChains(view, 200));
+    try testing.expectEqual(@as(usize, 1), target.logic.isolation.chains.items.len);
+    try testing.expect(target.logic.isolation.chains.items[0].recovered);
+    try testing.expectEqual(@as(usize, 1), target.logic.isolation.targets.items.len);
+
+    const restored = target.logic.chainOf(1, 0).?;
+    try testing.expectEqual(@as(u32, 3), restored.position);
+    try testing.expectEqual(@as(u8, 0), restored.last_host);
+    try testing.expectEqual(moved_last_state, restored.last_state);
+    try testing.expectEqual(@as(u32, 0), target.sets[1].order.len());
+    try testing.expectEqual(@as(usize, 1), target.sets[1].replay_queue.count());
+
+    // The next command is the remaining compensate with the recorded queue
+    // count, pointing at the recovered last applied position, never at the
+    // isolate and never recapturing already-moved entries.
+    const seq = (try target.logic.onChainTick(300)).?;
+    const op = try planLogOp(seq.items[seq.len - 1]);
+    switch (op) {
+        .capture_compensate => |record| {
+            try testing.expectEqual(@as(u8, 1), record.lost_host_id);
+            try testing.expectEqual(@as(u8, 0), record.host_id);
+            try testing.expectEqual(moved_last_state, record.host_state_id);
+            try testing.expectEqual(@as(u32, 1), record.n);
+        },
+        else => return error.ExpectedCaptureCompensate,
+    }
+    target.logic.commitMutation(seq.slice(), 2, 0);
+    try testing.expectEqual(@as(u64, 2), target.logic.logs[0].status.tail);
+    const authored = target.logic.logs[0].entry(1);
+    try testing.expectEqual(state.LogOpTag.capture_compensate, authored.kind);
+}
+
+test "restored isolation before any capture resumes with the first capture command" {
+    var source: file.ClusterFixture = undefined;
+    try source.init();
+    defer source.deinit();
+
+    try file.seedSessions(&source, 1, 2);
+    try file.isolate(&source, 0, 1, 2);
+    source.logic.carrier = .{};
+    const chain = source.logic.chainOf(1, 0).?;
+    try testing.expectEqual(@as(u32, 0), chain.position);
+    const isolate_state = chain.last_state;
+
+    var target: file.ClusterFixture = undefined;
+    try target.init();
+    defer target.deinit();
+    try restoreSnapshotsInto(&target, &source);
+
+    const view = makeView(&.{ 0, 2 }, &.{1});
+    try testing.expect(try target.logic.resumeRecoveredChains(view, 10));
+    try testing.expectEqual(@as(usize, 1), target.logic.isolation.chains.items.len);
+    try testing.expectEqual(@as(usize, 1), target.logic.logs[0].registry.count());
+
+    const seq = (try target.logic.onChainTick(100)).?;
+    const op = try planLogOp(seq.items[seq.len - 1]);
+    switch (op) {
+        .capture => |record| {
+            try testing.expectEqual(@as(u8, 1), record.lost_host_id);
+            try testing.expectEqual(@as(u8, 0), record.host_id);
+            try testing.expectEqual(isolate_state, record.host_state_id);
+            try testing.expectEqual(@as(u32, 2), record.n);
+        },
+        else => return error.ExpectedCapture,
+    }
+    // No isolate was rewritten on the restarted survivor.
+    target.logic.commitMutation(seq.slice(), 2, 0);
+    try testing.expectEqual(@as(u64, 2), target.logic.logs[0].status.tail);
+    try testing.expectEqual(state.LogOpTag.capture, target.logic.logs[0].entry(1).kind);
+}
+
+test "restored mid-capture_compensate resumes with the remaining queue count" {
+    var source: file.ClusterFixture = undefined;
+    try source.init();
+    defer source.deinit();
+
+    try file.seedSessions(&source, 1, 3);
+    _ = try file.queueBeforeIsolation(&source, 1, 0x11);
+    _ = try file.queueBeforeIsolation(&source, 2, 0x22);
+    _ = try file.queueBeforeIsolation(&source, 3, 0x33);
+    try testing.expectEqual(@as(usize, 3), source.sets[1].replay_queue.count());
+    const terminal = source.sets[1].state;
+    try file.isolate(&source, 0, 1, terminal);
+    source.logic.carrier = .{};
+
+    // One compensate command has taken one of the three queue entries.
+    const chain_before = source.logic.chainOf(1, 0).?;
+    try testing.expectEqual(@as(u128, 1), chain_before.last_state);
+    try source.place(0, .{ .capture_compensate = .{
+        .lost_host_id = 1,
+        .host_id = 0,
+        .host_state_id = chain_before.last_state,
+        .n = 1,
+    } }, 3, .committed);
+    try source.place(0, .nop, 4, .committed);
+    _ = try source.logic.onBatchEnd(0);
+    coverTestStatus(&source.logic, 0);
+    const after_one = source.logic.chainOf(1, 0).?;
+    try testing.expectEqual(@as(u32, 1), after_one.position);
+    try testing.expectEqual(@as(usize, 2), source.sets[1].replay_queue.count());
+    const point = after_one.last_state;
+
+    var target: file.ClusterFixture = undefined;
+    try target.init();
+    defer target.deinit();
+    try restoreSnapshotsInto(&target, &source);
+
+    const view = makeView(&.{ 0, 2 }, &.{1});
+    try testing.expect(try target.logic.resumeRecoveredChains(view, 10));
+    try testing.expectEqual(@as(usize, 2), target.sets[1].replay_queue.count());
+
+    const seq = (try target.logic.onChainTick(200)).?;
+    const op = try planLogOp(seq.items[seq.len - 1]);
+    switch (op) {
+        .capture_compensate => |record| {
+            try testing.expectEqual(@as(u8, 1), record.lost_host_id);
+            try testing.expectEqual(@as(u8, 0), record.host_id);
+            try testing.expectEqual(point, record.host_state_id);
+            try testing.expectEqual(@as(u32, 2), record.n);
+        },
+        else => return error.ExpectedCaptureCompensate,
+    }
+    try applyChainPlanStepped(&target, &seq);
+    const finished_queue = target.logic.chainOf(1, 0).?;
+    try testing.expectEqual(@as(u32, 3), finished_queue.position);
+    try testing.expectEqual(@as(usize, 0), target.sets[1].replay_queue.count());
+    try testing.expectEqual(@as(usize, 3), target.sets[0].replay_queue.count());
+}
+
+test "restored finished chain drives nothing and emits no duplicate isolation_finish" {
+    var source: file.ClusterFixture = undefined;
+    try source.init();
+    defer source.deinit();
+
+    try file.seedSessions(&source, 1, 1);
+    try file.isolate(&source, 0, 1, 1);
+    source.logic.carrier = .{};
+    const seq = (try source.logic.onChainTick(100)).?;
+    try applyChainPlanStepped(&source, &seq);
+    const seq_finish = (try source.logic.onChainTick(200)).?;
+    try applyChainPlanStepped(&source, &seq_finish);
+    try testing.expect(source.logic.chainOf(1, 0).?.finished);
+
+    var target: file.ClusterFixture = undefined;
+    try target.init();
+    defer target.deinit();
+    try restoreSnapshotsInto(&target, &source);
+
+    var capture = try LifecycleCapture.begin();
+    defer capture.cancel();
+
+    const view = makeView(&.{ 0, 2 }, &.{1});
+    try testing.expect(try target.logic.resumeRecoveredChains(view, 300));
+    try testing.expectEqual(@as(usize, 0), target.logic.isolation.chains.items.len);
+    try testing.expect(target.logic.chainOf(1, 0).?.finished);
+    const tail_before = target.logic.logs[0].status.tail;
+    try testing.expect((try target.logic.onChainTick(400)) == null);
+    try testing.expectEqual(tail_before, target.logic.logs[0].status.tail);
+    // GC remains the existing behavior: a finished chain with horizon below
+    // it is collected without emitting a finish event.
+    target.logic.collectChains();
+
+    const text = try capture.finish();
+    defer testing.allocator.free(text);
+    const events = try parseCapturedEvents(text);
+    defer freeCapturedEvents(events);
+    var isolation_finishes: usize = 0;
+    for (events) |*event| {
+        if (std.mem.eql(u8, event.eventName() orelse "", "isolation_finish")) {
+            isolation_finishes += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), isolation_finishes);
+}
+
+test "non-elected survivor does not resume a restored chain" {
+    var source: file.ClusterFixture = undefined;
+    try source.init();
+    defer source.deinit();
+
+    try file.seedSessions(&source, 2, 1);
+    try file.isolate(&source, 0, 2, 1);
+    source.logic.carrier = .{};
+
+    var target: file.ClusterFixture = undefined;
+    try target.initAsHost(1024, 1);
+    defer target.deinit();
+    try restoreSnapshotsInto(&target, &source);
+
+    // Host 0 is reachable and is the lowest non-silent survivor; host 1 is an
+    // observer and must not author chain records for the restored chain.
+    const view = makeView(&.{ 0, 1 }, &.{2});
+    try testing.expect(try target.logic.resumeRecoveredChains(view, 10));
+    try testing.expectEqual(@as(usize, 0), target.logic.isolation.chains.items.len);
+    try testing.expectEqual(@as(usize, 1), target.logic.isolation.targets.items.len);
+    const observed = target.logic.isolation.targets.items[0];
+    try testing.expectEqual(file.SurvivorRole.observer, observed.role);
+    try testing.expectEqual(@as(?u8, 0), observed.elected_host);
+
+    const tail_before = target.logic.logs[1].status.tail;
+    try testing.expect((try target.logic.onChainTick(100)) == null);
+    try testing.expectEqual(tail_before, target.logic.logs[1].status.tail);
+    var reg = target.logic.logs[1].registry.iterator();
+    try testing.expect(reg.next() == null);
+}
+
+test "recovered chain resumption waits for snapshot recovery and link readiness ordering" {
+    var source: file.ClusterFixture = undefined;
+    try source.init();
+    defer source.deinit();
+
+    try file.seedSessions(&source, 1, 1);
+    try file.isolate(&source, 0, 1, 1);
+    source.logic.carrier = .{};
+
+    var target: file.ClusterFixture = undefined;
+    try target.init();
+    defer target.deinit();
+
+    // Link readiness is absent before any snapshot is loaded: the scan does
+    // not complete and the gate stays closed.
+    target.logic.beginRecovery();
+    const own_only = makeView(&.{0}, &.{1});
+    try testing.expect(!try target.logic.resumeRecoveredChains(own_only, 10));
+    try testing.expect(!target.logic.recoveryDone());
+
+    try restoreSnapshotsInto(&target, &source);
+    try testing.expect(!target.logic.recoveryDone());
+    try testing.expect((try target.logic.onChainTick(20)) == null);
+    try testing.expectEqual(@as(u64, 1), target.logic.logs[0].status.tail);
+
+    // Snapshot is installed but links are still not ready for quorum: no
+    // resumption and no planning yet.
+    try testing.expect(!try target.logic.resumeRecoveredChains(own_only, 30));
+    try testing.expectEqual(@as(usize, 0), target.logic.isolation.chains.items.len);
+    try testing.expect((try target.logic.onChainTick(40)) == null);
+    try testing.expectEqual(@as(u64, 1), target.logic.logs[0].status.tail);
+
+    // Links reach quorum; the recovery scan resumes the chain and the planner
+    // may author from the restored applied point.
+    const ready = makeView(&.{ 0, 2 }, &.{1});
+    try testing.expect(try target.logic.resumeRecoveredChains(ready, 50));
+    try testing.expect(target.logic.recoveryDone());
+    const seq = (try target.logic.onChainTick(60)).?;
+    const op = try planLogOp(seq.items[seq.len - 1]);
+    switch (op) {
+        .capture => |record| try testing.expectEqual(@as(u32, 1), record.n),
+        else => return error.ExpectedCapture,
+    }
+}
+
+test "recover path restores an unfinished chain behind the recovery gate" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    // Build a WAL tail with an applied isolation on host 0 and a committed
+    // session on host 1.
+    var body_iso: [cluster_transport.FRAME_CAP]u8 = undefined;
+    var body_nop: [cluster_transport.FRAME_CAP]u8 = undefined;
+    var body_create: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const committed = [_]u8{1};
+    const iso_records = [_]file.RecoveryRecord{
+        try file.recoveryRecord(
+            .{ .isolate = .{ .host_id = 1, .lost_host_state_id = 1 } },
+            1,
+            .{ .start_state_idx = 1, .no_of_decisions = 1, .decisions = &committed },
+            &body_iso,
+        ),
+        try file.recoveryRecord(.nop, 2, null, &body_nop),
+    };
+    const lost_records = [_]file.RecoveryRecord{
+        try file.recoveryRecord(
+            .{ .create = .{ .compensator = "marker", .payload = "x" } },
+            1,
+            .{ .start_state_idx = 1, .no_of_decisions = 1, .decisions = &committed },
+            &body_create,
+        ),
+        try file.recoveryRecord(.nop, 2, null, &body_nop),
+    };
+    var frontier = [_]u128{ 64, 64, 64 };
+    for (fixture.logic.logs) |*log| try fixture.ctrl.installBase(log, 64, &frontier);
+
+    try fixture.logic.recover(&[_]file.RecoveryTail{
+        .{ .host = 0, .records = &iso_records },
+        .{ .host = 1, .records = &lost_records },
+    });
+    try testing.expect(fixture.logic.chainOf(1, 0) != null);
+    try testing.expectEqual(@as(u32, 0), fixture.logic.chainOf(1, 0).?.position);
+    try testing.expect(!fixture.logic.recoveryDone());
+    const tail_before = fixture.logic.logs[0].status.tail;
+    try testing.expect((try fixture.logic.onChainTick(100)) == null);
+    try testing.expectEqual(tail_before, fixture.logic.logs[0].status.tail);
+
+    const view = makeView(&.{ 0, 2 }, &.{1});
+    try testing.expect(try fixture.logic.resumeRecoveredChains(view, 200));
+    const seq = (try fixture.logic.onChainTick(300)).?;
+    const op = try planLogOp(seq.items[seq.len - 1]);
+    switch (op) {
+        .capture => |record| {
+            try testing.expectEqual(@as(u8, 1), record.lost_host_id);
+            try testing.expectEqual(@as(u32, 1), record.n);
+        },
+        else => return error.ExpectedCapture,
+    }
+}

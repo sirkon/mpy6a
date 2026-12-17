@@ -13,6 +13,8 @@ const messages = @import("messages.zig");
 const state = @import("state.zig");
 const wal = @import("wal.zig");
 const cross_task = @import("cross_task.zig");
+const binary = @import("binary.zig");
+const consensus_driver = @import("consensus_driver.zig");
 
 const file = @import("snapshot.zig");
 const posix = std.posix;
@@ -1937,4 +1939,134 @@ test "cleanup unlinks both files, closes the live fd and tolerates absences" {
     el.cleanupSnapshot(bare);
     try std.testing.expectEqual(cross_task.CrossTask.SnapshotDone, std.meta.activeTag(try file.recvReply(&f.ctrl, file.replyDeadline())));
     try std.testing.expectEqual(f.ctrl.snapshot_slots.tasks.len, f.ctrl.snapshot_slots.freeCount());
+}
+
+
+test "snapshot restore of an unfinished chain resumes from its moved position" {
+    const testing = std.testing;
+    const hosts = 3;
+
+    var src_tmp = testing.tmpDir(.{});
+    defer src_tmp.cleanup();
+    const src_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{src_tmp.sub_path[0..]});
+    defer testing.allocator.free(src_dir);
+
+    var dumps: [hosts]std.ArrayList(u8) = @splat(.empty);
+    defer for (&dumps) |*d| d.deinit(testing.allocator);
+    var src_states: [hosts]u128 = @splat(0);
+
+    {
+        const src_cfg = try file.testConfig(src_dir, hosts, 0, .{});
+        var src_ctrl: resources.Controller = undefined;
+        try src_ctrl.init(testing.allocator, &src_cfg);
+        defer src_ctrl.deinit();
+        var src_consensus = try src_ctrl.initConsensus(hosts, src_cfg.ring_ops_exponent);
+        defer src_ctrl.deinitConsensus(&src_consensus);
+
+        var sets: [hosts]state.IndexState = undefined;
+        for (&sets) |*st| try src_ctrl.initIndexState(st);
+        defer for (&sets) |*st| src_ctrl.deinitIndexState(st);
+
+        // One remaining active session on the lost host; the already-captured
+        // session is gone from its order list.
+        sets[1].state = 4;
+        _ = try src_ctrl.applyIndexOp(&sets[1], .{
+            .create = .{ .compensator = "marker", .payload = "remaining" },
+        });
+        sets[1].terminal = 3;
+        src_states[1] = sets[1].state;
+
+        var members = [_]u128{ 1, 3 };
+        var parked = [_]state.ChainMember{.{ .host = 1, .slice = 3 }};
+        var chains = [_]state.ChainPersisted{.{
+            .key = .{ .lost_host = 1, .epoch = 0 },
+            .terminal = 3,
+            .position = 1,
+            .last_host = 1,
+            .last_state = 3,
+            .finished = false,
+            .members = &members,
+            .parked = &parked,
+        }};
+        const persisted = state.LogPersisted{ .chains = &chains };
+
+        // The chain lives in host 0's snapshot (its author log); host 1's
+        // snapshot carries the data set.
+        try src_ctrl.dumpIndexState(&sets[0], &persisted, &dumps[0]);
+        try src_ctrl.dumpIndexState(&sets[1], &.{}, &dumps[1]);
+    }
+
+    var tgt_tmp = testing.tmpDir(.{});
+    defer tgt_tmp.cleanup();
+    const tgt_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tgt_tmp.sub_path[0..]});
+    defer testing.allocator.free(tgt_dir);
+    const tgt_cfg = try file.testConfig(tgt_dir, hosts, 0, .{});
+
+    var tgt_ctrl: resources.Controller = undefined;
+    try tgt_ctrl.init(testing.allocator, &tgt_cfg);
+    defer tgt_ctrl.deinit();
+    var consensus = try tgt_ctrl.initConsensus(hosts, tgt_cfg.ring_ops_exponent);
+    defer tgt_ctrl.deinitConsensus(&consensus);
+
+    var sets: [hosts]state.IndexState = undefined;
+    for (&sets) |*st| try tgt_ctrl.initIndexState(st);
+    defer for (&sets) |*st| tgt_ctrl.deinitIndexState(st);
+    var ptrs: [hosts]*state.IndexState = undefined;
+    for (&sets, 0..) |*st, i| ptrs[i] = st;
+
+    var logic = consensus_driver.IndexLogic.init(&tgt_ctrl, &consensus, &ptrs, 0);
+    defer logic.deinitIsolation();
+    logic.beginRecovery();
+
+    for (0..2) |host| {
+        var loaded = try tgt_ctrl.loadIndexState(dumps[host].items);
+        tgt_ctrl.deinitIndexState(&sets[host]);
+        sets[host] = loaded.st;
+        sets[host].state = src_states[host];
+        tgt_ctrl.installLogPersisted(
+            logic.logs,
+            @intCast(host),
+            &loaded.log,
+        ) catch |err| {
+            tgt_ctrl.freeLogPersisted(&loaded.log);
+            return err;
+        };
+        tgt_ctrl.freeLogPersisted(&loaded.log);
+    }
+
+    // The persisted unfinished chain recovered from the snapshot carries its
+    // moved position, last applied point, members and parked point.
+    const recovered = logic.chainOf(1, 0) orelse return error.MissingRecoveredChain;
+    try testing.expect(!recovered.finished);
+    try testing.expectEqual(@as(u32, 1), recovered.position);
+    try testing.expectEqual(@as(u8, 1), recovered.last_host);
+    try testing.expectEqual(@as(u128, 3), recovered.last_state);
+    try testing.expectEqual(@as(usize, 2), recovered.members.items.len);
+    try testing.expectEqual(@as(usize, 1), recovered.parked.items.len);
+
+    // Resumption waits for the recovery scan and link readiness.
+    try testing.expect((try logic.onChainTick(10)) == null);
+
+    var view = consensus_driver.SurvivorView{};
+    view.reachable.set(0);
+    view.reachable.set(2);
+    view.silent.set(1);
+    try testing.expect(try logic.resumeRecoveredChains(view, 20));
+    try testing.expectEqual(@as(usize, 1), logic.isolation.chains.items.len);
+
+    // The next command is a capture of the one remaining session, pointing at
+    // the recorded moved chain point (slice 3), not at the isolate (slice 1).
+    const seq = (try logic.onChainTick(100)).?;
+    const plan = seq.items[seq.len - 1];
+    var r = binary.Reader.init(plan.body);
+    const decoded = try consensus_driver.decodeLogBody(&r, &.{});
+    switch (decoded.op) {
+        .capture => |record| {
+            try testing.expectEqual(@as(u8, 1), record.lost_host_id);
+            try testing.expectEqual(@as(u8, 1), record.host_id);
+            try testing.expectEqual(@as(u128, 3), record.host_state_id);
+            try testing.expectEqual(@as(u32, 1), record.n);
+        },
+        else => return error.ExpectedCapture,
+    }
 }

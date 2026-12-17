@@ -532,9 +532,11 @@ pub const Config = struct {
 
     /// Consensus parameters. The ring exponent sizes the per-log operation ring
     /// (and the memory budget it implies); `base_interval` is the slice count
-    /// after which a `Base` is emitted; `isolation_window_ms` is how long an
-    /// isolation command waits for possible competitors; `compensation_delay`
-    /// is the delay before a captured session is compensated.
+    /// after which a `Base` is emitted; `isolation_window_ms` is the silence
+    /// grace period measured from the last observed liveness of an established
+    /// peer until a survivor proposes `isolate` (not a post-proposal
+    /// competitor grace period); `compensation_delay` is the delay before a
+    /// captured session is compensated.
     ring_ops_exponent: u8 = 12,
     base_interval: u32 = 1024,
     isolation_window_ms: Milliseconds = milliseconds(2000),

@@ -168,6 +168,7 @@ pub const ClientFixture = struct {
     }
 
     pub fn deinit(self: *ClientFixture) void {
+        self.logic.deinitIsolation();
         for (self.peers[0..self.peers_len]) |*held| self.ctrl.closeSocket(held);
         self.ctrl.unregisterClientFiles(&self.ctrl.rings[1]);
         self.ctrl.deinitConsensus(&self.consensus);
@@ -616,6 +617,7 @@ pub fn establishedLink(f: *file.LinkFixture) !struct { entry: *cluster_transport
     const fds = try socketPair();
     entry.fd = res_handle.adopt(fds[0]);
     entry.state = .up;
+    entry.markUp(zigring.monotonicNs());
     return .{ .entry = entry, .fds = fds };
 }
 
@@ -3343,6 +3345,11 @@ test "the dial's connect, greet and verdict completions take the link up" {
 
     try stepUntilTask(&f, verdict_task);
     try testing.expectEqual(cluster_transport.LinkState.up, entry.state);
+    // Entering `up` initializes monotonic liveness on the dialer path.
+    try testing.expect(entry.ever_up);
+    try testing.expect(entry.last_seen_ns != null);
+    try testing.expectEqual(@as(?u64, null), entry.silence_since_ns);
+    try testing.expect(!entry.silent);
     try testing.expectEqual(@as(?u64, null), entry.verdict_task);
     // Settling the read took the verdict's bound with it.
     try testing.expectEqual(@as(?u64, null), entry.verdict_deadline_task);
@@ -3886,6 +3893,11 @@ test "a valid peer link is greeted ok and goes up on the send completion" {
         return error.GreetingCqeTimeout;
     file.stepCQE(&f.frame, cqe);
     try testing.expectEqual(cluster_transport.LinkState.up, entry.state);
+    // The acceptor's greeting path initializes the same liveness fields.
+    try testing.expect(entry.ever_up);
+    try testing.expect(entry.last_seen_ns != null);
+    try testing.expectEqual(@as(?u64, null), entry.silence_since_ns);
+    try testing.expect(!entry.silent);
     try testing.expect(entry.recv_task != null);
     // The acceptor arms its own keepalive on the same transition.
     try testing.expect(entry.keepalive_task != null);
@@ -4210,6 +4222,11 @@ test "a timed-out probe installs the candidate at absolute zero" {
     try testing.expectEqual(cluster_transport.LinkState.none, entry.candidate_state);
     try testing.expectEqual(old_epoch +% 1, entry.epoch);
     try testing.expectEqual(cluster_transport.LinkState.greeting, entry.state);
+    // The predicate timeout left the established link by recording the
+    // failure moment; the candidate's greeting has not cleared it yet.
+    try testing.expect(entry.ever_up);
+    try testing.expect(entry.silence_since_ns != null);
+    try testing.expect(entry.last_seen_ns != null);
     try testing.expectEqual(@as(u64, 0), entry.seq_abs);
     try testing.expectEqual(@as(u64, 0), entry.delivered);
     try testing.expectEqual(@as(u64, 0), entry.pushed_absolute);
@@ -4225,6 +4242,12 @@ test "a timed-out probe installs the candidate at absolute zero" {
         file.stepCQE(&f.frame, cqe);
     }
     try testing.expect(entry.recv_task != null);
+    // The promoted link's `.up` greeting reset liveness and cleared the
+    // failure window recorded when the old link died.
+    try testing.expect(entry.ever_up);
+    try testing.expectEqual(@as(?u64, null), entry.silence_since_ns);
+    try testing.expect(entry.last_seen_ns != null);
+    try testing.expect(!entry.silent);
 }
 
 test "a keepalive tick sends a pulse and clears the acknowledgement" {
@@ -4247,10 +4270,8 @@ test "a keepalive tick sends a pulse and clears the acknowledgement" {
     const task = entry.keepalive_task orelse return error.MissingKeepalive;
     // The handshake is the first acknowledgement the clock spends.
     try testing.expect(entry.acked);
-    try testing.expectEqual(
-        @as(i64, @intCast(@divTrunc(f.cfg.cluster.?.keepalive_interval.value(), std.time.ns_per_s))),
-        @as(i64, entry.keepalive_spec.sec),
-    );
+    // Defaults: 5s configured is capped below half of the 2s isolation window.
+    try testing.expectEqual(@as(i64, 999_999_999), entry.keepalive_spec.sec * std.time.ns_per_s + entry.keepalive_spec.nsec);
 
     // A normal tick of the multishot: the kernel reports it as `res = 0` with
     // `IORING_CQE_F_MORE`, so the slot outlives the tick.
@@ -4314,6 +4335,9 @@ test "a keepalive tick without an acknowledgement kills the link" {
     try testing.expectEqual(@as(?u64, null), entry.keepalive_task);
     try testing.expect(!entry.keepalive_pending);
     try testing.expectEqual(@as(u64, 0), entry.seq_abs);
+    // A keepalive failure starts the silence window at the failure moment.
+    try testing.expect(entry.ever_up);
+    try testing.expect(entry.silence_since_ns != null);
 }
 
 test "the canceled keepalive's final completion releases its slot" {
@@ -4349,6 +4373,40 @@ test "the canceled keepalive's final completion releases its slot" {
     try testing.expectEqual(@as(?u64, null), entry.keepalive_task);
 }
 
+test "a peer close records the silence failure moment" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: file.LinkFixture = undefined;
+    try f.init(dir);
+    defer f.deinit();
+
+    const live = try establishedLink(&f);
+    defer _ = std.os.linux.close(live.fds[1]);
+    const entry = live.entry;
+    entry.markUp(100);
+
+    const task = try f.ctrl.rings[1].slots.add(.{ .frame_recv = .{
+        .host_idx = 1,
+        .epoch = entry.epoch,
+    } });
+    entry.recv_task = task;
+    file.onFrameClosed(&f.frame, entry, .{
+        .task_idx = task,
+        .link = .{ .host_idx = 1, .epoch = entry.epoch },
+    });
+
+    try testing.expectEqual(cluster_transport.LinkState.none, entry.state);
+    try testing.expect(!entry.fd.isHeld());
+    try testing.expect(entry.ever_up);
+    try testing.expectEqual(@as(?u64, 100), entry.last_seen_ns);
+    try testing.expect(entry.silence_since_ns != null);
+}
+
 test "a refused receive kills the link" {
     const testing = std.testing;
 
@@ -4378,6 +4436,9 @@ test "a refused receive kills the link" {
     try testing.expectEqual(cluster_transport.LinkState.none, entry.state);
     try testing.expect(!entry.fd.isHeld());
     try testing.expectEqual(@as(?u64, null), entry.recv_task);
+    // A receive error starts the silence window at the failure moment.
+    try testing.expect(entry.ever_up);
+    try testing.expect(entry.silence_since_ns != null);
     // The read's context is gone from its index before the reject leaf ran.
     const reused = f.frame.ring.slots.get(task) orelse return error.RetiredSlotMissing;
     try testing.expect(std.meta.activeTag(reused) != .frame_recv);
@@ -4429,6 +4490,9 @@ test "a refused frame send loses its record and kills the link" {
     try testing.expect(!entry.sendBusy(0));
     try testing.expectEqual(cluster_transport.LinkState.none, entry.state);
     try testing.expect(!entry.fd.isHeld());
+    // A send error also starts the silence window at the failure moment.
+    try testing.expect(entry.ever_up);
+    try testing.expect(entry.silence_since_ns != null);
     const reused = f.frame.ring.slots.get(task) orelse return error.RetiredSlotMissing;
     try testing.expect(std.meta.activeTag(reused) != .frame_send);
 }
@@ -4511,6 +4575,471 @@ test "a backpressured keepalive pulse is retried on the next pass" {
     try testing.expectEqual(@as(u64, 1), entry.seq_abs);
 
     file.cancelKeepalive(&f.frame, entry);
+}
+
+test "a consumed inbound frame refreshes link liveness" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: file.LinkFixture = undefined;
+    try f.init(dir);
+    defer f.deinit();
+
+    const live = try establishedLink(&f);
+    defer _ = std.os.linux.close(live.fds[1]);
+    const entry = live.entry;
+    entry.markUp(1);
+
+    var wire: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const len = try cluster_transport.encodeFrame(&wire, .{
+        .seq_id = 0,
+        .vector_clock_frame = .{ .host_idx = 0, .state = 0 },
+        .op_code = cluster_transport.OP_PULSE_ACK,
+        .op_payload = &.{},
+    });
+    try entry.reorder.push(0, wire[0..len]);
+    entry.pushed_absolute = 1;
+
+    const before = zigring.monotonicNs();
+    file.drainFrames(&f.frame, entry);
+    const after = zigring.monotonicNs();
+
+    try testing.expect(entry.acked);
+    try testing.expectEqual(@as(u64, 1), entry.delivered);
+    const seen = entry.last_seen_ns orelse return error.MissingLiveness;
+    try testing.expect(seen >= before);
+    try testing.expect(seen <= after);
+    try testing.expectEqual(@as(?u64, null), entry.silence_since_ns);
+    try testing.expect(!entry.silent);
+}
+
+test "partial bytes and invalid frames do not refresh link liveness" {
+    const testing = std.testing;
+
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+        defer testing.allocator.free(dir);
+
+        var f: file.LinkFixture = undefined;
+        try f.init(dir);
+        defer f.deinit();
+
+        const live = try establishedLink(&f);
+        defer _ = std.os.linux.close(live.fds[1]);
+        const entry = live.entry;
+        entry.markUp(1234);
+
+        const recv_task = try f.ctrl.rings[1].slots.add(.{ .frame_recv = .{
+            .host_idx = 1,
+            .epoch = entry.epoch,
+        } });
+        entry.recv_task = recv_task;
+        file.onFrameRecv(&f.frame, entry, .{
+            .task_idx = recv_task,
+            .link = .{ .host_idx = 1, .epoch = entry.epoch },
+            .got = 2,
+        });
+
+        // Two header bytes are only a partial frame.
+        try testing.expectEqual(@as(usize, 2), entry.filled_hdr);
+        try testing.expectEqual(@as(?u64, 1234), entry.last_seen_ns);
+        try testing.expectEqual(@as(?u64, null), entry.silence_since_ns);
+    }
+
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+        defer testing.allocator.free(dir);
+
+        var f: file.LinkFixture = undefined;
+        try f.init(dir);
+        defer f.deinit();
+
+        const live = try establishedLink(&f);
+        defer _ = std.os.linux.close(live.fds[1]);
+        const entry = live.entry;
+        entry.markUp(4321);
+
+        var wire: [cluster_transport.FRAME_CAP]u8 = undefined;
+        const len = try cluster_transport.encodeFrame(&wire, .{
+            .seq_id = 0,
+            .vector_clock_frame = .{ .host_idx = 0, .state = 0 },
+            .op_code = cluster_transport.OP_PULSE,
+            .op_payload = &.{},
+        });
+        wire[21] = 0x80;
+        try entry.reorder.push(0, wire[0..len]);
+        entry.pushed_absolute = 1;
+
+        file.drainFrames(&f.frame, entry);
+
+        // The invalid frame killed the link without refreshing liveness; its
+        // failure moment is recorded instead.
+        try testing.expectEqual(cluster_transport.LinkState.none, entry.state);
+        try testing.expectEqual(@as(?u64, 4321), entry.last_seen_ns);
+        try testing.expect(entry.silence_since_ns != null);
+    }
+}
+
+test "link silence crosses the threshold after exactly the isolation window" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: file.LinkFixture = undefined;
+    try f.init(dir);
+    defer f.deinit();
+
+    const window_ns: u64 = @intCast(f.cfg.isolation_window_ms.value());
+    try testing.expectEqual(@as(u64, 2 * std.time.ns_per_s), window_ns);
+
+    const entry = try f.entry();
+    entry.state = .up;
+    entry.markUp(10_000);
+
+    file.sweepLinkSilence(&f.frame, 10_000 + window_ns - 1);
+    try testing.expect(!entry.silent);
+    file.sweepLinkSilence(&f.frame, 10_000 + window_ns);
+    try testing.expect(entry.silent);
+
+    // Liveness refreshes reset the threshold to the new observation.
+    entry.refreshLiveness(20_000);
+    file.sweepLinkSilence(&f.frame, 20_000 + window_ns - 1);
+    try testing.expect(!entry.silent);
+    file.sweepLinkSilence(&f.frame, 20_000 + window_ns);
+    try testing.expect(entry.silent);
+}
+
+test "a failed established link isolates at the failure time plus the window" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: file.LinkFixture = undefined;
+    try f.init(dir);
+    defer f.deinit();
+
+    const window_ns: u64 = @intCast(f.cfg.isolation_window_ms.value());
+    const entry = try f.entry();
+    entry.state = .up;
+    entry.markUp(10);
+
+    const failure_at: u64 = 5_000_000_000;
+    file.killLinkAt(&f.frame, entry, "peer closed", failure_at);
+
+    try testing.expectEqual(cluster_transport.LinkState.none, entry.state);
+    try testing.expect(entry.ever_up);
+    try testing.expectEqual(@as(?u64, 10), entry.last_seen_ns);
+    try testing.expectEqual(@as(?u64, failure_at), entry.silence_since_ns);
+
+    file.sweepLinkSilence(&f.frame, failure_at + window_ns - 1);
+    try testing.expect(!entry.silent);
+    file.sweepLinkSilence(&f.frame, failure_at + window_ns);
+    try testing.expect(entry.silent);
+}
+
+test "a reconnect before expiry cancels the pending silence target" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: file.LinkFixture = undefined;
+    try f.init(dir);
+    defer f.deinit();
+
+    const window_ns: u64 = @intCast(f.cfg.isolation_window_ms.value());
+    const entry = try f.entry();
+    entry.state = .up;
+    entry.markUp(0);
+    const failure_at: u64 = 1_000_000_000;
+    file.killLinkAt(&f.frame, entry, "peer closed", failure_at);
+
+    // The failure window is running but has not expired yet.
+    file.sweepLinkSilence(&f.frame, failure_at + window_ns - 1);
+    try testing.expect(!entry.silent);
+
+    // The reconnect reaches `.up` before expiry and resets liveness.
+    const reconnect_at = failure_at + window_ns / 2;
+    entry.state = .up;
+    entry.markUp(reconnect_at);
+    try testing.expectEqual(@as(?u64, null), entry.silence_since_ns);
+    try testing.expectEqual(@as(?u64, reconnect_at), entry.last_seen_ns);
+    try testing.expect(!entry.silent);
+
+    // The old pending target is gone; only a fresh full window can mark it.
+    file.sweepLinkSilence(&f.frame, failure_at + window_ns);
+    try testing.expect(!entry.silent);
+    file.sweepLinkSilence(&f.frame, reconnect_at + window_ns - 1);
+    try testing.expect(!entry.silent);
+    file.sweepLinkSilence(&f.frame, reconnect_at + window_ns);
+    try testing.expect(entry.silent);
+}
+
+test "a never-established link is never a silence target" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: file.LinkFixture = undefined;
+    try f.init(dir);
+    defer f.deinit();
+
+    const entry = try f.entry();
+    entry.state = .greeting; // a cold dial still handshaking
+    const far_future = 100_000_000_000_000;
+
+    file.sweepLinkSilence(&f.frame, far_future);
+    try testing.expect(!entry.ever_up);
+    try testing.expectEqual(@as(?u64, null), entry.last_seen_ns);
+    try testing.expectEqual(@as(?u64, null), entry.silence_since_ns);
+    try testing.expect(!entry.silent);
+
+    entry.state = .none; // between dial retries
+    file.sweepLinkSilence(&f.frame, far_future);
+    try testing.expect(!entry.silent);
+}
+
+test "link silence sweep is independent per index link table" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: file.LinkFixture = undefined;
+    try f.initOnPortWithIndexes(dir, 7001, 2);
+    defer f.deinit();
+
+    const window_ns: u64 = @intCast(f.cfg.isolation_window_ms.value());
+    var frame0 = f.frame;
+    var frame1 = f.frame;
+    frame1.index_idx = 1;
+
+    const entry0 = try f.ctrl.link_tables[0].acquire(1, 0);
+    entry0.state = .up;
+    entry0.markUp(0);
+    const entry1 = try f.ctrl.link_tables[1].acquire(1, 1);
+    entry1.state = .up;
+    entry1.markUp(0);
+
+    const failure_at: u64 = 1_000_000;
+    file.killLinkAt(&frame0, entry0, "peer closed", failure_at);
+    entry1.refreshLiveness(failure_at); // index 1's link stays healthy
+
+    // Index 0 sees only its failed link; index 1's healthy link is untouched.
+    file.sweepLinkSilence(&frame0, failure_at + window_ns);
+    try testing.expect(entry0.silent);
+    try testing.expect(!entry1.silent);
+
+    // Even if index 1's link is stale, index 0's sweep never marks it.
+    entry1.last_seen_ns = 0;
+    file.sweepLinkSilence(&frame0, failure_at + window_ns);
+    try testing.expect(entry0.silent);
+    try testing.expect(!entry1.silent);
+
+    // The other index sweeps its own table only.
+    entry0.silent = false;
+    file.sweepLinkSilence(&frame1, failure_at + window_ns);
+    try testing.expect(entry1.silent);
+    try testing.expect(!entry0.silent);
+
+    // An entry in this table whose index_idx names another index is skipped.
+    entry0.index_idx = 1;
+    entry0.silent = false;
+    file.sweepLinkSilence(&frame0, failure_at + window_ns);
+    try testing.expect(!entry0.silent);
+}
+
+test "the 500 ms wheel tick sweeps link silence" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: file.LinkFixture = undefined;
+    try f.init(dir);
+    defer f.deinit();
+
+    const window_ns: u64 = @intCast(f.cfg.isolation_window_ms.value());
+    const entry = try f.entry();
+    entry.state = .up;
+
+    entry.markUp(zigring.monotonicNs());
+    file.onWheelTick(&f.frame);
+    try testing.expect(!entry.silent);
+
+    const stale_start = zigring.monotonicNs() -| (window_ns + 1);
+    entry.markUp(stale_start);
+    file.onWheelTick(&f.frame);
+    try testing.expect(entry.silent);
+}
+
+test "silence detection latency is bounded by one 500 ms wheel tick" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: file.LinkFixture = undefined;
+    try f.init(dir);
+    defer f.deinit();
+
+    const window_ns: u64 = @intCast(f.cfg.isolation_window_ms.value());
+    const tick_ns: u64 = 500 * std.time.ns_per_ms;
+    const entry = try f.entry();
+    entry.state = .up;
+    entry.markUp(1_000_000_000);
+
+    const failure_at: u64 = 7_123_456_789;
+    file.killLinkAt(&f.frame, entry, "keepalive not acknowledged", failure_at);
+    const threshold = failure_at + window_ns;
+    const first_tick = ((threshold + tick_ns - 1) / tick_ns) * tick_ns;
+    try testing.expect(first_tick >= threshold);
+
+    // The tick just before the threshold must not mark the link.
+    file.sweepLinkSilence(&f.frame, first_tick - tick_ns);
+    try testing.expect(!entry.silent);
+    // The first wheel tick at or after the threshold marks it, so detection
+    // latency is strictly less than one 500 ms tick past the window.
+    file.sweepLinkSilence(&f.frame, first_tick);
+    try testing.expect(entry.silent);
+    try testing.expect(first_tick - threshold < tick_ns);
+}
+
+test "the effective keepalive cadence is capped below half the isolation window" {
+    const testing = std.testing;
+    const window_ns: i64 = 2000 * std.time.ns_per_ms;
+    const configured_ns: i64 = 5 * std.time.ns_per_s;
+
+    // Defaults: 5s configured is capped at (2s - 1ns) / 2.
+    try testing.expectEqual(@as(i64, 999_999_999), file.effectiveKeepaliveNs(configured_ns, window_ns));
+
+    // A configured interval below the cap stays unchanged.
+    try testing.expectEqual(@as(i64, 250_000_000), file.effectiveKeepaliveNs(250_000_000, window_ns));
+    try testing.expectEqual(@as(i64, 999_999_998), file.effectiveKeepaliveNs(999_999_998, window_ns));
+
+    // Tiny windows floor the half and clamp to at least 1 ns.
+    try testing.expectEqual(@as(i64, 1), file.effectiveKeepaliveNs(configured_ns, 0));
+    try testing.expectEqual(@as(i64, 1), file.effectiveKeepaliveNs(configured_ns, 1));
+    try testing.expectEqual(@as(i64, 1), file.effectiveKeepaliveNs(configured_ns, 2));
+    try testing.expectEqual(@as(i64, 1), file.effectiveKeepaliveNs(configured_ns, 3));
+    try testing.expectEqual(@as(i64, 1), file.effectiveKeepaliveNs(configured_ns, 4));
+    try testing.expectEqual(@as(i64, 2), file.effectiveKeepaliveNs(configured_ns, 5));
+    try testing.expectEqual(@as(i64, 1), file.effectiveKeepaliveNs(1, 2000 * std.time.ns_per_ms));
+}
+
+test "armKeepalive keeps a configured interval below the cap" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: file.LinkFixture = undefined;
+    try f.init(dir);
+    defer f.deinit();
+
+    // 3s window caps at 1,499,999,999 ns; a 1s configured interval stays 1s.
+    f.cfg.isolation_window_ms = config.milliseconds(3000);
+    f.cfg.cluster.?.keepalive_interval = config.seconds(1);
+    const entry = try f.entry();
+    entry.state = .up;
+    entry.markUp(0);
+
+    file.armKeepalive(&f.frame, entry);
+    try testing.expectEqual(@as(i64, 1), entry.keepalive_spec.sec);
+    try testing.expectEqual(@as(i64, 0), entry.keepalive_spec.nsec);
+    file.cancelKeepalive(&f.frame, entry);
+}
+
+test "an idle healthy link never reaches silence under the capped keepalive" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: file.LinkFixture = undefined;
+    try f.init(dir);
+    defer f.deinit();
+
+    const window_ns: u64 = @intCast(f.cfg.isolation_window_ms.value());
+    const keepalive_ns: u64 = @intCast(file.effectiveKeepaliveNs(
+        f.cfg.cluster.?.keepalive_interval.value(),
+        f.cfg.isolation_window_ms.value(),
+    ));
+    try testing.expectEqual(@as(u64, 999_999_999), keepalive_ns);
+    try testing.expect(keepalive_ns * 2 < window_ns);
+
+    const entry = try f.entry();
+    entry.state = .up;
+    entry.markUp(0);
+
+    // Simulate the idle link's keepalive acknowledgements arriving at the
+    // effective cadence while the 500 ms wheel sweeps every tick for several
+    // windows.
+    const tick_ns: u64 = 500 * std.time.ns_per_ms;
+    const horizon = 6 * window_ns;
+    var now: u64 = 0;
+    var next_refresh: u64 = keepalive_ns;
+    while (now <= horizon) : (now += tick_ns) {
+        while (next_refresh <= now) : (next_refresh += keepalive_ns) {
+            entry.refreshLiveness(next_refresh);
+        }
+        file.sweepLinkSilence(&f.frame, now);
+        try testing.expect(!entry.silent);
+    }
+}
+
+test "a failed established link reaches silence at the configured window" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: file.LinkFixture = undefined;
+    try f.init(dir);
+    defer f.deinit();
+
+    const window_ns: u64 = @intCast(f.cfg.isolation_window_ms.value());
+    const entry = try f.entry();
+    entry.state = .up;
+    entry.markUp(0);
+
+    const failure_at: u64 = 7_000_000_000;
+    file.killLinkAt(&f.frame, entry, "keepalive not acknowledged", failure_at);
+    file.sweepLinkSilence(&f.frame, failure_at + window_ns - 1);
+    try testing.expect(!entry.silent);
+    file.sweepLinkSilence(&f.frame, failure_at + window_ns);
+    try testing.expect(entry.silent);
 }
 
 test "the drain closes every link and reaps the close completions" {
@@ -7302,4 +7831,1506 @@ test "a snapshot session without an owner is not scanned on a connection break" 
     try std.testing.expect(loaded.st.sessions.get(session_id) != null);
     try std.testing.expectEqual(@as(usize, 0), loaded.st.replay_queue.count());
     try std.testing.expectEqual(tail_before, cold.logs[0].status.tail);
+}
+
+const survivor_peers_0 = [_][]const u8{ "", "127.0.0.1", "127.0.0.1" };
+const survivor_peers_1 = [_][]const u8{ "127.0.0.1", "", "127.0.0.1" };
+const survivor_peers_2 = [_][]const u8{ "127.0.0.1", "127.0.0.1", "" };
+
+fn survivorPeers(own: u16) []const []const u8 {
+    return switch (own) {
+        0 => &survivor_peers_0,
+        1 => &survivor_peers_1,
+        else => &survivor_peers_2,
+    };
+}
+
+/// A three-host index fixture with the consensus driver wired, for the
+/// production silence-sweep and wheel-tick survivor paths.
+const SurvivorFixture = struct {
+    cfg: config.Config = undefined,
+    ctrl: resources.Controller = undefined,
+    consensus: resources.Controller.Consensus = undefined,
+    logger: *resources.LoggerStuff = undefined,
+    sets: [3]state.IndexState = undefined,
+    pointers: [3]*state.IndexState = undefined,
+    logic: consensus_driver.IndexLogic = undefined,
+    frame: file.Frame = undefined,
+    peer_fds: [3]posix.fd_t = .{ -1, -1, -1 },
+
+    fn init(self: *SurvivorFixture, dir: []const u8, own: u16, index_idx: u16, indexes: u16) !void {
+        self.cfg = try file.testConfig(dir, 3, 0, .{});
+        self.cfg.indexes = indexes;
+        self.cfg.host_index = own;
+        self.cfg.cluster = .{
+            .peer_port = 0,
+            .peers = survivorPeers(own),
+        };
+
+        try self.ctrl.init(std.testing.allocator, &self.cfg);
+        try self.ctrl.initRing(1, 1);
+        self.logger = try self.ctrl.getLogger(1);
+        for (&self.sets, 0..) |*st, idx| {
+            try self.ctrl.initIndexState(st);
+            self.pointers[idx] = st;
+        }
+        self.consensus = try self.ctrl.initConsensus(3, self.cfg.ring_ops_exponent);
+        self.logic = consensus_driver.IndexLogic.init(&self.ctrl, &self.consensus, &self.pointers, index_idx);
+        self.logic.lifecycle = consensus_driver.LifecycleEmitter.init(self.logger, 1, index_idx);
+        self.frame = file.testFrame(&self.ctrl, 1, self.logger, &self.sets);
+        self.frame.index_idx = index_idx;
+        self.frame.logs = self.consensus.logs;
+        self.frame.logic = &self.logic;
+        self.ctrl.setAccepting(index_idx, true);
+    }
+
+    fn deinit(self: *SurvivorFixture) void {
+        for (self.peer_fds) |fd| {
+            if (fd >= 0) _ = std.os.linux.close(fd);
+        }
+        self.logic.deinitIsolation();
+        self.ctrl.deinitConsensus(&self.consensus);
+        for (&self.sets) |*st| self.ctrl.deinitIndexState(st);
+        file.dropTestLogger(&self.ctrl, self.logger);
+        self.ctrl.rings[1].deinit();
+        self.ctrl.deinit();
+    }
+
+    fn table(self: *SurvivorFixture) *resources.LinkTable {
+        return &self.ctrl.link_tables[self.frame.index_idx];
+    }
+
+    /// Installs an established healthy link backed by a live socket pair so
+    /// a published record has a real destination.
+    fn attachHealthy(self: *SurvivorFixture, host: u8, up_at_ns: u64) !*cluster_transport.LinkEntry {
+        const fds = try socketPair();
+        self.peer_fds[host] = fds[1];
+        const entry = try self.table().acquire(host, self.frame.index_idx);
+        entry.fd = res_handle.adopt(fds[0]);
+        entry.state = .up;
+        entry.markUp(up_at_ns);
+        return entry;
+    }
+
+    /// Installs an established link that failed at `failure_at_ns` and has
+    /// not reached the silence threshold until `failure_at_ns + window`.
+    fn attachFailed(self: *SurvivorFixture, host: u8, failure_at_ns: u64) !*cluster_transport.LinkEntry {
+        const entry = try self.table().acquire(host, self.frame.index_idx);
+        entry.state = .up;
+        entry.markUp(0);
+        entry.markFailed(failure_at_ns);
+        entry.state = .none;
+        return entry;
+    }
+
+    /// Installs a link that has never reached `.up` (a cold-start dial).
+    fn attachNeverUp(self: *SurvivorFixture, host: u8) !*cluster_transport.LinkEntry {
+        const entry = try self.table().acquire(host, self.frame.index_idx);
+        entry.state = .greeting;
+        return entry;
+    }
+
+    fn place(
+        self: *SurvivorFixture,
+        host: u8,
+        op: consensus_driver.LogOp,
+        slice: u128,
+        status: state.OpStatus,
+    ) !void {
+        const log = &self.logic.logs[host];
+        const pushed = log.pushSlot(0);
+        pushed.slot.status = status;
+        if (status != .none) log.noteDecided(pushed.pos);
+
+        const entry = log.entry(pushed.pos);
+        const buffer = try self.ctrl.allocOpBuffer(&self.consensus);
+        var w = binary.Writer.init(buffer);
+        try consensus_driver.encodeLogBody(&w, op, null);
+        entry.* = .{ .slice = slice, .body = buffer[0..w.pos], .kind = consensus_driver.tagOf(op) };
+    }
+
+    fn apply(self: *SurvivorFixture, host: u8, op: consensus_driver.LogOp, slice: u128) !void {
+        try self.place(host, op, slice, .committed);
+        try self.place(host, .nop, slice + 1, .committed);
+        _ = try self.logic.onBatchEnd(host);
+    }
+
+    fn pumpSends(self: *SurvivorFixture) !void {
+        const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+        for (self.table().entries) |maybe| {
+            const entry = maybe orelse continue;
+            if (entry.state != .up) continue;
+            if (!file.pumpSends(&self.frame, entry, deadline)) return error.SendTimeout;
+        }
+    }
+};
+
+fn isolateRecordOf(entry: *const state.OpEntry) !consensus_driver.Isolate {
+    var r = binary.Reader.init(entry.body);
+    const decoded = try consensus_driver.decodeLogBody(&r, &.{});
+    return switch (decoded.op) {
+        .isolate => |record| record,
+        else => error.ExpectedIsolate,
+    };
+}
+
+test "silence sweep writes one isolate from the lowest survivor with quorum" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var f: SurvivorFixture = undefined;
+    try f.init(dir, 0, 0, 1);
+    defer f.deinit();
+
+    const window_ns: u64 = @intCast(f.cfg.isolation_window_ms.value());
+    const now: u64 = 10_000_000_000;
+    const healthy = try f.attachHealthy(1, now);
+    _ = try f.attachFailed(2, now - window_ns);
+
+    file.sweepLinkSilence(&f.frame, now);
+
+    try std.testing.expectEqual(cluster_transport.LinkState.up, healthy.state);
+    try std.testing.expectEqual(@as(u64, 2), f.logic.logs[0].status.tail);
+    const entry = f.logic.logs[0].entry(1);
+    try std.testing.expectEqual(state.LogOpTag.isolate, entry.kind);
+    const record = try isolateRecordOf(entry);
+    try std.testing.expectEqual(@as(u8, 2), record.host_id);
+    try std.testing.expectEqual(@as(u128, 0), record.lost_host_state_id);
+
+    try std.testing.expectEqual(@as(usize, 1), f.logic.isolation.targets.items.len);
+    const target = f.logic.isolation.targets.items[0];
+    try std.testing.expectEqual(@as(u8, 2), target.lost_host);
+    try std.testing.expectEqual(consensus_driver.SurvivorRole.initiator, target.role);
+    try std.testing.expectEqual(@as(?u8, 0), target.elected_host);
+    try std.testing.expectEqual(@as(?u128, 0), target.cutoff);
+    try std.testing.expectEqual(@as(?u64, 1), target.isolate_position);
+
+    // The next sweep sees the in-flight isolate and authors no duplicate.
+    file.sweepLinkSilence(&f.frame, now + 1);
+    try std.testing.expectEqual(@as(u64, 2), f.logic.logs[0].status.tail);
+    try f.pumpSends();
+}
+
+test "a higher survivor observes the elected initiator without authoring" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var f: SurvivorFixture = undefined;
+    try f.init(dir, 1, 0, 1);
+    defer f.deinit();
+
+    const window_ns: u64 = @intCast(f.cfg.isolation_window_ms.value());
+    const now: u64 = 10_000_000_000;
+    _ = try f.attachHealthy(0, now);
+    _ = try f.attachFailed(2, now - window_ns);
+
+    file.sweepLinkSilence(&f.frame, now);
+
+    try std.testing.expectEqual(@as(u64, 1), f.logic.logs[1].status.tail);
+    try std.testing.expectEqual(@as(usize, 1), f.logic.isolation.targets.items.len);
+    const target = f.logic.isolation.targets.items[0];
+    try std.testing.expectEqual(@as(u8, 2), target.lost_host);
+    try std.testing.expectEqual(consensus_driver.SurvivorRole.observer, target.role);
+    try std.testing.expectEqual(@as(?u8, 0), target.elected_host);
+    try std.testing.expectEqual(@as(?u64, null), target.isolate_position);
+}
+
+test "silence sweep requires quorum before writing an isolate" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var f: SurvivorFixture = undefined;
+    try f.init(dir, 0, 0, 1);
+    defer f.deinit();
+
+    const window_ns: u64 = @intCast(f.cfg.isolation_window_ms.value());
+    const now: u64 = 10_000_000_000;
+    _ = try f.attachFailed(1, now - window_ns);
+    _ = try f.attachFailed(2, now - window_ns);
+
+    file.sweepLinkSilence(&f.frame, now);
+
+    try std.testing.expectEqual(@as(u64, 1), f.logic.logs[0].status.tail);
+    try std.testing.expectEqual(@as(usize, 2), f.logic.isolation.targets.items.len);
+    for (f.logic.isolation.targets.items) |target| {
+        try std.testing.expectEqual(consensus_driver.SurvivorRole.observer, target.role);
+        try std.testing.expectEqual(@as(?u8, null), target.elected_host);
+        try std.testing.expectEqual(@as(?u64, null), target.isolate_position);
+    }
+}
+
+test "a never-established link is never a sweep target" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var f: SurvivorFixture = undefined;
+    try f.init(dir, 0, 0, 1);
+    defer f.deinit();
+
+    const window_ns: u64 = @intCast(f.cfg.isolation_window_ms.value());
+    const now: u64 = 10_000_000_000;
+    const sweep_now = now + window_ns * 4;
+    const cold = try f.attachNeverUp(1);
+    _ = try f.attachHealthy(2, sweep_now);
+
+    file.sweepLinkSilence(&f.frame, sweep_now);
+
+    try std.testing.expect(!cold.ever_up);
+    try std.testing.expect(!cold.silent);
+    try std.testing.expectEqual(@as(usize, 0), f.logic.isolation.targets.items.len);
+    try std.testing.expectEqual(@as(u64, 1), f.logic.logs[0].status.tail);
+}
+
+test "a reconnect before proposal cancels the pending target" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var f: SurvivorFixture = undefined;
+    try f.init(dir, 0, 0, 1);
+    defer f.deinit();
+
+    const window_ns: u64 = @intCast(f.cfg.isolation_window_ms.value());
+    const now: u64 = 10_000_000_000;
+    _ = try f.attachNeverUp(1); // no quorum while peer 2 is silent
+    const failed = try f.attachFailed(2, now - window_ns);
+
+    file.sweepLinkSilence(&f.frame, now);
+    try std.testing.expect(failed.silent);
+    try std.testing.expectEqual(@as(usize, 1), f.logic.isolation.targets.items.len);
+    try std.testing.expectEqual(@as(u64, 1), f.logic.logs[0].status.tail);
+
+    failed.state = .up;
+    failed.markUp(now + 1);
+    file.sweepLinkSilence(&f.frame, now + 2);
+
+    try std.testing.expect(!failed.silent);
+    try std.testing.expectEqual(@as(usize, 0), f.logic.isolation.targets.items.len);
+    try std.testing.expectEqual(@as(u64, 1), f.logic.logs[0].status.tail);
+}
+
+test "independent indices make independent sweep decisions" {
+    var tmp0 = std.testing.tmpDir(.{});
+    defer tmp0.cleanup();
+    const dir0 = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp0.sub_path[0..]});
+    defer std.testing.allocator.free(dir0);
+    var tmp1 = std.testing.tmpDir(.{});
+    defer tmp1.cleanup();
+    const dir1 = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp1.sub_path[0..]});
+    defer std.testing.allocator.free(dir1);
+
+    var first: SurvivorFixture = undefined;
+    try first.init(dir0, 0, 0, 2);
+    defer first.deinit();
+    var second: SurvivorFixture = undefined;
+    try second.init(dir1, 0, 1, 2);
+    defer second.deinit();
+
+    const window_ns: u64 = @intCast(first.cfg.isolation_window_ms.value());
+    const now: u64 = 10_000_000_000;
+    _ = try first.attachHealthy(1, now);
+    _ = try first.attachFailed(2, now - window_ns);
+    _ = try second.attachFailed(1, now - window_ns);
+    _ = try second.attachHealthy(2, now);
+
+    file.sweepLinkSilence(&first.frame, now);
+    file.sweepLinkSilence(&second.frame, now);
+
+    try std.testing.expectEqual(@as(u64, 2), first.logic.logs[0].status.tail);
+    try std.testing.expectEqual(@as(u64, 2), second.logic.logs[0].status.tail);
+    const first_record = try isolateRecordOf(first.logic.logs[0].entry(1));
+    const second_record = try isolateRecordOf(second.logic.logs[0].entry(1));
+    try std.testing.expectEqual(@as(u8, 2), first_record.host_id);
+    try std.testing.expectEqual(@as(u8, 1), second_record.host_id);
+    try std.testing.expectEqual(@as(u8, 2), first.logic.isolation.targets.items[0].lost_host);
+    try std.testing.expectEqual(@as(u8, 1), second.logic.isolation.targets.items[0].lost_host);
+    try first.pumpSends();
+    try second.pumpSends();
+}
+
+test "silence sweep holds off on a log gap until catch-up fills it" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var f: SurvivorFixture = undefined;
+    try f.init(dir, 0, 0, 1);
+    defer f.deinit();
+
+    const window_ns: u64 = @intCast(f.cfg.isolation_window_ms.value());
+    const now: u64 = 10_000_000_000;
+    _ = try f.attachHealthy(1, now);
+    _ = try f.attachFailed(2, now - window_ns);
+
+    // A record was seen past the local tail of host 2's log replica: the
+    // cutoff cannot be proposed until the missing position is applied.
+    f.logic.logs[2].noteSeen(1);
+    file.sweepLinkSilence(&f.frame, now);
+
+    try std.testing.expectEqual(@as(u64, 1), f.logic.logs[0].status.tail);
+    try std.testing.expectEqual(@as(usize, 1), f.logic.isolation.targets.items.len);
+    const pending = f.logic.isolation.targets.items[0];
+    try std.testing.expectEqual(consensus_driver.SurvivorRole.initiator, pending.role);
+    try std.testing.expectEqual(@as(?u128, null), pending.cutoff);
+    try std.testing.expectEqual(@as(?u64, null), pending.isolate_position);
+
+    // Catch-up fills and applies position 1; the target now proposes slice 1.
+    try f.apply(2, .{ .create = .{ .compensator = "marker", .payload = "x" } }, 1);
+    try std.testing.expectEqual(@as(u128, 1), f.sets[2].state);
+    try std.testing.expect(f.logic.replicaReadyForIsolation(2));
+
+    file.sweepLinkSilence(&f.frame, now + 1);
+    try std.testing.expectEqual(@as(u64, 2), f.logic.logs[0].status.tail);
+    const record = try isolateRecordOf(f.logic.logs[0].entry(1));
+    try std.testing.expectEqual(@as(u8, 2), record.host_id);
+    try std.testing.expectEqual(@as(u128, 1), record.lost_host_state_id);
+    try f.pumpSends();
+}
+
+test "the wheel tick drives survivor selection on its own clock" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var f: SurvivorFixture = undefined;
+    try f.init(dir, 0, 0, 1);
+    defer f.deinit();
+
+    const window_ns: u64 = @intCast(f.cfg.isolation_window_ms.value());
+    const now = zigring.monotonicNs();
+    _ = try f.attachHealthy(1, now);
+    _ = try f.attachFailed(2, now -| window_ns);
+
+    file.onWheelTick(&f.frame);
+
+    try std.testing.expectEqual(@as(u64, 2), f.logic.logs[0].status.tail);
+    const record = try isolateRecordOf(f.logic.logs[0].entry(1));
+    try std.testing.expectEqual(@as(u8, 2), record.host_id);
+    try f.pumpSends();
+}
+
+fn seedSurvivorDirect(f: *SurvivorFixture, host: u8, count: u32) !void {
+    var i: u32 = 0;
+    while (i < count) : (i += 1) {
+        f.sets[host].state += 1;
+        _ = try f.ctrl.applyIndexOp(&f.sets[host], .{
+            .create = .{ .compensator = "marker", .payload = "x" },
+        });
+    }
+}
+
+fn survivorChainOpOf(entry: *const state.OpEntry) !consensus_driver.LogOp {
+    var r = binary.Reader.init(entry.body);
+    const decoded = try consensus_driver.decodeLogBody(&r, &.{});
+    return decoded.op;
+}
+
+/// Completes the chain record most recently committed on this thread's own
+/// log through the same decision/apply/wake path production uses.
+fn completeSurvivorChainPlan(f: *SurvivorFixture) !void {
+    const log = &f.logic.logs[0];
+    if (log.status.tail <= log.status.head) return error.NoChainPlan;
+    const pos = log.status.tail - 1;
+    const slice = log.entry(pos).slice;
+    if (log.statusAt(pos).status == .none) {
+        f.logic.onDecision(0, 1, .{
+            .state_id = slice,
+            .decision = .confirmed,
+        });
+    }
+    const nop = try f.logic.onMutation(0, .nop);
+    f.logic.commitMutation(nop.slice(), 0, 0);
+    file.finishBatch(&f.frame, 0);
+    try f.pumpSends();
+}
+
+test "index chain tick drives an applied isolation through capture_finish" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var f: SurvivorFixture = undefined;
+    try f.init(dir, 0, 0, 1);
+    defer f.deinit();
+
+    try f.apply(1, .{ .create = .{ .compensator = "marker", .payload = "a" } }, 1);
+    try f.apply(1, .{ .create = .{ .compensator = "marker", .payload = "b" } }, 3);
+    try f.apply(1, .{ .create = .{ .compensator = "marker", .payload = "c" } }, 5);
+    try f.apply(1, .{ .repeat = .{ .session_id = 5, .retry_time = 0x33, .attempted = false } }, 7);
+    try std.testing.expectEqual(@as(u32, 2), f.sets[1].order.len());
+    try std.testing.expectEqual(@as(usize, 1), f.sets[1].replay_queue.count());
+    try f.apply(0, .{ .isolate = .{ .host_id = 1, .lost_host_state_id = 7 } }, 1);
+    try std.testing.expect(f.logic.chainOf(1, 0) != null);
+    f.logic.carrier = .{};
+    _ = try f.attachHealthy(2, zigring.monotonicNs());
+
+    const now: u64 = 1_000_000_000;
+    const delay_ns: u64 = @intCast(f.cfg.compensation_delay.value());
+
+    var tail_before = f.logic.logs[0].status.tail;
+    file.chainTickAt(&f.frame, now);
+    try std.testing.expectEqual(tail_before + 1, f.logic.logs[0].status.tail);
+    const op1 = try survivorChainOpOf(f.logic.logs[0].entry(tail_before));
+    switch (op1) {
+        .capture => |capture| {
+            try std.testing.expectEqual(@as(u8, 1), capture.lost_host_id);
+            try std.testing.expectEqual(@as(u8, 0), capture.host_id);
+            try std.testing.expectEqual(@as(u128, 1), capture.host_state_id);
+            try std.testing.expectEqual(@as(u32, 2), capture.n);
+            try std.testing.expectEqual(now +% delay_ns, capture.retry_time);
+        },
+        else => return error.ExpectedCapture,
+    }
+    try completeSurvivorChainPlan(&f);
+    try std.testing.expect(f.frame.wheel_due);
+
+    tail_before = f.logic.logs[0].status.tail;
+    file.chainTickAt(&f.frame, now + 500);
+    try std.testing.expectEqual(tail_before + 1, f.logic.logs[0].status.tail);
+    const op2 = try survivorChainOpOf(f.logic.logs[0].entry(tail_before));
+    switch (op2) {
+        .capture_compensate => |capture| {
+            try std.testing.expectEqual(@as(u8, 1), capture.lost_host_id);
+            try std.testing.expectEqual(@as(u8, 0), capture.host_id);
+            try std.testing.expectEqual(@as(u128, 3), capture.host_state_id);
+            try std.testing.expectEqual(@as(u32, 1), capture.n);
+        },
+        else => return error.ExpectedCaptureCompensate,
+    }
+    try completeSurvivorChainPlan(&f);
+
+    tail_before = f.logic.logs[0].status.tail;
+    file.chainTickAt(&f.frame, now + 1000);
+    try std.testing.expectEqual(tail_before + 1, f.logic.logs[0].status.tail);
+    const op3 = try survivorChainOpOf(f.logic.logs[0].entry(tail_before));
+    const last_before_finish = f.logic.chainOf(1, 0).?.last_state;
+    switch (op3) {
+        .capture_finish => |finish| {
+            try std.testing.expectEqual(@as(u8, 1), finish.lost_host_id);
+            // The finish points at the prior applied command slice.
+            try std.testing.expectEqual(last_before_finish, finish.host_state_id);
+        },
+        else => return error.ExpectedCaptureFinish,
+    }
+    try completeSurvivorChainPlan(&f);
+
+    const chain = f.logic.chainOf(1, 0).?;
+    try std.testing.expect(chain.finished);
+    try std.testing.expectEqual(@as(u32, 3), chain.position);
+    try std.testing.expectEqual(@as(usize, 3), f.sets[0].replay_queue.count());
+    try std.testing.expectEqual(@as(usize, 0), f.sets[1].replay_queue.count());
+    try std.testing.expectEqual(@as(u32, 0), f.sets[1].order.len());
+}
+
+test "index chain scheduling plans one record per pass round-robin across two lost hosts" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var f: SurvivorFixture = undefined;
+    try f.init(dir, 0, 0, 1);
+    defer f.deinit();
+
+    try seedSurvivorDirect(&f, 1, 1);
+    try seedSurvivorDirect(&f, 2, 1);
+    try f.apply(0, .{ .isolate = .{ .host_id = 1, .lost_host_state_id = 1 } }, 1);
+    try f.apply(0, .{ .isolate = .{ .host_id = 2, .lost_host_state_id = 1 } }, 3);
+    try std.testing.expect(f.logic.chainOf(1, 0) != null);
+    try std.testing.expect(f.logic.chainOf(2, 0) != null);
+    f.logic.carrier = .{};
+    _ = try f.attachHealthy(2, zigring.monotonicNs());
+
+    const tail0 = f.logic.logs[0].status.tail;
+    file.chainTickAt(&f.frame, 100);
+    try std.testing.expectEqual(tail0 + 1, f.logic.logs[0].status.tail);
+    const op1 = try survivorChainOpOf(f.logic.logs[0].entry(tail0));
+    const lost1 = switch (op1) {
+        .capture => |record| record.lost_host_id,
+        else => return error.ExpectedCapture,
+    };
+    try std.testing.expect(lost1 == 1 or lost1 == 2);
+
+    file.chainTickAt(&f.frame, 200);
+    try std.testing.expectEqual(tail0 + 2, f.logic.logs[0].status.tail);
+    const op2 = try survivorChainOpOf(f.logic.logs[0].entry(tail0 + 1));
+    const lost2 = switch (op2) {
+        .capture => |record| record.lost_host_id,
+        else => return error.ExpectedCapture,
+    };
+    try std.testing.expect(lost2 != lost1);
+    try std.testing.expect(lost2 == 1 or lost2 == 2);
+
+    // Both chains have an in-flight command: no third record is authored.
+    file.chainTickAt(&f.frame, 300);
+    try std.testing.expectEqual(tail0 + 2, f.logic.logs[0].status.tail);
+    try f.pumpSends();
+}
+
+test "index chain continues to finish after the isolated host reconnects" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var f: SurvivorFixture = undefined;
+    try f.init(dir, 0, 0, 1);
+    defer f.deinit();
+
+    try seedSurvivorDirect(&f, 1, 1);
+    try f.apply(0, .{ .isolate = .{ .host_id = 1, .lost_host_state_id = 1 } }, 1);
+    f.logic.carrier = .{};
+    const now: u64 = 10_000_000_000;
+    const window_ns: u64 = @intCast(f.cfg.isolation_window_ms.value());
+    _ = try f.attachHealthy(2, now);
+    const reconnected = try f.attachFailed(1, now - window_ns);
+    reconnected.state = .up;
+    reconnected.markUp(now + 1);
+    file.sweepLinkSilence(&f.frame, now + 2);
+    try std.testing.expect(!reconnected.silent);
+
+    file.chainTickAt(&f.frame, 100);
+    const op1 = try survivorChainOpOf(f.logic.logs[0].entry(f.logic.logs[0].status.tail - 1));
+    try std.testing.expect(op1 == .capture);
+    try completeSurvivorChainPlan(&f);
+
+    file.chainTickAt(&f.frame, 200);
+    const op2 = try survivorChainOpOf(f.logic.logs[0].entry(f.logic.logs[0].status.tail - 1));
+    try std.testing.expect(op2 == .capture_finish);
+    try completeSurvivorChainPlan(&f);
+    try std.testing.expect(f.logic.chainOf(1, 0).?.finished);
+}
+
+test "full chain captures active and queued sessions across a returning host race" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var f: SurvivorFixture = undefined;
+    try f.init(dir, 0, 0, 1);
+    defer f.deinit();
+
+    // Three active sessions, then one moves to the replay queue: two remain
+    // active and one is queued with its own absolute due time.
+    try f.apply(1, .{ .create = .{ .compensator = "marker", .payload = "a" } }, 1);
+    try f.apply(1, .{ .create = .{ .compensator = "marker", .payload = "b" } }, 3);
+    try f.apply(1, .{ .create = .{ .compensator = "marker", .payload = "c" } }, 5);
+    try f.apply(1, .{ .repeat = .{ .session_id = 5, .retry_time = 0x33, .attempted = false } }, 7);
+    try std.testing.expectEqual(@as(u32, 2), f.sets[1].order.len());
+    try std.testing.expectEqual(@as(usize, 1), f.sets[1].replay_queue.count());
+    try f.apply(0, .{ .isolate = .{ .host_id = 1, .lost_host_state_id = 7 } }, 1);
+    f.logic.carrier = .{};
+
+    const now: u64 = 10_000_000_000;
+    const window_ns: u64 = @intCast(f.cfg.isolation_window_ms.value());
+    _ = try f.attachHealthy(2, now);
+    const returning = try f.attachFailed(1, now - window_ns);
+    // The isolated host reconnects after the isolation applied and before
+    // the first chain command: the chain must continue and the returning
+    // link is healthy, not a new pending target.
+    returning.state = .up;
+    returning.markUp(now + 1);
+    file.sweepLinkSilence(&f.frame, now + 2);
+    try std.testing.expect(!returning.silent);
+
+    file.chainTickAt(&f.frame, 100);
+    const op1 = try survivorChainOpOf(f.logic.logs[0].entry(f.logic.logs[0].status.tail - 1));
+    switch (op1) {
+        .capture => |capture| {
+            try std.testing.expectEqual(@as(u8, 1), capture.lost_host_id);
+            try std.testing.expectEqual(@as(u32, 2), capture.n);
+        },
+        else => return error.ExpectedCapture,
+    }
+    try completeSurvivorChainPlan(&f);
+
+    file.chainTickAt(&f.frame, 200);
+    const op2 = try survivorChainOpOf(f.logic.logs[0].entry(f.logic.logs[0].status.tail - 1));
+    switch (op2) {
+        .capture_compensate => |capture| {
+            try std.testing.expectEqual(@as(u8, 1), capture.lost_host_id);
+            try std.testing.expectEqual(@as(u32, 1), capture.n);
+        },
+        else => return error.ExpectedCaptureCompensate,
+    }
+    try completeSurvivorChainPlan(&f);
+
+    file.chainTickAt(&f.frame, 300);
+    const op3 = try survivorChainOpOf(f.logic.logs[0].entry(f.logic.logs[0].status.tail - 1));
+    try std.testing.expect(op3 == .capture_finish);
+    try completeSurvivorChainPlan(&f);
+
+    const chain = f.logic.chainOf(1, 0).?;
+    try std.testing.expect(chain.finished);
+    try std.testing.expectEqual(@as(u32, 3), chain.position);
+    try std.testing.expectEqual(@as(u32, 0), f.sets[1].order.len());
+    try std.testing.expectEqual(@as(usize, 0), f.sets[1].replay_queue.count());
+    // Two captured active sessions plus the queued replay entry land in the
+    // capturer's queue; the queued entry keeps its original absolute due time
+    // and sorts ahead of the later-captured sessions.
+    try std.testing.expectEqual(@as(usize, 3), f.sets[0].replay_queue.count());
+    try std.testing.expectEqual(@as(?u64, 0x33), try f.sets[0].replay_queue.peekRetryTime());
+    try f.pumpSends();
+}
+
+test "index rejected isolation creates no chain and authors no capture" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var f: SurvivorFixture = undefined;
+    try f.init(dir, 0, 0, 1);
+    defer f.deinit();
+
+    try seedSurvivorDirect(&f, 1, 1);
+    try f.place(0, .{ .isolate = .{ .host_id = 1, .lost_host_state_id = 1 } }, 1, .rejected);
+    try f.place(0, .nop, 2, .committed);
+    try f.logic.applyBatch(0);
+    try std.testing.expect(f.logic.chainOf(1, 0) == null);
+
+    const tail_before = f.logic.logs[0].status.tail;
+    file.chainTickAt(&f.frame, 100);
+    try std.testing.expectEqual(tail_before, f.logic.logs[0].status.tail);
+    try std.testing.expectEqual(@as(u32, 1), f.sets[1].order.len());
+    try std.testing.expectEqual(@as(usize, 0), f.sets[0].replay_queue.count());
+}
+
+test "wheel due and wheel tick drive chain planning through the production loop" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var f: SurvivorFixture = undefined;
+    try f.init(dir, 0, 0, 1);
+    defer f.deinit();
+
+    try seedSurvivorDirect(&f, 1, 1);
+    try f.apply(0, .{ .isolate = .{ .host_id = 1, .lost_host_state_id = 1 } }, 1);
+    f.logic.carrier = .{};
+    _ = try f.attachHealthy(2, zigring.monotonicNs());
+
+    const delay_ns: u64 = @intCast(f.cfg.compensation_delay.value());
+    const before = resources.nowRealtimeNs();
+    const tail_before = f.logic.logs[0].status.tail;
+    file.onWheelDue(&f.frame);
+    const after = resources.nowRealtimeNs();
+    try std.testing.expectEqual(tail_before + 1, f.logic.logs[0].status.tail);
+    const op1 = try survivorChainOpOf(f.logic.logs[0].entry(tail_before));
+    switch (op1) {
+        .capture => |capture| {
+            try std.testing.expect(capture.retry_time >= before +% delay_ns);
+            try std.testing.expect(capture.retry_time <= after +% delay_ns);
+        },
+        else => return error.ExpectedCapture,
+    }
+    try completeSurvivorChainPlan(&f);
+    try std.testing.expect(f.frame.wheel_due);
+
+    const tail_next = f.logic.logs[0].status.tail;
+    file.onWheelTick(&f.frame);
+    try std.testing.expectEqual(tail_next + 1, f.logic.logs[0].status.tail);
+    const op2 = try survivorChainOpOf(f.logic.logs[0].entry(tail_next));
+    try std.testing.expect(op2 == .capture_finish);
+    try f.pumpSends();
+}
+
+const wide_survivor_hosts: u8 = 5;
+const wide_survivor_peer_sets = [_][5][]const u8{
+    .{ "", "127.0.0.1", "127.0.0.1", "127.0.0.1", "127.0.0.1" },
+    .{ "127.0.0.1", "", "127.0.0.1", "127.0.0.1", "127.0.0.1" },
+    .{ "127.0.0.1", "127.0.0.1", "", "127.0.0.1", "127.0.0.1" },
+    .{ "127.0.0.1", "127.0.0.1", "127.0.0.1", "", "127.0.0.1" },
+    .{ "127.0.0.1", "127.0.0.1", "127.0.0.1", "127.0.0.1", "" },
+};
+
+fn wideSurvivorPeers(own: u16) []const []const u8 {
+    return &wide_survivor_peer_sets[own % wide_survivor_hosts];
+}
+
+/// Five-host survivor fixture for production-loop adoption and multi-target
+/// scheduling: quorum changes from 2 to 3 and the group can lose both the
+/// silent target and the failed initiator while keeping a quorum.
+const WideSurvivorFixture = struct {
+    cfg: config.Config = undefined,
+    ctrl: resources.Controller = undefined,
+    consensus: resources.Controller.Consensus = undefined,
+    logger: *resources.LoggerStuff = undefined,
+    sets: [wide_survivor_hosts]state.IndexState = undefined,
+    pointers: [wide_survivor_hosts]*state.IndexState = undefined,
+    logic: consensus_driver.IndexLogic = undefined,
+    frame: file.Frame = undefined,
+    peer_fds: [wide_survivor_hosts]posix.fd_t = @splat(-1),
+
+    fn init(self: *WideSurvivorFixture, dir: []const u8, own: u16, index_idx: u16, indexes: u16) !void {
+        self.cfg = try file.testConfig(dir, wide_survivor_hosts, 0, .{});
+        self.cfg.indexes = indexes;
+        self.cfg.host_index = own;
+        self.cfg.cluster = .{
+            .peer_port = 0,
+            .peers = wideSurvivorPeers(own),
+        };
+
+        try self.ctrl.init(std.testing.allocator, &self.cfg);
+        try self.ctrl.initRing(1, 1);
+        self.logger = try self.ctrl.getLogger(1);
+        for (&self.sets, 0..) |*st, idx| {
+            try self.ctrl.initIndexState(st);
+            self.pointers[idx] = st;
+        }
+        self.consensus = try self.ctrl.initConsensus(wide_survivor_hosts, self.cfg.ring_ops_exponent);
+        self.logic = consensus_driver.IndexLogic.init(&self.ctrl, &self.consensus, &self.pointers, index_idx);
+        self.logic.lifecycle = consensus_driver.LifecycleEmitter.init(self.logger, 1, index_idx);
+        self.frame = file.testFrame(&self.ctrl, 1, self.logger, self.sets[0..]);
+        self.frame.index_idx = index_idx;
+        self.frame.logs = self.consensus.logs;
+        self.frame.logic = &self.logic;
+        self.ctrl.setAccepting(index_idx, true);
+    }
+
+    fn deinit(self: *WideSurvivorFixture) void {
+        for (self.peer_fds) |fd| {
+            if (fd >= 0) _ = std.os.linux.close(fd);
+        }
+        self.logic.deinitIsolation();
+        self.ctrl.deinitConsensus(&self.consensus);
+        for (&self.sets) |*st| self.ctrl.deinitIndexState(st);
+        file.dropTestLogger(&self.ctrl, self.logger);
+        self.ctrl.rings[1].deinit();
+        self.ctrl.deinit();
+    }
+
+    fn table(self: *WideSurvivorFixture) *resources.LinkTable {
+        return &self.ctrl.link_tables[self.frame.index_idx];
+    }
+
+    fn attachHealthy(self: *WideSurvivorFixture, host: u8, up_at_ns: u64) !*cluster_transport.LinkEntry {
+        const fds = try socketPair();
+        self.peer_fds[host] = fds[1];
+        const entry = try self.table().acquire(host, self.frame.index_idx);
+        entry.fd = res_handle.adopt(fds[0]);
+        entry.state = .up;
+        entry.markUp(up_at_ns);
+        return entry;
+    }
+
+    fn attachFailed(self: *WideSurvivorFixture, host: u8, failure_at_ns: u64) !*cluster_transport.LinkEntry {
+        const entry = try self.table().acquire(host, self.frame.index_idx);
+        entry.state = .up;
+        entry.markUp(0);
+        entry.markFailed(failure_at_ns);
+        entry.state = .none;
+        return entry;
+    }
+
+    fn place(
+        self: *WideSurvivorFixture,
+        host: u8,
+        op: consensus_driver.LogOp,
+        slice: u128,
+        status: state.OpStatus,
+    ) !void {
+        const log = &self.logic.logs[host];
+        const pushed = log.pushSlot(0);
+        pushed.slot.status = status;
+        if (status != .none) log.noteDecided(pushed.pos);
+
+        const entry = log.entry(pushed.pos);
+        const buffer = try self.ctrl.allocOpBuffer(&self.consensus);
+        var w = binary.Writer.init(buffer);
+        try consensus_driver.encodeLogBody(&w, op, null);
+        entry.* = .{ .slice = slice, .body = buffer[0..w.pos], .kind = consensus_driver.tagOf(op) };
+    }
+
+    fn apply(self: *WideSurvivorFixture, host: u8, op: consensus_driver.LogOp, slice: u128) !void {
+        try self.place(host, op, slice, .committed);
+        try self.place(host, .nop, slice + 1, .committed);
+        _ = try self.logic.onBatchEnd(host);
+    }
+
+    fn pumpSends(self: *WideSurvivorFixture) !void {
+        const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+        for (self.table().entries) |maybe| {
+            const entry = maybe orelse continue;
+            if (entry.state != .up) continue;
+            if (!file.pumpSends(&self.frame, entry, deadline)) return error.SendTimeout;
+        }
+    }
+};
+
+fn coverWideStatus(f: *WideSurvivorFixture, host: u8) void {
+    const log = &f.logic.logs[host];
+    if (log.applied_head <= log.status.head) return;
+    const count_u64 = log.applied_head - log.status.head;
+    if (count_u64 == 0 or count_u64 > log.status.len()) return;
+    log.cover(@intCast(count_u64));
+}
+
+/// Completes the most recently committed plan on `f`'s own log through the
+/// production decision, apply and wake path.
+fn completeWideOwnPlan(f: *WideSurvivorFixture) !void {
+    const own: u8 = @intCast(f.cfg.host_index);
+    const log = &f.logic.logs[own];
+    if (log.status.tail <= log.status.head) return error.NoChainPlan;
+    const pos = log.status.tail - 1;
+    const slice = log.entry(pos).slice;
+    if (log.statusAt(pos).status == .none) {
+        var voter: u8 = 0;
+        while (voter < wide_survivor_hosts) : (voter += 1) {
+            if (voter == own) continue;
+            f.logic.onDecision(own, voter, .{
+                .state_id = slice,
+                .decision = .confirmed,
+            });
+            if (log.statusAt(pos).status == .committed) break;
+        }
+    }
+    const nop = try f.logic.onMutation(own, .nop);
+    f.logic.commitMutation(nop.slice(), 0, 0);
+    file.finishBatch(&f.frame, own);
+    coverWideStatus(f, own);
+    f.logic.carrier = .{};
+    try f.pumpSends();
+}
+
+fn applyWidePlan(f: *WideSurvivorFixture, seq: *const consensus_driver.PlanSeq) !void {
+    const plan = seq.items[seq.len - 1];
+    f.logic.commitMutation(seq.slice(), 2, 0);
+    var voter: u8 = 0;
+    while (voter < wide_survivor_hosts) : (voter += 1) {
+        if (voter == plan.host) continue;
+        f.logic.onDecision(plan.host, voter, .{
+            .state_id = plan.slice,
+            .decision = .confirmed,
+        });
+        if (f.logic.logs[plan.host].statusAt(plan.position).status == .committed) break;
+    }
+    const nop = try f.logic.onMutation(plan.host, .nop);
+    f.logic.commitMutation(nop.slice(), 0, 0);
+    try f.logic.applyBatch(plan.host);
+    coverWideStatus(f, plan.host);
+    f.logic.carrier = .{};
+}
+
+test "index rejected isolation re-proposes while the peer stays silent" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var f: SurvivorFixture = undefined;
+    try f.init(dir, 0, 0, 1);
+    defer f.deinit();
+
+    const window_ns: u64 = @intCast(f.cfg.isolation_window_ms.value());
+    const now: u64 = 10_000_000_000;
+    _ = try f.attachHealthy(1, now);
+    _ = try f.attachFailed(2, now - window_ns);
+
+    file.sweepLinkSilence(&f.frame, now);
+    const log = &f.logic.logs[0];
+    try std.testing.expectEqual(@as(u64, 2), log.status.tail);
+    const first_slice = log.entry(1).slice;
+    f.logic.onDecision(0, 1, .{
+        .state_id = first_slice,
+        .decision = .rejected_you_are_late,
+    });
+    try std.testing.expectEqual(state.OpStatus.rejected, log.statusAt(1).status);
+    const tail_after_reject = log.status.tail;
+
+    // The first pass after rejection re-reads silence and waits for the next
+    // retry step instead of authoring a duplicate immediately.
+    file.sweepLinkSilence(&f.frame, now + 1);
+    try std.testing.expectEqual(tail_after_reject, log.status.tail);
+    const target = &f.logic.isolation.targets.items[0];
+    try std.testing.expect(target.proposal_rejected);
+    try std.testing.expectEqual(@as(?u64, null), target.isolate_position);
+
+    file.sweepLinkSilence(&f.frame, now + 2);
+    try std.testing.expectEqual(tail_after_reject + 1, log.status.tail);
+    try std.testing.expectEqual(state.LogOpTag.isolate, log.entry(tail_after_reject).kind);
+    try std.testing.expectEqual(@as(?u64, tail_after_reject), target.isolate_position);
+    try f.pumpSends();
+}
+
+test "index rejected isolation is abandoned when a competing isolation won" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var f: SurvivorFixture = undefined;
+    try f.init(dir, 0, 0, 1);
+    defer f.deinit();
+
+    const window_ns: u64 = @intCast(f.cfg.isolation_window_ms.value());
+    const now: u64 = 10_000_000_000;
+    _ = try f.attachHealthy(1, now);
+    _ = try f.attachFailed(2, now - window_ns);
+
+    file.sweepLinkSilence(&f.frame, now);
+    const log = &f.logic.logs[0];
+    const first_slice = log.entry(1).slice;
+    f.logic.onDecision(0, 1, .{
+        .state_id = first_slice,
+        .decision = .rejected_you_are_late,
+    });
+    const tail_after_reject = log.status.tail;
+
+    // Host 1's isolation of host 2 wins the epoch while host 0's proposal is
+    // rejected; the local target is abandoned for that epoch.
+    try f.apply(1, .{ .isolate = .{ .host_id = 2, .lost_host_state_id = 0 } }, 1);
+    try std.testing.expect(f.logic.chainOf(2, 0) != null);
+
+    file.sweepLinkSilence(&f.frame, now + 1);
+    try std.testing.expectEqual(tail_after_reject, log.status.tail);
+    const target = &f.logic.isolation.targets.items[0];
+    try std.testing.expect(target.abandoned);
+    try std.testing.expectEqual(@as(?u64, null), target.isolate_position);
+
+    file.sweepLinkSilence(&f.frame, now + 2);
+    try std.testing.expectEqual(tail_after_reject, log.status.tail);
+}
+
+test "index backpressured survivor plan retries without duplicate authoring" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var f: SurvivorFixture = undefined;
+    try f.init(dir, 0, 0, 1);
+    defer f.deinit();
+
+    const window_ns: u64 = @intCast(f.cfg.isolation_window_ms.value());
+    const now: u64 = 10_000_000_000;
+    _ = try f.attachHealthy(1, now);
+    _ = try f.attachFailed(2, now - window_ns);
+    try seedSurvivorDirect(&f, 2, 1);
+
+    f.logic.carrier = .{};
+    const log = &f.logic.logs[0];
+    while (log.canAccept()) {
+        const seq = try f.logic.onMutation(0, .nop);
+        f.logic.commitMutation(seq.slice(), 0, 0);
+    }
+    // Keep the recovery attempt to the isolate itself rather than a periodic
+    // base plan that needs a second reserved slot.
+    log.base_seq = std.math.maxInt(u128);
+    const tail_before = log.status.tail;
+
+    file.sweepLinkSilence(&f.frame, now);
+    try std.testing.expectEqual(tail_before, log.status.tail);
+    const target = &f.logic.isolation.targets.items[0];
+    try std.testing.expect(target.backpressured);
+    try std.testing.expect(target.retry_backoff_ticks != 0);
+
+    var round: usize = 0;
+    while (round < 12) : (round += 1) {
+        file.sweepLinkSilence(&f.frame, now + 10 + round);
+        try std.testing.expectEqual(tail_before, log.status.tail);
+    }
+    try std.testing.expect(target.retry_backoff_ticks <= consensus_driver.retry_backoff_cap);
+
+    log.cover(1);
+    file.sweepLinkSilence(&f.frame, now + 100);
+    try std.testing.expectEqual(tail_before + 1, log.status.tail);
+    try std.testing.expectEqual(state.LogOpTag.isolate, log.entry(tail_before).kind);
+    try std.testing.expectEqual(@as(?u64, tail_before), target.isolate_position);
+    try f.pumpSends();
+}
+
+test "index stale chain command continues from the current applied point" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var f: SurvivorFixture = undefined;
+    try f.init(dir, 0, 0, 1);
+    defer f.deinit();
+
+    try f.apply(1, .{ .create = .{ .compensator = "marker", .payload = "a" } }, 1);
+    try f.apply(0, .{ .isolate = .{ .host_id = 1, .lost_host_state_id = 1 } }, 1);
+    f.logic.carrier = .{};
+    _ = try f.attachHealthy(2, zigring.monotonicNs());
+
+    const log = &f.logic.logs[0];
+    const tail_before = log.status.tail;
+    file.chainTickAt(&f.frame, 100);
+    try std.testing.expectEqual(tail_before + 1, log.status.tail);
+    const rejected_slice = log.entry(tail_before).slice;
+    try std.testing.expectEqual(state.LogOpTag.capture, log.entry(tail_before).kind);
+    f.logic.onDecision(0, 2, .{
+        .state_id = rejected_slice,
+        .decision = .rejected_you_are_late,
+    });
+    try std.testing.expectEqual(state.OpStatus.rejected, log.statusAt(tail_before).status);
+
+    file.chainTickAt(&f.frame, 200);
+    try std.testing.expectEqual(tail_before + 2, log.status.tail);
+    const op = try survivorChainOpOf(log.entry(tail_before + 1));
+    switch (op) {
+        .capture => |record| {
+            try std.testing.expectEqual(@as(u8, 1), record.lost_host_id);
+            try std.testing.expectEqual(@as(u8, 0), record.host_id);
+            try std.testing.expectEqual(@as(u128, 1), record.host_state_id);
+            try std.testing.expectEqual(@as(u32, 1), record.n);
+        },
+        else => return error.ExpectedCapture,
+    }
+    try std.testing.expectEqual(@as(u32, 0), f.logic.chainOf(1, 0).?.position);
+    try f.pumpSends();
+}
+
+test "index initiator loss mid-chain is adopted and finishes without duplicate captures" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var f: WideSurvivorFixture = undefined;
+    try f.init(dir, 1, 0, 1);
+    defer f.deinit();
+
+    try f.apply(4, .{ .create = .{ .compensator = "marker", .payload = "a" } }, 1);
+    try f.apply(4, .{ .create = .{ .compensator = "marker", .payload = "b" } }, 3);
+    f.logic.carrier = .{};
+    try std.testing.expectEqual(@as(u32, 2), f.sets[4].order.len());
+    const terminal = f.sets[4].state;
+
+    const window_ns: u64 = @intCast(f.cfg.isolation_window_ms.value());
+    const now: u64 = 10_000_000_000;
+    const initiator = try f.attachHealthy(0, now);
+    const survivor2 = try f.attachHealthy(2, now);
+    const survivor3 = try f.attachHealthy(3, now);
+    _ = try f.attachFailed(4, now - window_ns);
+
+    // Host 1 observes the target before host 0 applies the isolation.
+    file.sweepLinkSilence(&f.frame, now);
+    try std.testing.expectEqual(@as(usize, 1), f.logic.isolation.targets.items.len);
+    try std.testing.expectEqual(consensus_driver.SurvivorRole.observer, f.logic.isolation.targets.items[0].role);
+    try std.testing.expectEqual(@as(u64, 1), f.logic.logs[1].status.tail);
+
+    // Host 0 fails mid-chain but has not yet crossed its own silence window;
+    // it is unreachable, not yet a silent isolation target.
+    const after = now + window_ns;
+    initiator.markFailed(after - window_ns / 2);
+    initiator.state = .none;
+    try f.apply(0, .{ .isolate = .{ .host_id = 4, .lost_host_state_id = terminal } }, 1);
+    try std.testing.expect(f.logic.chainOf(4, 0) != null);
+    f.logic.carrier = .{};
+
+    // Host 0 failed; host 1 is now the lowest non-silent survivor and adopts.
+    // Healthy peers keep exchanging keepalives, so refresh their liveness.
+    survivor2.markUp(after);
+    survivor3.markUp(after);
+    try std.testing.expect(!initiator.isSilentAt(after, window_ns));
+    file.sweepLinkSilence(&f.frame, after);
+    try std.testing.expect(!initiator.silent);
+    const target = &f.logic.isolation.targets.items[0];
+    try std.testing.expectEqual(consensus_driver.SurvivorRole.adopter, target.role);
+    try std.testing.expectEqual(@as(?u8, 1), target.elected_host);
+    try std.testing.expectEqual(@as(u64, 1), f.logic.logs[1].status.tail);
+
+    file.chainTickAt(&f.frame, 100);
+    try std.testing.expectEqual(@as(u64, 2), f.logic.logs[1].status.tail);
+    switch (try survivorChainOpOf(f.logic.logs[1].entry(1))) {
+        .capture => |record| {
+            try std.testing.expectEqual(@as(u8, 4), record.lost_host_id);
+            try std.testing.expectEqual(@as(u8, 0), record.host_id);
+            try std.testing.expectEqual(@as(u128, 1), record.host_state_id);
+            try std.testing.expectEqual(@as(u32, 2), record.n);
+        },
+        else => return error.ExpectedCapture,
+    }
+    try completeWideOwnPlan(&f);
+    try std.testing.expectEqual(@as(u8, 1), f.logic.chainOf(4, 0).?.last_host);
+    try std.testing.expectEqual(@as(u32, 2), f.logic.chainOf(4, 0).?.position);
+    try std.testing.expectEqual(@as(u32, 2), f.sets[1].replay_queue.count());
+    try std.testing.expectEqual(@as(u32, 0), f.sets[4].order.len());
+
+    file.chainTickAt(&f.frame, 200);
+    switch (try survivorChainOpOf(f.logic.logs[1].entry(f.logic.logs[1].status.tail - 1))) {
+        .capture_finish => |finish| {
+            try std.testing.expectEqual(@as(u8, 4), finish.lost_host_id);
+            try std.testing.expectEqual(@as(u8, 1), finish.host_id);
+        },
+        else => return error.ExpectedCaptureFinish,
+    }
+    try completeWideOwnPlan(&f);
+    try std.testing.expect(f.logic.chainOf(4, 0).?.finished);
+    try std.testing.expectEqual(@as(u32, 2), f.sets[1].replay_queue.count());
+    try std.testing.expectEqual(@as(u32, 0), f.sets[4].order.len());
+
+    var reg = f.logic.logs[1].registry.iterator();
+    try std.testing.expect(reg.next() == null);
+}
+
+test "index two silent targets progress as independent chains round-robin" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+
+    var f: WideSurvivorFixture = undefined;
+    try f.init(dir, 0, 0, 1);
+    defer f.deinit();
+
+    try f.apply(1, .{ .create = .{ .compensator = "marker", .payload = "a" } }, 1);
+    try f.apply(3, .{ .create = .{ .compensator = "marker", .payload = "b" } }, 1);
+    f.logic.carrier = .{};
+
+    const window_ns: u64 = @intCast(f.cfg.isolation_window_ms.value());
+    const now: u64 = 10_000_000_000;
+    _ = try f.attachHealthy(2, now);
+    _ = try f.attachHealthy(4, now);
+    _ = try f.attachFailed(1, now - window_ns);
+    _ = try f.attachFailed(3, now - window_ns);
+    const log = &f.logic.logs[0];
+
+    file.sweepLinkSilence(&f.frame, now);
+    try std.testing.expectEqual(@as(usize, 2), f.logic.isolation.targets.items.len);
+    try std.testing.expectEqual(state.LogOpTag.isolate, log.entry(1).kind);
+    try completeWideOwnPlan(&f);
+    try std.testing.expect(f.logic.chainOf(1, 0) != null);
+
+    file.sweepLinkSilence(&f.frame, now + 1);
+    const second_iso_pos = log.status.tail - 1;
+    try std.testing.expectEqual(state.LogOpTag.isolate, log.entry(second_iso_pos).kind);
+    try completeWideOwnPlan(&f);
+    try std.testing.expect(f.logic.chainOf(3, 0) != null);
+
+    file.chainTickAt(&f.frame, 100);
+    const lost1 = switch (try survivorChainOpOf(log.entry(log.status.tail - 1))) {
+        .capture => |record| record.lost_host_id,
+        else => return error.ExpectedCapture,
+    };
+    try completeWideOwnPlan(&f);
+
+    file.chainTickAt(&f.frame, 200);
+    const lost2 = switch (try survivorChainOpOf(log.entry(log.status.tail - 1))) {
+        .capture => |record| record.lost_host_id,
+        else => return error.ExpectedCapture,
+    };
+    try std.testing.expect(lost1 != lost2);
+    try completeWideOwnPlan(&f);
+
+    var round: usize = 0;
+    while (round < 2) : (round += 1) {
+        file.chainTickAt(&f.frame, 300 + round);
+        switch (try survivorChainOpOf(log.entry(log.status.tail - 1))) {
+            .capture_finish => {},
+            else => return error.ExpectedCaptureFinish,
+        }
+        try completeWideOwnPlan(&f);
+    }
+    try std.testing.expect(f.logic.chainOf(1, 0).?.finished);
+    try std.testing.expect(f.logic.chainOf(3, 0).?.finished);
+}
+
+/// Restores a survivor's snapshotted data sets and consensus sections into a
+/// fresh survivor driver behind the recovery gate.
+fn restoreSurvivorSnapshots(target: *SurvivorFixture, source: *SurvivorFixture) !void {
+    target.logic.beginRecovery();
+    for (0..source.sets.len) |host| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const persisted = try source.ctrl.cloneLogPersisted(
+            source.logic.logs,
+            @intCast(host),
+            arena.allocator(),
+        );
+        var dump: std.ArrayList(u8) = .empty;
+        defer dump.deinit(std.testing.allocator);
+        try source.ctrl.dumpIndexState(&source.sets[host], &persisted, &dump);
+
+        var loaded = try target.ctrl.loadIndexState(dump.items);
+        target.ctrl.deinitIndexState(&target.sets[host]);
+        target.sets[host] = loaded.st;
+        target.sets[host].state = source.sets[host].state;
+        target.ctrl.installLogPersisted(
+            target.logic.logs,
+            @intCast(host),
+            &loaded.log,
+        ) catch |err| {
+            target.ctrl.freeLogPersisted(&loaded.log);
+            return err;
+        };
+        target.ctrl.freeLogPersisted(&loaded.log);
+    }
+}
+
+test "index survivor recovery waits for link readiness then resumes at the recovered point" {
+    var src_tmp = std.testing.tmpDir(.{});
+    defer src_tmp.cleanup();
+    const src_dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{src_tmp.sub_path[0..]});
+    defer std.testing.allocator.free(src_dir);
+    var tgt_tmp = std.testing.tmpDir(.{});
+    defer tgt_tmp.cleanup();
+    const tgt_dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tgt_tmp.sub_path[0..]});
+    defer std.testing.allocator.free(tgt_dir);
+
+    var source: SurvivorFixture = undefined;
+    try source.init(src_dir, 0, 0, 1);
+    defer source.deinit();
+
+    // Lost host 1 has one active session and one queued entry. Capture moves
+    // the active session to host 0 and leaves the queue entry for compensate.
+    try seedSurvivorDirect(&source, 1, 2);
+    try source.apply(1, .{ .repeat = .{
+        .session_id = 2,
+        .retry_time = 0x55,
+        .attempted = false,
+    } }, 3);
+    try std.testing.expectEqual(@as(u32, 1), source.sets[1].order.len());
+    try std.testing.expectEqual(@as(usize, 1), source.sets[1].replay_queue.count());
+    try source.apply(0, .{ .isolate = .{ .host_id = 1, .lost_host_state_id = 3 } }, 1);
+    source.logic.carrier = .{};
+
+    const now: u64 = 10_000_000_000;
+    _ = try source.attachHealthy(2, now);
+    file.chainTickAt(&source.frame, 100);
+    try completeSurvivorChainPlan(&source);
+    const source_chain = source.logic.chainOf(1, 0).?;
+    try std.testing.expectEqual(@as(u32, 1), source_chain.position);
+    try std.testing.expectEqual(@as(usize, 1), source.sets[1].replay_queue.count());
+    try std.testing.expectEqual(@as(usize, 1), source.sets[0].replay_queue.count());
+    const moved_point = source_chain.last_state;
+
+    var target: SurvivorFixture = undefined;
+    try target.init(tgt_dir, 0, 0, 1);
+    defer target.deinit();
+    try restoreSurvivorSnapshots(&target, &source);
+
+    try std.testing.expect(!target.logic.recoveryDone());
+    try std.testing.expect(target.logic.chainOf(1, 0) != null);
+    const tail_before = target.logic.logs[0].status.tail;
+
+    // No link readiness yet: the recovery scan does not run and the chain is
+    // not driven even when the wheel tick is invoked.
+    file.sweepLinkSilence(&target.frame, now);
+    try std.testing.expectEqual(tail_before, target.logic.logs[0].status.tail);
+    try std.testing.expect(!target.logic.recoveryDone());
+
+    // A healthy peer gives quorum; the wheel sweep resumes the chain and the
+    // same tick's chain pass plans the next command from the moved point.
+    _ = try target.attachHealthy(2, now);
+    file.sweepLinkSilence(&target.frame, now);
+    try std.testing.expect(target.logic.recoveryDone());
+    try std.testing.expectEqual(@as(usize, 1), target.logic.isolation.chains.items.len);
+    try std.testing.expectEqual(@as(u64, tail_before), target.logic.logs[0].status.tail);
+
+    file.chainTickAt(&target.frame, 300);
+    try std.testing.expectEqual(tail_before + 1, target.logic.logs[0].status.tail);
+    const planned = target.logic.logs[0].entry(tail_before);
+    try std.testing.expectEqual(state.LogOpTag.capture_compensate, planned.kind);
+    const op = try survivorChainOpOf(planned);
+    switch (op) {
+        .capture_compensate => |record| {
+            try std.testing.expectEqual(@as(u8, 1), record.lost_host_id);
+            try std.testing.expectEqual(@as(u8, 0), record.host_id);
+            try std.testing.expectEqual(moved_point, record.host_state_id);
+            try std.testing.expectEqual(@as(u32, 1), record.n);
+        },
+        else => return error.ExpectedCaptureCompensate,
+    }
+    // The restored isolate was not rewritten and the captured session was not
+    // recaptured: only the remaining queue entry is planned.
+    var reg = target.logic.logs[0].registry.iterator();
+    try std.testing.expect(reg.next() != null);
+    try std.testing.expect(reg.next() == null);
+    try std.testing.expectEqual(@as(usize, 1), target.sets[1].replay_queue.count());
+    try std.testing.expectEqual(@as(u32, 0), target.sets[1].order.len());
+    try target.pumpSends();
+}
+
+test "survivor restart after capture_compensate resumes at capture_finish without recapturing" {
+    var src_tmp = std.testing.tmpDir(.{});
+    defer src_tmp.cleanup();
+    const src_dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{src_tmp.sub_path[0..]});
+    defer std.testing.allocator.free(src_dir);
+    var tgt_tmp = std.testing.tmpDir(.{});
+    defer tgt_tmp.cleanup();
+    const tgt_dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tgt_tmp.sub_path[0..]});
+    defer std.testing.allocator.free(tgt_dir);
+
+    var source: SurvivorFixture = undefined;
+    try source.init(src_dir, 0, 0, 1);
+    defer source.deinit();
+
+    try source.apply(1, .{ .create = .{ .compensator = "marker", .payload = "a" } }, 1);
+    try source.apply(1, .{ .create = .{ .compensator = "marker", .payload = "b" } }, 3);
+    try source.apply(1, .{ .repeat = .{ .session_id = 3, .retry_time = 0x55, .attempted = false } }, 5);
+    try source.apply(0, .{ .isolate = .{ .host_id = 1, .lost_host_state_id = 5 } }, 1);
+    source.logic.carrier = .{};
+    const now: u64 = 10_000_000_000;
+    _ = try source.attachHealthy(2, now);
+    file.chainTickAt(&source.frame, 100);
+    try completeSurvivorChainPlan(&source);
+    file.chainTickAt(&source.frame, 200);
+    try completeSurvivorChainPlan(&source);
+    const source_chain = source.logic.chainOf(1, 0).?;
+    try std.testing.expect(!source_chain.finished);
+    try std.testing.expectEqual(@as(u32, 2), source_chain.position);
+    try std.testing.expectEqual(@as(usize, 2), source.sets[0].replay_queue.count());
+    const moved_point = source_chain.last_state;
+
+    var target: SurvivorFixture = undefined;
+    try target.init(tgt_dir, 0, 0, 1);
+    defer target.deinit();
+    try restoreSurvivorSnapshots(&target, &source);
+    _ = try target.attachHealthy(2, now);
+
+    const tail_before = target.logic.logs[0].status.tail;
+    file.sweepLinkSilence(&target.frame, now);
+    try std.testing.expect(target.logic.recoveryDone());
+    try std.testing.expectEqual(@as(usize, 1), target.logic.isolation.chains.items.len);
+    file.chainTickAt(&target.frame, 300);
+    try std.testing.expectEqual(tail_before + 1, target.logic.logs[0].status.tail);
+    const planned = target.logic.logs[0].entry(tail_before);
+    try std.testing.expectEqual(state.LogOpTag.capture_finish, planned.kind);
+    const op = try survivorChainOpOf(planned);
+    switch (op) {
+        .capture_finish => |finish| {
+            try std.testing.expectEqual(@as(u8, 1), finish.lost_host_id);
+            try std.testing.expectEqual(@as(u8, 0), finish.host_id);
+            try std.testing.expectEqual(moved_point, finish.host_state_id);
+        },
+        else => return error.ExpectedCaptureFinish,
+    }
+    try completeSurvivorChainPlan(&target);
+    try std.testing.expect(target.logic.chainOf(1, 0).?.finished);
+    try std.testing.expectEqual(@as(usize, 2), target.sets[0].replay_queue.count());
+    try std.testing.expectEqual(@as(usize, 0), target.sets[1].replay_queue.count());
+    try target.pumpSends();
+}
+
+test "index restored finished chain drives nothing after restart" {
+    var src_tmp = std.testing.tmpDir(.{});
+    defer src_tmp.cleanup();
+    const src_dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{src_tmp.sub_path[0..]});
+    defer std.testing.allocator.free(src_dir);
+    var tgt_tmp = std.testing.tmpDir(.{});
+    defer tgt_tmp.cleanup();
+    const tgt_dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tgt_tmp.sub_path[0..]});
+    defer std.testing.allocator.free(tgt_dir);
+
+    var source: SurvivorFixture = undefined;
+    try source.init(src_dir, 0, 0, 1);
+    defer source.deinit();
+
+    try seedSurvivorDirect(&source, 1, 1);
+    try source.apply(0, .{ .isolate = .{ .host_id = 1, .lost_host_state_id = 1 } }, 1);
+    source.logic.carrier = .{};
+    const now: u64 = 10_000_000_000;
+    _ = try source.attachHealthy(2, now);
+    file.chainTickAt(&source.frame, 100);
+    try completeSurvivorChainPlan(&source);
+    file.chainTickAt(&source.frame, 200);
+    try completeSurvivorChainPlan(&source);
+    try std.testing.expect(source.logic.chainOf(1, 0).?.finished);
+
+    var target: SurvivorFixture = undefined;
+    try target.init(tgt_dir, 0, 0, 1);
+    defer target.deinit();
+    try restoreSurvivorSnapshots(&target, &source);
+    _ = try target.attachHealthy(2, now);
+
+    const tail_before = target.logic.logs[0].status.tail;
+    file.sweepLinkSilence(&target.frame, now);
+    try std.testing.expect(target.logic.recoveryDone());
+    try std.testing.expectEqual(@as(usize, 0), target.logic.isolation.chains.items.len);
+    file.chainTickAt(&target.frame, 300);
+    try std.testing.expectEqual(tail_before, target.logic.logs[0].status.tail);
+    try std.testing.expect(target.logic.chainOf(1, 0).?.finished);
+}
+
+test "multiple lost hosts across independent indexes schedule chains independently" {
+    var tmp0 = std.testing.tmpDir(.{});
+    defer tmp0.cleanup();
+    const dir0 = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp0.sub_path[0..]});
+    defer std.testing.allocator.free(dir0);
+    var tmp1 = std.testing.tmpDir(.{});
+    defer tmp1.cleanup();
+    const dir1 = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp1.sub_path[0..]});
+    defer std.testing.allocator.free(dir1);
+
+    var first: WideSurvivorFixture = undefined;
+    try first.init(dir0, 0, 0, 2);
+    defer first.deinit();
+    var second: WideSurvivorFixture = undefined;
+    try second.init(dir1, 0, 1, 2);
+    defer second.deinit();
+
+    for ([_]*WideSurvivorFixture{ &first, &second }) |f| {
+        for ([_]u8{ 3, 4 }) |lost| {
+            f.sets[lost].state += 1;
+            _ = try f.ctrl.applyIndexOp(&f.sets[lost], .{
+                .create = .{ .compensator = "marker", .payload = "x" },
+            });
+        }
+        try f.apply(0, .{ .isolate = .{ .host_id = 3, .lost_host_state_id = 1 } }, 1);
+        try f.apply(0, .{ .isolate = .{ .host_id = 4, .lost_host_state_id = 1 } }, 3);
+        f.logic.carrier = .{};
+        _ = try f.attachHealthy(1, 1000);
+        _ = try f.attachHealthy(2, 1000);
+    }
+
+    var tail_first = first.logic.logs[0].status.tail;
+    var tail_second = second.logic.logs[0].status.tail;
+    file.chainTickAt(&first.frame, 100);
+    file.chainTickAt(&second.frame, 100);
+    try std.testing.expectEqual(tail_first + 1, first.logic.logs[0].status.tail);
+    try std.testing.expectEqual(tail_second + 1, second.logic.logs[0].status.tail);
+    const first_a = try survivorChainOpOf(second.logic.logs[0].entry(tail_second));
+    const first_b = try survivorChainOpOf(first.logic.logs[0].entry(tail_first));
+    const first_lost = switch (first_b) {
+        .capture => |record| record.lost_host_id,
+        else => return error.ExpectedCapture,
+    };
+    const second_lost = switch (first_a) {
+        .capture => |record| record.lost_host_id,
+        else => return error.ExpectedCapture,
+    };
+    try std.testing.expect(first_lost == 3 or first_lost == 4);
+    try std.testing.expect(second_lost == 3 or second_lost == 4);
+
+    tail_first = first.logic.logs[0].status.tail;
+    tail_second = second.logic.logs[0].status.tail;
+    file.chainTickAt(&first.frame, 200);
+    file.chainTickAt(&second.frame, 200);
+    try std.testing.expectEqual(tail_first + 1, first.logic.logs[0].status.tail);
+    try std.testing.expectEqual(tail_second + 1, second.logic.logs[0].status.tail);
+    const next_first = try survivorChainOpOf(first.logic.logs[0].entry(tail_first));
+    const next_second = try survivorChainOpOf(second.logic.logs[0].entry(tail_second));
+    const next_lost_first = switch (next_first) {
+        .capture => |record| record.lost_host_id,
+        else => return error.ExpectedCapture,
+    };
+    const next_lost_second = switch (next_second) {
+        .capture => |record| record.lost_host_id,
+        else => return error.ExpectedCapture,
+    };
+    try std.testing.expect(next_lost_first != first_lost);
+    try std.testing.expect(next_lost_second != second_lost);
+    // Each index thread authored only into its own log.
+    try std.testing.expectEqual(@as(u64, 1), first.logic.logs[1].status.tail);
+    try std.testing.expectEqual(@as(u64, 1), second.logic.logs[1].status.tail);
+    try first.pumpSends();
+    try second.pumpSends();
 }

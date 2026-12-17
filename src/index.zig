@@ -53,8 +53,9 @@ pub const Frame = struct {
     /// the ring's fixed-file table indices. Null for a frame that never takes a
     /// client connection.
     pool: ?*resources.ClientPool = null,
-    /// Set when one of this log's records has applied: the ticker looks at the
-    /// next head at once instead of waiting for the periodic tick.
+    /// Set when one of this log's records has applied: the replay ticker and
+    /// the capture-chain step run at once instead of waiting for the periodic
+    /// tick.
     wheel_due: bool = false,
     soft_draining: bool = false,
     /// Set by a hard shutdown demand: the loop leaves on its next pass, after
@@ -161,6 +162,18 @@ pub fn run(ctrl: *resources.Controller, role: resources.Role, logger: *resources
     for (data_sets, 0..) |*st, idx| state_refs[idx] = st;
 
     var logic = consensus_driver.IndexLogic.init(ctrl, &consensus, state_refs, role.index.inbox_idx);
+    // The thread's lifecycle event context: index_idx is already on the
+    // driver; ring_idx and the configured logger come from this thread.
+    logic.lifecycle = consensus_driver.LifecycleEmitter.init(
+        logger,
+        role.index.ring_idx,
+        role.index.inbox_idx,
+    );
+    defer logic.deinitIsolation();
+    // Startup recovery owns the survivor chain gate: recovered unfinished
+    // chains are not driven until snapshot/WAL recovery and link readiness
+    // complete and the recovery scan has resumed them.
+    logic.beginRecovery();
 
     // The cold per-pair startup sequence (§7.1): adoption rule, registry,
     // snapshot, writer, bring-tail and replay. It runs before the service loop
@@ -221,6 +234,10 @@ pub fn run(ctrl: *resources.Controller, role: resources.Role, logger: *resources
     armWheelTicker(&frame);
     armInflightTicker(&frame);
     dialPeers(&frame);
+    // Snapshot/WAL recovery and link setup are done: try the survivor
+    // recovery scan now. If quorum is not reachable yet, the 500 ms wheel
+    // sweep retries it after links become ready.
+    resumeSurvivorChains(&frame, zigring.monotonicNs());
     frame.ring.ring.streamedSQ(&frame.ring.sqstream);
 
     while (true) {
@@ -792,7 +809,7 @@ fn startDial(frame: *Frame, host_idx: u8) void {
     entry.verdict_filled = 0;
     entry.state = .greeting;
 
-    entry.fd = frame.ctrl.dialTcp() catch |err| {
+    entry.fd = frame.ctrl.dialPeerTcp() catch |err| {
         entry.state = .none;
         frame.logger.logger.warn("peer dial socket failed", .{
             .ring_idx = frame.ring_idx,
@@ -1118,6 +1135,7 @@ fn onVerdictComplete(frame: *Frame, entry: *cluster_transport.LinkEntry) void {
     }
 
     entry.state = .up;
+    entry.markUp(zigring.monotonicNs());
     entry.retry_backoff = cluster_transport.RETRY_MIN;
     entry.retry_pending = false;
     entry.resetConnection();
@@ -3143,6 +3161,15 @@ pub fn onPredicateTimeout(
     killLink(frame, entry, "pulse not acknowledged");
 }
 
+/// The effective repeating keepalive cadence: the configured interval capped
+/// below half the isolation window so an idle healthy link refreshes liveness
+/// at least twice per silence window. Integer division floors the cap and the
+/// clamp keeps tiny windows at 1 ns.
+pub fn effectiveKeepaliveNs(keepalive_interval_ns: i64, isolation_window_ns: i64) i64 {
+    const cap = @max(@as(i64, 1), @divTrunc(isolation_window_ns - 1, 2));
+    return @min(keepalive_interval_ns, cap);
+}
+
 /// Arms the repeating keepalive on a link that just went `up` (§4.8). The
 /// handshake itself proved the peer alive, so the first tick has an
 /// acknowledgement to spend; from then on a tick sends one pulse and the next
@@ -3152,7 +3179,11 @@ pub fn armKeepalive(frame: *Frame, entry: *cluster_transport.LinkEntry) void {
     if (entry.keepalive_task != null) return;
     const cluster = frame.ctrl.cfg.cluster orelse return;
 
-    setDeadlineSpec(&entry.keepalive_spec, cluster.keepalive_interval.value());
+    const effective_ns = effectiveKeepaliveNs(
+        cluster.keepalive_interval.value(),
+        frame.ctrl.cfg.isolation_window_ms.value(),
+    );
+    setDeadlineSpec(&entry.keepalive_spec, effective_ns);
 
     const task_idx = frame.ring.slots.add(.{ .keepalive_tick = .{
         .host_idx = entry.host_idx,
@@ -3329,6 +3360,7 @@ fn settleGreetingSend(
             }
 
             entry.state = .up;
+            entry.markUp(zigring.monotonicNs());
             entry.resetConnection();
             armReceive(frame, entry);
             armKeepalive(frame, entry);
@@ -3506,6 +3538,9 @@ pub fn drainFrames(frame: *Frame, entry: *cluster_transport.LinkEntry) void {
         const bytes = entry.reorder.peekHeadCond(entry.delivered) orelse return;
         switch (dispatchFrame(frame, entry, bytes)) {
             .consumed => {
+                // Liveness advances only at the consumed boundary: a partial
+                // header/body or a frame the dispatcher refused never counts.
+                entry.refreshLiveness(zigring.monotonicNs());
                 entry.reorder.dropHead();
                 entry.delivered += 1;
             },
@@ -3624,10 +3659,13 @@ fn onRecordFrame(
     const log = &logic.logs[host];
 
     // Positions are the log's own counter: a duplicate is already placed and a
-    // hole means a record was missed, which only catch-up can repair.
+    // hole means a record was missed, which only catch-up can repair. Remember
+    // the observed high water mark so isolation cutoff readiness holds off
+    // while the gap is outstanding.
     const pos = state.sliceOf(view.state_id);
     if (pos < log.status.tail) return .consumed;
     if (pos != log.status.tail) {
+        log.noteSeen(pos);
         frame.logger.logger.warn("consensus record gap", .{
             .ring_idx = frame.ring_idx,
             .host_idx = host,
@@ -3772,8 +3810,8 @@ fn sendDecision(
 
 /// The end of one log's batch: apply what the depth-one queue allows and write
 /// the carrier that unblocks the applied head. A record of this thread's own
-/// log applying wakes the wheel ticker without waiting for the next tick
-/// (§7.3 of the compensation queue).
+/// log applying wakes the replay ticker and the capture-chain step without
+/// waiting for the next tick (§7.3 of the compensation queue).
 pub fn finishBatch(frame: *Frame, host: u8) void {
     const logic = frame.logic orelse return;
     if (host >= logic.logs.len) return;
@@ -3783,6 +3821,7 @@ pub fn finishBatch(frame: *Frame, host: u8) void {
     // decided, and advances its own status ring with the applied prefix: the
     // carrier of that log belongs to its author alone.
     if (host != ownHost(frame)) {
+        const before = log.applied_head;
         logic.applyBatch(host) catch |err| {
             frame.logger.logger.err("foreign consensus batch could not apply", .{
                 .ring_idx = frame.ring_idx,
@@ -3791,6 +3830,25 @@ pub fn finishBatch(frame: *Frame, host: u8) void {
             });
             return;
         };
+        if (log.applied_head != before) {
+            // Replica apply progress is a structured debug record for
+            // operational visibility, including pre-failure replication
+            // readiness checks.
+            var pos = before + 1;
+            while (pos <= log.applied_head) : (pos += 1) {
+                const kind: u8 = if (log.ring.retainedAt(pos)) |applied|
+                    @intFromEnum(applied.kind)
+                else
+                    0;
+                frame.logger.logger.debug("consensus replica applied", .{
+                    .ring_idx = frame.ring_idx,
+                    .index_idx = frame.index_idx,
+                    .host_idx = host,
+                    .position = pos,
+                    .kind = kind,
+                });
+            }
+        }
         if (log.applied_head >= log.status.head) {
             log.cover(@intCast(log.applied_head - log.status.head + 1));
         }
@@ -3875,6 +3933,7 @@ fn publish(
     // for votes that no frame could ever carry.
     const fits = plan.body.len <= cluster_transport.maxPayload(frame.ctrl.cfg.ring_ops_exponent);
     if (!fits) {
+        logic.noteLifecyclePlanError(plan);
         frame.logger.logger.err("consensus record does not fit one frame", .{
             .ring_idx = frame.ring_idx,
             .host_idx = host,
@@ -3896,6 +3955,7 @@ fn publish(
         }) catch |err| {
             logic.onLostTask(host, plan.position, entry.host_idx);
             if (err != error.Backpressure and err != error.RingFull) {
+                logic.noteLifecyclePlanError(plan);
                 frame.logger.logger.warn("consensus record could not be sent", .{
                     .ring_idx = frame.ring_idx,
                     .host_idx = entry.host_idx,
@@ -4106,9 +4166,11 @@ pub fn teardownLinks(frame: *Frame) void {
 pub fn closeLinks(frame: *Frame) void {
     frame.links_closed = true;
     const table = linkTable(frame) orelse return;
+    const now_ns = zigring.monotonicNs();
 
     for (table.entries) |maybe| {
         const entry = maybe orelse continue;
+        if (entry.state == .up) entry.markFailed(now_ns);
 
         cancelKeepalive(frame, entry);
         cancelTask(frame, entry.predicate_task);
@@ -4144,6 +4206,20 @@ fn drainFinalCQ(frame: *Frame) void {
 /// completion is ignored (§3.6). A parked candidate outlives the link it was
 /// probing: a dead link installs it instead (§3.4).
 fn killLink(frame: *Frame, entry: *cluster_transport.LinkEntry, reason: []const u8) void {
+    killLinkAt(frame, entry, reason, zigring.monotonicNs());
+}
+
+/// `killLink` with the failure moment supplied by the caller, so the silence
+/// window starts at the exact clock read the caller observed and tests stay
+/// deterministic. Every established link that dies records its failure here
+/// before the connection reset or candidate promotion can change its state.
+pub fn killLinkAt(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    reason: []const u8,
+    now_ns: u64,
+) void {
+    if (entry.state == .up) entry.markFailed(now_ns);
     frame.logger.logger.warn("peer link died", .{
         .ring_idx = frame.ring_idx,
         .host_idx = entry.host_idx,
@@ -4269,13 +4345,97 @@ pub fn armInflightTicker(frame: *Frame) void {
     };
 }
 
-/// One period of the 500 ms ticker: the connection and session liveness
-/// sweeps, then one pass of the compensation ticker.
+/// One period of the 500 ms ticker: the connection, link-silence and session
+/// liveness sweeps, then one pass of the compensation ticker. Every sweep
+/// receives the same single clock read of the tick.
 pub fn onWheelTick(frame: *Frame) void {
     const now = zigring.monotonicNs();
     sweepClientConns(frame, now);
+    sweepLinkSilence(frame, now);
     tickSessionWheel(frame, now);
     compensationTick(frame);
+    chainTick(frame);
+}
+
+/// The per-index link-silence sweep: marks each entry owned by this thread's
+/// `index_idx` once its silence window has elapsed. Never-established links
+/// stay on their dial-retry path and are never marked. There is no
+/// process-wide coordinator; each index thread sweeps only its own link table.
+/// After the marks are refreshed the same `now_ns` drives this thread's
+/// survivor scheduling pass.
+pub fn sweepLinkSilence(frame: *Frame, now_ns: u64) void {
+    const table = linkTable(frame) orelse return;
+    const window_ns: u64 = @intCast(@max(frame.ctrl.cfg.isolation_window_ms.value(), 0));
+    for (table.entries) |maybe| {
+        const entry = maybe orelse continue;
+        if (entry.index_idx != frame.index_idx) continue;
+        entry.silent = entry.isSilentAt(now_ns, window_ns);
+    }
+    resumeSurvivorChains(frame, now_ns);
+    survivorTick(frame, now_ns);
+}
+
+/// Survivor restart recovery step for this index thread: after snapshot/WAL
+/// recovery and once the link table shows quorum readiness, resume applied
+/// chains whose recovered persisted `finished` flag is false. Called once from
+/// `run` after the recovery loop and link setup, and retried from the wheel
+/// sweep until the scan completes.
+pub fn resumeSurvivorChains(frame: *Frame, now_ns: u64) void {
+    const logic = frame.logic orelse return;
+    if (logic.recoveryDone()) return;
+    const view = survivorView(frame);
+    _ = logic.resumeRecoveredChains(view, now_ns) catch |err| {
+        frame.logger.logger.err("survivor recovery failed", .{
+            .ring_idx = frame.ring_idx,
+            .index_idx = frame.index_idx,
+            .err = @errorName(err),
+        });
+    };
+}
+
+/// The reachability view of this index thread's own link table: self is
+/// always reachable; a peer is reachable when its link is `.up` and not
+/// silent, and silent entries feed the target selection set.
+fn survivorView(frame: *Frame) consensus_driver.SurvivorView {
+    var view = consensus_driver.SurvivorView{};
+    const own = ownHost(frame);
+    view.reachable.set(own);
+
+    const table = linkTable(frame) orelse return view;
+    for (table.entries) |maybe| {
+        const entry = maybe orelse continue;
+        if (entry.index_idx != frame.index_idx) continue;
+        if (entry.silent) {
+            view.silent.set(entry.host_idx);
+            continue;
+        }
+        if (entry.state == .up) view.reachable.set(entry.host_idx);
+    }
+    return view;
+}
+
+/// One survivor scheduling pass for this index thread. The driver enforces
+/// quorum, elected-initiator status and local replica readiness before
+/// planning an `isolate`; the planned record is committed and published here
+/// on the existing consensus path.
+fn survivorTick(frame: *Frame, now_ns: u64) void {
+    const logic = frame.logic orelse return;
+    const own = ownHost(frame);
+    if (own >= logic.states.len) return;
+
+    const view = survivorView(frame);
+    const planned = logic.onSurvivorTick(view, now_ns) catch |err| {
+        switch (err) {
+            error.Backpressured => {},
+            else => frame.logger.logger.err("survivor isolation planning failed", .{
+                .ring_idx = frame.ring_idx,
+                .index_idx = frame.index_idx,
+                .err = @errorName(err),
+            }),
+        }
+        return;
+    } orelse return;
+    commitPlans(frame, own, planned.slice());
 }
 
 /// One period of the in-flight expiry ticker: the thread counts its own tick,
@@ -4288,11 +4448,43 @@ pub fn onInflightTick(frame: *Frame) void {
     if (rejected != 0) finishBatch(frame, ownHost(frame));
 }
 
-/// The ticker pass an applied record triggers: the queue head changed, so it is
-/// examined at once instead of at the next period (§7.3). The liveness sweeps
-/// stay with the period.
-fn onWheelDue(frame: *Frame) void {
+/// The ticker pass an applied record triggers: the queue head changed and a
+/// chain's applied point may have advanced, so both are examined at once
+/// instead of at the next period (§7.3). The liveness sweeps stay with the
+/// period.
+pub fn onWheelDue(frame: *Frame) void {
     compensationTick(frame);
+    chainTick(frame);
+}
+
+/// One capture-chain planning pass, with the author's clock supplied by the
+/// caller so the `capture` due time stays deterministic in tests. The driver
+/// plans at most one chain record across all driven chains; the record is
+/// committed and published on the existing consensus path.
+pub fn chainTickAt(frame: *Frame, now_realtime_ns: u64) void {
+    const logic = frame.logic orelse return;
+    const own = ownHost(frame);
+    if (own >= logic.states.len) return;
+
+    const planned = logic.onChainTick(now_realtime_ns) catch |err| {
+        switch (err) {
+            error.Backpressured => {},
+            else => frame.logger.logger.err("capture chain planning failed", .{
+                .ring_idx = frame.ring_idx,
+                .index_idx = frame.index_idx,
+                .err = @errorName(err),
+            }),
+        }
+        return;
+    } orelse return;
+    commitPlans(frame, own, planned.slice());
+    answerReady(frame);
+}
+
+/// The production chain pass: reads the realtime clock once, matching the
+/// absolute due times stored in the replay queue.
+fn chainTick(frame: *Frame) void {
+    chainTickAt(frame, resources.nowRealtimeNs());
 }
 
 /// One pass of the compensation ticker: the driver looks at the replay queue's
@@ -4806,8 +4998,13 @@ pub const LinkFixture = struct {
     }
 
     pub fn initOnPort(self: *LinkFixture, dir: []const u8, peer_port: u16) !void {
+        try self.initOnPortWithIndexes(dir, peer_port, 1);
+    }
+
+    pub fn initOnPortWithIndexes(self: *LinkFixture, dir: []const u8, peer_port: u16, indexes: u16) !void {
         self.cfg = try clusterTestConfig(dir);
         self.cfg.cluster.?.peer_port = peer_port;
+        self.cfg.indexes = indexes;
         try self.ctrl.init(std.testing.allocator, &self.cfg);
         try self.ctrl.initRing(1, 1);
         self.logger = try self.ctrl.getLogger(1);
@@ -4927,6 +5124,7 @@ pub const ReplicaFixture = struct {
     }
 
     pub fn deinit(self: *ReplicaFixture) void {
+        self.logic.deinitIsolation();
         self.ctrl.deinitConsensus(&self.consensus);
         for (&self.sets) |*st| self.ctrl.deinitIndexState(st);
         dropTestLogger(&self.ctrl, self.logger);
@@ -4942,6 +5140,7 @@ pub const ReplicaFixture = struct {
         const entry = try self.ctrl.link_tables[0].acquire(peer, self.frame.index_idx);
         entry.fd = res_handle.adopt(fds[0]);
         entry.state = .up;
+        entry.markUp(zigring.monotonicNs());
         return entry;
     }
 };

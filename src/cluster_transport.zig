@@ -182,6 +182,20 @@ pub const LinkEntry = struct {
     /// completion is attributable and ignorable.
     epoch: u32 = 0,
 
+    /// Silence-detection liveness, all runtime-only (never on the wire and not
+    /// part of any snapshot). `ever_up` separates a link that has never
+    /// reached `.up` (a cold-start dial retry, never an isolation target) from
+    /// one that reached `.up` and later failed. `last_seen_ns` is the
+    /// monotonic timestamp of the last observed liveness; `silence_since_ns`
+    /// starts at the failure moment when an established link leaves `.up`.
+    /// `silent` is the wheel sweep's pending-target marker once the silence
+    /// threshold is reached. `resetConnection` deliberately leaves these
+    /// fields untouched.
+    ever_up: bool = false,
+    last_seen_ns: ?u64 = null,
+    silence_since_ns: ?u64 = null,
+    silent: bool = false,
+
     /// The socket; empty when none is held.
     fd: res_handle.SocketHandle = .{},
     /// The version the greet or the reply carried; the local one until then.
@@ -334,7 +348,10 @@ pub const LinkEntry = struct {
     ///
     /// The candidate fields are deliberately untouched: a parked candidate,
     /// and the verdict being sent to one, belong to the switch predicate and
-    /// outlive the link whose probe decided them (§3.4).
+    /// outlive the link whose probe decided them (§3.4). The liveness fields
+    /// (`ever_up`, `last_seen_ns`, `silence_since_ns`, `silent`) also survive
+    /// a connection reset so a failed established link stays distinguishable
+    /// from a never-established one.
     pub fn resetConnection(self: *Self) void {
         self.epoch +%= 1;
         self.version = VERSION;
@@ -361,6 +378,54 @@ pub const LinkEntry = struct {
         @memset(self.send_task, null);
         @memset(self.send_busy, 0);
         self.vc_cursor = 0;
+    }
+
+    /// Marks the link established at `now_ns`: records the first/current
+    /// establishment time and clears any failure window or pending silence
+    /// marker. Called on every transition into `.up`.
+    pub fn markUp(self: *Self, now_ns: u64) void {
+        self.ever_up = true;
+        self.last_seen_ns = now_ns;
+        self.silence_since_ns = null;
+        self.silent = false;
+    }
+
+    /// Records a valid inbound frame consumed from the link. Only the
+    /// consumed boundary in `drainFrames` calls this; partial bytes and
+    /// invalid frames do not refresh liveness.
+    pub fn refreshLiveness(self: *Self, now_ns: u64) void {
+        self.last_seen_ns = now_ns;
+        self.silence_since_ns = null;
+        self.silent = false;
+    }
+
+    /// Records the moment an established link leaves `.up`. The silence window
+    /// starts at this failure moment, not at the last observed liveness. A
+    /// never-established or already-failed link is left untouched.
+    pub fn markFailed(self: *Self, now_ns: u64) void {
+        if (self.state != .up) return;
+        self.ever_up = true;
+        if (self.last_seen_ns == null) self.last_seen_ns = now_ns;
+        self.silence_since_ns = now_ns;
+        self.silent = false;
+    }
+
+    /// The timestamp the silence window is measured from: the last observed
+    /// liveness while `.up`, or the failure moment after leaving `.up`. Null
+    /// for a link that never reached `.up`.
+    pub fn silenceStartNs(self: *const Self) ?u64 {
+        if (!self.ever_up) return null;
+        if (self.state == .up) return self.last_seen_ns;
+        return self.silence_since_ns orelse self.last_seen_ns;
+    }
+
+    /// Whether the link's silence has reached `window_ns` at `now_ns`. A
+    /// never-established link is never a silence target.
+    pub fn isSilentAt(self: *const Self, now_ns: u64, window_ns: u64) bool {
+        if (!self.ever_up) return false;
+        const start = self.silenceStartNs() orelse return false;
+        if (now_ns < start) return false;
+        return now_ns - start >= window_ns;
     }
 
     /// The `seq`th send buffer, one frame's worth of wire bytes.

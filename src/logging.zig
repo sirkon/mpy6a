@@ -27,6 +27,113 @@ const res_handle = @import("resources_handle.zig");
 
 pub const Logger = blog.Logger(blog.BufferPool, Sink);
 
+/// One field of a `writeStructured` record. `uint` is encoded as a JSON number
+/// and `string` as a JSON string (never as a base64 `sliceUint8`).
+pub const FieldValue = union(enum) {
+    uint: u64,
+    string: []const u8,
+};
+
+pub const Field = struct {
+    name: []const u8,
+    value: FieldValue,
+};
+
+fn varintLen(value: usize) usize {
+    var v = value;
+    var len: usize = 1;
+    while (v >= 0x80) : (v >>= 7) len += 1;
+    return len;
+}
+
+fn fieldEncodedSize(field: Field) usize {
+    var total: usize = 1 + varintLen(field.name.len) + field.name.len;
+    switch (field.value) {
+        .uint => total += 8,
+        .string => |text| total += varintLen(text.len) + text.len,
+    }
+    return total;
+}
+
+/// Writes one structured log record through `logger`'s configured sink with
+/// explicit field kinds. Unlike a typed Zig attribute struct, a runtime
+/// `[]const u8` field is encoded as `ValueKind.string` rather than the JSON
+/// sink's base64 `sliceUint8`, so lifecycle phase/outcome/kind and 128-bit
+/// identifiers stay readable.
+pub fn writeStructured(logger: anytype, comptime message: []const u8, fields: []const Field) void {
+    var fields_size: usize = 0;
+    for (fields) |field| fields_size += fieldEncodedSize(field);
+
+    const payload_len = 2 + 8 + 1 + 1 +
+        varintLen(message.len) + message.len +
+        logger.prefix.len + fields_size;
+    const width = blog.logger.headerWidth(payload_len);
+    const total = width + payload_len;
+
+    const buf = logger.pool.get(total) catch {
+        _ = logger.dropped.fetchAdd(1, .monotonic);
+        return;
+    };
+
+    var pos: usize = width;
+    std.mem.writeInt(u16, buf[pos..][0..2], blog.consts.version, .little);
+    pos += 2;
+    std.mem.writeInt(u64, buf[pos..][0..8], resources.nowRealtimeNs(), .little);
+    pos += 8;
+    buf[pos] = @backingInt(blog.consts.logLevel.info);
+    pos += 1;
+    buf[pos] = 0; // location placeholder
+    pos += 1;
+
+    var cur: [*]u8 = buf.ptr + pos;
+    cur = blog.appendVarint(cur, message.len);
+    @memcpy(cur[0..message.len], message);
+    cur += message.len;
+
+    if (logger.prefix.len > 0) {
+        @memcpy(cur[0..logger.prefix.len], logger.prefix);
+        cur += logger.prefix.len;
+    }
+
+    for (fields) |field| {
+        switch (field.value) {
+            .uint => |value| {
+                cur[0] = @backingInt(blog.consts.ValueKind.uint64);
+                cur += 1;
+                cur = blog.appendVarint(cur, field.name.len);
+                @memcpy(cur[0..field.name.len], field.name);
+                cur += field.name.len;
+                var bytes: [8]u8 = undefined;
+                std.mem.writeInt(u64, &bytes, value, .little);
+                @memcpy(cur[0..8], &bytes);
+                cur += 8;
+            },
+            .string => |text| {
+                cur[0] = @backingInt(blog.consts.ValueKind.string);
+                cur += 1;
+                cur = blog.appendVarint(cur, field.name.len);
+                @memcpy(cur[0..field.name.len], field.name);
+                cur += field.name.len;
+                cur = blog.appendVarint(cur, text.len);
+                @memcpy(cur[0..text.len], text);
+                cur += text.len;
+            },
+        }
+    }
+    std.debug.assert(@intFromPtr(cur) - @intFromPtr(buf.ptr) == total);
+
+    buf[0] = 0xFF;
+    const checksum = blog.crc32c.hardwareCrc32C(buf[width..][0..payload_len]);
+    std.mem.writeInt(u32, buf[1..][0..4], checksum, .little);
+    buf[5] = 0xFE;
+    _ = blog.appendVarint(buf.ptr + 6, payload_len);
+
+    _ = logger.sink.write(logger.pool, buf[0..total]) catch {
+        _ = logger.dropped.fetchAdd(1, .monotonic);
+        return;
+    };
+}
+
 /// Sink for blog.Logger. Borrows its values.
 pub const Sink = union(enum) {
     const Self = @This();

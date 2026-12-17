@@ -18,9 +18,10 @@ The module has exactly one public package, `mpy6a`, rooted at `sdks/go`. Every
 implementation and test file directly under `sdks/go` declares `package mpy6a`.
 
 - No public package other than `mpy6a` exists anywhere in the module.
-- If code is ever factored into subpackages, those packages must live under
+- If code is factored into subpackages, those packages must live under
   `sdks/go/internal/...` so the Go toolchain prevents external imports. There are
-  currently no internal subpackages; all implementation is in the root package.
+  currently no public subpackages; `sdks/go/internal/wiretest` is a test-only raw
+  wire helper package intended for import only by root acceptance tests.
 - Compile-time assertions in `sdk.go` cover the root package's public interfaces,
   error categories, and clock/iterator implementations.
 - Wire details and the full contract live in `docs/client-protocol.md` and
@@ -314,33 +315,79 @@ Semantics:
 
 Run all commands from `sdks/go` unless noted.
 
-Unit tests (do not require a shard; acceptance tests are skipped):
+Unit tests do not require a shard binary and do not run `acceptance`-tagged
+integration scenarios:
 
 ```sh
 go test ./...
 ```
 
-Acceptance tests are guarded by the `acceptance` build tag. Plain `go test ./...`
-does not run them:
+Acceptance tests are guarded by the `acceptance` build tag and cover both the
+single-host acceptance harness and the three-host integration suite described in
+`designs/integration-testing.md`. The suite launches isolated dev-mode shards
+using `MPY6A_BIN` (default `zig-out/bin/mpy6a`, resolved relative to the working
+directory and package paths up to the repository root). Build the shard from the
+repository root with `zig build`, or point at an existing executable:
 
 ```sh
-go test -tags=acceptance -count=1 ./...
-go test -tags=acceptance -run '^TestAcceptance' -count=1 ./...
+MPY6A_BIN=/absolute/path/to/mpy6a go test -tags acceptance ./...
 ```
 
-Acceptance tests launch an isolated dev-mode shard per test using `MPY6A_BIN`
-(default `zig-out/bin/mpy6a`, resolved relative to the working directory and
-package paths / repository root). Build the shard from the repository root with
-`zig build`, or point at an existing executable:
+Standard acceptance and hardening commands:
 
 ```sh
-MPY6A_BIN=/absolute/path/to/mpy6a go test -tags=acceptance ./...
+go vet -tags acceptance ./...
+go test -tags acceptance ./...
+MPY6A_BIN=/absolute/path/to/mpy6a go test -tags acceptance -count=1 ./...
+
+# Repeat the suite to check timing-sensitive scenarios for flakes.
+go test -tags acceptance -count=2 ./...
 ```
 
-The generated dev config has no `cluster` block, points the compensator registry
-at the Go listener, uses test-safe liveness/compensation timings that still satisfy
-the strict predicates, allocates a free port, uses temporary WAL/shm paths, and
-cleans up the child process and files unconditionally.
+The single-host generated dev config has no `cluster` block, points the
+compensator registry at the Go listener, uses test-safe liveness/compensation
+timings that still satisfy the strict predicates, allocates a free port, uses
+temporary WAL/shm paths, and cleans up the child process and files
+unconditionally. The three-host suite generates `H1`/`H2`/`H3` configs on
+`127.0.0.1`/`127.0.0.2`/`127.0.0.3`, validates every config with
+`mpy6a config validate`, and removes temp trees plus `/dev/shm` batteries and
+their `.meta`/`.meta.tmp`/`.tmp` sidecars. Every child runs in its own process
+group; teardown stops all groups even on failure.
+
+### Expected skips today
+
+A skipped scenario is explicitly reported as `--- SKIP:` with a reason naming
+the missing production mechanism and source files. `TestSkipReasonsAudited` is
+an untagged meta-test that rejects empty skip reasons, rejects direct skips in
+acceptance-tagged tests without a `src/*.zig` reference or known mechanism name,
+and does not flag dynamic helper skip reasons.
+
+The remaining skipped integration tests are placeholders for the two
+out-of-scope production mechanisms (the survivor-side isolation/capture
+mechanisms are wired and active):
+
+| Test | Scenario | Missing production mechanism | Source references |
+| --- | --- | --- | --- |
+| `TestSessionLifecycleKillAndRestartWholeShard` | Phase 4.6 kill and restart whole shard | `beginRestart`/`restartIsolate` startup wiring | `src/consensus_driver.zig` |
+| `TestQuorumIsolationHostReturnSelfIsolate` | Phase 6.1 failed host returns | `beginRestart`/`restartIsolate` startup wiring | `src/consensus_driver.zig` |
+| `TestQuorumIsolationLossOfQuorumPostRecoveryPhantom` | Phase 6.3 post-recovery phantom half | `OP_DELIVER_LOG` catch-up/rejoin | `src/cluster_transport.zig`, `src/index.zig`, `src/consensus_driver.zig` |
+| `TestQuorumIsolationFastRestartWithoutNeighborIsolation` | Phase 6.4 fast restart without neighbor isolation | `beginRestart`/`restartIsolate` startup wiring | `src/consensus_driver.zig` |
+
+The Phase 4.1-4.5, Phase 5.1-5.4, Phase 6.2, and Phase 6.3 refusal-half
+scenarios run actively. The lifecycle scenarios synchronize on the stable JSON
+lifecycle events (`isolation_start`, `isolation_capture_step`,
+`isolation_capture_finish`, `isolation_finish`) on the author and replica and
+on the structured `consensus replica applied` debug record before killing a
+host. The harness uses `compensation_delay = 1s` rather than the design
+sketch's 500ms because the production validator accepts whole seconds only; see
+`cluster_harness_test.go` and `docs/integration-testing-followups.md`.
+
+### Scenario mapping and follow-ups
+
+`docs/integration-testing-followups.md` at the repository root records the full
+scenario-to-test mapping, the two remaining out-of-scope production mechanisms,
+cleanup coverage, and the order for replacing each skip with an active scenario
+body as restart-self-isolation and catch-up wiring land.
 
 Formatting, vetting, race tests, and fuzz smoke tests:
 

@@ -989,6 +989,82 @@ test "a connection reset clears the counters, the reservation and the task map" 
     try expectEqual(file.LinkState.up, entry.state);
 }
 
+test "link liveness distinguishes cold links and measures the silence window" {
+    var entry: file.LinkEntry = undefined;
+    try file.LinkEntry.init(&entry, std.testing.allocator, 1, 3, 16, 4);
+    defer entry.deinit();
+
+    // A link that never reached `.up` has no liveness and is never silent,
+    // whatever the clock says.
+    try expect(!entry.ever_up);
+    try expectEqual(@as(?u64, null), entry.last_seen_ns);
+    try expectEqual(@as(?u64, null), entry.silence_since_ns);
+    try expect(!entry.silent);
+    try expect(!entry.isSilentAt(1_000_000, 100));
+    entry.state = .greeting;
+    try expect(!entry.isSilentAt(1_000_000, 100));
+
+    // Entering `.up` initializes liveness and clears any failure window.
+    entry.state = .up;
+    entry.markUp(1_000);
+    try expect(entry.ever_up);
+    try expectEqual(@as(?u64, 1_000), entry.last_seen_ns);
+    try expectEqual(@as(?u64, null), entry.silence_since_ns);
+    try expect(!entry.silent);
+    try expectEqual(@as(?u64, 1_000), entry.silenceStartNs());
+    try expect(!entry.isSilentAt(1_099, 100));
+    try expect(entry.isSilentAt(1_100, 100));
+
+    // A consumed inbound frame refreshes the observation time.
+    entry.refreshLiveness(1_500);
+    try expectEqual(@as(?u64, 1_500), entry.last_seen_ns);
+    try expect(!entry.isSilentAt(1_599, 100));
+    try expect(entry.isSilentAt(1_600, 100));
+
+    // Leaving `.up` starts the window at the failure moment, not at the last
+    // observed liveness.
+    entry.markFailed(3_000);
+    try expectEqual(@as(?u64, 1_500), entry.last_seen_ns);
+    try expectEqual(@as(?u64, 3_000), entry.silence_since_ns);
+    try expect(!entry.silent);
+    entry.state = .none;
+    try expectEqual(@as(?u64, 3_000), entry.silenceStartNs());
+    try expect(!entry.isSilentAt(3_099, 100));
+    try expect(entry.isSilentAt(3_100, 100));
+
+    // A failed-link mark is ignored while the link is not `.up`.
+    entry.markFailed(4_000);
+    try expectEqual(@as(?u64, 3_000), entry.silence_since_ns);
+
+    // A reconnect entering `.up` resets liveness and cancels the old window.
+    entry.state = .up;
+    entry.markUp(3_200);
+    try expectEqual(@as(?u64, 3_200), entry.last_seen_ns);
+    try expectEqual(@as(?u64, null), entry.silence_since_ns);
+    try expect(!entry.isSilentAt(3_299, 100));
+    try expect(entry.isSilentAt(3_300, 100));
+}
+
+test "a connection reset preserves the link liveness fields" {
+    var entry: file.LinkEntry = undefined;
+    try file.LinkEntry.init(&entry, std.testing.allocator, 1, 3, 16, 4);
+    defer entry.deinit();
+
+    entry.state = .up;
+    entry.markUp(100);
+    entry.markFailed(200);
+    entry.state = .none;
+    entry.silent = true;
+
+    entry.resetConnection();
+
+    try expect(entry.ever_up);
+    try expectEqual(@as(?u64, 100), entry.last_seen_ns);
+    try expectEqual(@as(?u64, 200), entry.silence_since_ns);
+    try expect(entry.silent);
+    try expect(entry.isSilentAt(300, 100));
+}
+
 test "every consensus payload round-trips" {
     var buf: [file.FRAME_CAP]u8 = undefined;
 

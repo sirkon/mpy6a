@@ -61,6 +61,7 @@ type acceptanceShard struct {
 	done     chan struct{}
 	waitErr  error
 	stopOnce sync.Once
+	stopErr  error
 	shmBase  string
 }
 
@@ -194,6 +195,33 @@ func acceptanceRemoveShm(shmPath string) {
 	_ = os.Remove(shmPath + ".tmp")
 }
 
+const processGroupPollInterval = 10 * time.Millisecond
+
+// processGroupAlive reports whether any process still belongs to the process
+// group identified by pid. SIGKILL to a process group is asynchronous, so
+// cleanup polls this instead of assuming the group disappeared with its
+// leader.
+func processGroupAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	err := syscall.Kill(-pid, 0)
+	return err == nil || err == syscall.EPERM
+}
+
+func waitProcessGroupGone(pid int, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		if !processGroupAlive(pid) {
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(processGroupPollInterval)
+	}
+}
+
 func (s *acceptanceShard) signal(sig syscall.Signal) {
 	if s.cmd == nil || s.cmd.Process == nil {
 		return
@@ -206,28 +234,63 @@ func (s *acceptanceShard) signal(sig syscall.Signal) {
 	_ = s.cmd.Process.Signal(sig)
 }
 
-func (s *acceptanceShard) stop() {
-	s.stopOnce.Do(func() {
-		if s.cmd == nil || s.cmd.Process == nil {
-			return
-		}
+func (s *acceptanceShard) waitDone(timeout time.Duration) bool {
+	if timeout <= 0 {
 		select {
 		case <-s.done:
-			return
+			return true
 		default:
+			return false
 		}
-		s.signal(syscall.SIGTERM)
-		select {
-		case <-s.done:
-			return
-		case <-time.After(8 * time.Second):
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-s.done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+func (s *acceptanceShard) ensureGroupGone(pid int) error {
+	if !processGroupAlive(pid) {
+		return nil
+	}
+	_ = syscall.Kill(-pid, syscall.SIGKILL)
+	if waitProcessGroupGone(pid, 5*time.Second) {
+		return nil
+	}
+	return fmt.Errorf("process group %d still alive after SIGKILL", pid)
+}
+
+func (s *acceptanceShard) stopProcess() error {
+	if s.cmd == nil || s.cmd.Process == nil {
+		return nil
+	}
+	pid := s.cmd.Process.Pid
+	if s.waitDone(0) {
+		return s.ensureGroupGone(pid)
+	}
+	s.signal(syscall.SIGTERM)
+	if s.waitDone(8 * time.Second) {
+		return s.ensureGroupGone(pid)
+	}
+	s.signal(syscall.SIGKILL)
+	if !s.waitDone(5 * time.Second) {
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+		if !s.waitDone(5 * time.Second) {
+			return fmt.Errorf("shard process %d did not exit after SIGKILL", pid)
 		}
-		s.signal(syscall.SIGKILL)
-		select {
-		case <-s.done:
-		case <-time.After(5 * time.Second):
-		}
+	}
+	return s.ensureGroupGone(pid)
+}
+
+func (s *acceptanceShard) stop() error {
+	s.stopOnce.Do(func() {
+		s.stopErr = s.stopProcess()
 	})
+	return s.stopErr
 }
 
 func (s *acceptanceShard) Output() string {
@@ -248,7 +311,13 @@ func startAcceptanceShard(t *testing.T, listener Endpoint) *acceptanceShard {
 	}
 	shmPath := filepath.Join(shmBase, filepath.Base(tempDir)+".battery")
 
+	var shard *acceptanceShard
 	t.Cleanup(func() {
+		if shard != nil {
+			if err := shard.stop(); err != nil {
+				t.Errorf("acceptance: stop shard: %v", err)
+			}
+		}
 		acceptanceRemoveShm(shmPath)
 		_ = os.RemoveAll(tempDir)
 	})
@@ -294,11 +363,11 @@ func startAcceptanceShard(t *testing.T, listener Endpoint) *acceptanceShard {
 		done:     make(chan struct{}),
 		shmBase:  shmBase,
 	}
+	shard = s
 	go func() {
 		s.waitErr = cmd.Wait()
 		close(s.done)
 	}()
-	t.Cleanup(s.stop)
 
 	address := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(port)))
 	deadline := time.Now().Add(15 * time.Second)
@@ -511,5 +580,76 @@ func acceptanceMustOverwrite(t *testing.T, shard *acceptanceShard, session Sessi
 	t.Helper()
 	if err := session.Overwrite(payload); err != nil {
 		t.Fatalf("overwrite payload (%d bytes): %v\nshard output:\n%s", len(payload), err, shard.Output())
+	}
+}
+
+func TestAcceptanceRemoveShmRemovesSidecars(t *testing.T) {
+	dir := t.TempDir()
+	shmPath := filepath.Join(dir, "fixture.battery")
+	artifacts := []string{
+		shmPath,
+		shmPath + ".meta",
+		shmPath + ".meta.tmp",
+		shmPath + ".tmp",
+	}
+	for _, path := range artifacts {
+		if err := os.WriteFile(path, []byte("artifact"), 0o600); err != nil {
+			t.Fatalf("write shm artifact %s: %v", path, err)
+		}
+	}
+	keep := filepath.Join(dir, "unrelated")
+	if err := os.WriteFile(keep, []byte("keep"), 0o600); err != nil {
+		t.Fatalf("write unrelated file: %v", err)
+	}
+
+	acceptanceRemoveShm(shmPath)
+	for _, path := range artifacts {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("shm artifact %s still exists after cleanup: %v", path, err)
+		}
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Fatalf("cleanup removed unrelated file %s: %v", keep, err)
+	}
+}
+
+// TestAcceptanceShardCleanupRemovesStateAndStopsGroup verifies the single-host
+// acceptance shard cleanup stops the process group and removes its temp tree,
+// shm battery and .meta sidecar when the owning subtest completes.
+func TestAcceptanceShardCleanupRemovesStateAndStopsGroup(t *testing.T) {
+	var tempDir string
+	var shmPath string
+	var pid int
+	t.Run("run", func(t *testing.T) {
+		deliveries := make(chan acceptanceDelivery, 4)
+		errs := make(chan error, 32)
+		listener := acceptanceStartListener(t, deliveries, errs)
+		shard := startAcceptanceShard(t, listener.Addr())
+		tempDir = shard.tempDir
+		shmPath = shard.shmPath
+		pid = shard.cmd.Process.Pid
+		if _, err := os.Stat(shmPath); err != nil {
+			t.Fatalf("running shard has no shm battery at %s: %v", shmPath, err)
+		}
+	})
+
+	if _, err := os.Stat(tempDir); !os.IsNotExist(err) {
+		t.Fatalf("acceptance temp dir %s was not removed by cleanup: %v", tempDir, err)
+	}
+	for _, path := range []string{
+		shmPath,
+		shmPath + ".meta",
+		shmPath + ".meta.tmp",
+		shmPath + ".tmp",
+	} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("acceptance shm artifact %s was not removed by cleanup: %v", path, err)
+		}
+	}
+	if processGroupAlive(pid) {
+		t.Fatalf("acceptance shard process group %d still alive after cleanup", pid)
+	}
+	if waitProcessGroupGone(pid, time.Second) == false {
+		t.Fatalf("acceptance shard process group %d did not disappear", pid)
 	}
 }

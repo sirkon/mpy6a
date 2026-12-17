@@ -702,6 +702,42 @@ test "config rejects an isolation window not above the pulse timeout" {
     try testing.expectEqual(1001 * std.time.ns_per_ms, tuned.isolation_window_ms.value());
 }
 
+test "silence-window defaults and existing validated configs remain valid" {
+    var manager = file.testManager();
+    defer manager.deinit();
+
+    const cluster_text = file.cluster_doc ++
+        \\cluster = { peer_port = 7001 peers = { "" "10.0.0.2" "10.0.0.3" } }
+    ;
+
+    // The default silence window is the documented 2s grace period and is
+    // above the default 1s cluster pulse timeout.
+    const defaults = try manager.fromText(cluster_text);
+    try testing.expectEqual(2000 * std.time.ns_per_ms, defaults.isolation_window_ms.value());
+    const cluster = defaults.cluster orelse return error.TestUnexpectedResult;
+    try testing.expect(defaults.isolation_window_ms.value() > cluster.pulse_timeout.value());
+    try testing.expectEqual(5 * std.time.ns_per_s, cluster.keepalive_interval.value());
+
+    // Existing configurations with a window just above pulse_timeout remain
+    // valid, and no new validation is imposed on keepalive_interval.
+    const small = try manager.fromText(cluster_text ++ "isolation_window_ms = 1001ms");
+    try testing.expectEqual(1001 * std.time.ns_per_ms, small.isolation_window_ms.value());
+    try testing.expectEqual(5 * std.time.ns_per_s, small.cluster.?.keepalive_interval.value());
+
+    const fast_keepalive = try manager.fromText(file.cluster_doc ++
+        \\cluster = { peer_port = 7001 peers = { "" "10.0.0.2" "10.0.0.3" } keepalive_interval = 1s }
+        \\isolation_window_ms = 1001ms
+    );
+    try testing.expectEqual(1 * std.time.ns_per_s, fast_keepalive.cluster.?.keepalive_interval.value());
+    try testing.expectEqual(1001 * std.time.ns_per_ms, fast_keepalive.isolation_window_ms.value());
+
+    // A single-host document keeps the consensus default without a cluster
+    // block.
+    const solo = try manager.fromText(file.wal_doc);
+    try testing.expectEqual(2000 * std.time.ns_per_ms, solo.isolation_window_ms.value());
+    try testing.expect(solo.cluster == null);
+}
+
 test "the compensators block parses the documented example" {
     var manager = file.testManager();
     defer manager.deinit();

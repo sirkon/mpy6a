@@ -577,6 +577,11 @@ pub const Log = struct {
     pending: ?u64 = null,
     /// Greatest position whose bit has been delivered in an envelope.
     last_covered: u64 = 0,
+    /// Greatest position this replica has ever seen on this log, including a
+    /// record that arrived beyond the local tail and was dropped. Runtime-only;
+    /// isolation cutoff readiness uses it to keep a known gap visible until the
+    /// applied frontier reaches it.
+    known_high: u64 = 0,
 
     registry: IsolationRegistry,
     chains: ChainMap,
@@ -599,11 +604,18 @@ pub const Log = struct {
     /// Pushes one position on both rings and returns its fresh status slot.
     pub fn pushSlot(self: *Log, tick: u64) SlotRef {
         const pos = self.status.tail;
+        if (pos > self.known_high) self.known_high = pos;
         const status = self.status.push();
         status.* = .{ .placed_tick = tick };
         const op = self.ring.push();
         op.* = .{};
         return .{ .pos = pos, .slot = status };
+    }
+
+    /// Records that this replica has seen a position from the log, even when
+    /// the record arrived past the local tail and could not be placed.
+    pub fn noteSeen(self: *Log, pos: u64) void {
+        if (pos > self.known_high) self.known_high = pos;
     }
 
     pub fn entry(self: *Log, pos: u64) *OpEntry {
@@ -679,6 +691,7 @@ pub const Log = struct {
         self.applied_head = 0;
         self.pending = null;
         self.last_covered = 0;
+        self.known_high = 0;
         @memset(self.ring.slots, .{});
         @memset(self.status.slots, .{});
     }

@@ -10,6 +10,7 @@
 const std = @import("std");
 const binary = @import("binary.zig");
 const cluster_transport = @import("cluster_transport.zig");
+const logging = @import("logging.zig");
 const replay_queue = @import("replay_queue.zig");
 const resources = @import("resources.zig");
 const state = @import("state.zig");
@@ -137,6 +138,11 @@ pub const ChainCommand = struct {
     n: u32,
     retry_time: u64 = 0,
 };
+
+/// The fixed number of sessions one `capture` or `capture_compensate` record
+/// moves (`n = min(source_length, 64)`). This is an internal constant, not a
+/// configuration key.
+pub const capture_batch_max: u32 = 64;
 
 /// The chain-command form of a decoded record, or null for every other kind.
 /// The index's vote path uses the same mapping as the driver's apply path.
@@ -533,6 +539,327 @@ pub const Restart = struct {
     epoch: u32 = 0,
 };
 
+/// The elected role a survivor holds for one `(lost_host, epoch)` target.
+pub const SurvivorRole = enum { observer, initiator, capturer, adopter };
+
+/// A small host bitset covering a group of up to 256 hosts (the widest
+/// horizon vector the log format allows).
+pub const HostSet = struct {
+    bits: [4]u64 = @splat(0),
+
+    pub fn set(self: *HostSet, host: u8) void {
+        const slot: usize = host / 64;
+        self.bits[slot] |= @as(u64, 1) << @intCast(host % 64);
+    }
+
+    pub fn isSet(self: *const HostSet, host: u8) bool {
+        const slot: usize = host / 64;
+        return (self.bits[slot] & (@as(u64, 1) << @intCast(host % 64))) != 0;
+    }
+
+    pub fn count(self: *const HostSet) u16 {
+        var total: u16 = 0;
+        for (self.bits) |word| total += @intCast(@popCount(word));
+        return total;
+    }
+};
+
+/// The reachability and silence view one index thread derives from its own
+/// link table for a survivor election pass. The own host is always considered
+/// reachable and non-silent by the driver, whether or not it is set here.
+pub const SurvivorView = struct {
+    reachable: HostSet = .{},
+    silent: HostSet = .{},
+};
+
+/// One survivor's runtime pending-target state for `(lost_host, epoch)`,
+/// owned by its own index thread. Runtime-only: never on the wire and never
+/// persisted in a snapshot.
+pub const PendingTarget = struct {
+    lost_host: u8,
+    epoch: u32,
+    /// The proposed `Isolate.lost_host_state_id` once locally ready.
+    cutoff: ?u128 = null,
+    /// Elected initiator/capturer role under the survivor election rules.
+    role: SurvivorRole = .observer,
+    /// The lowest-numbered non-silent reachable host elected for this target.
+    elected_host: ?u8 = null,
+    /// The isolate record this thread planned for the target, while it is
+    /// in flight or has not been superseded by an applied chain.
+    isolate_position: ?u64 = null,
+    isolate_slice: ?u128 = null,
+    /// The last record planned for this target, if any.
+    planned_host: ?u8 = null,
+    planned_position: ?u64 = null,
+    planned_slice: ?u128 = null,
+    planned_kind: ?ChainCommand.Kind = null,
+    /// Bounded retry pacing and operational-log deduplication metadata.
+    /// `last_retry_tick` keeps the caller's timestamp for diagnostics;
+    /// `retry_last_pass` is the deterministic wheel-pass counter used by the
+    /// backoff policy so tests and production pace identically.
+    last_retry_tick: u64 = 0,
+    retry_last_pass: u64 = 0,
+    retry_backoff_ticks: u32 = 0,
+    /// Set while a planned isolate is refused for ring backpressure; the next
+    /// attempt waits for the bounded backoff unless log capacity returns.
+    backpressured: bool = false,
+    /// A competing isolation already won this target's epoch.
+    abandoned: bool = false,
+    /// Pass on which a rejected isolate was observed, so re-proposal happens
+    /// on a later retry pass after link/silence state is re-read.
+    rejected_pass: u64 = 0,
+    /// Whether an isolation proposal for this target was rejected and the
+    /// target is awaiting either a re-proposal or competing-winner abandonment.
+    proposal_rejected: bool = false,
+    log_dedup_key: u64 = 0,
+    /// Deduplication key for retry/abandonment/terminal-failure/recovery
+    /// operational events on this target.
+    op_log_dedup_key: u64 = 0,
+    /// The chain's current applied point when known locally.
+    applied_host: ?u8 = null,
+    applied_slice: ?u128 = null,
+};
+
+/// The runtime state of one capture chain being driven for `(lost_host,
+/// epoch)`. Runtime-only; `chain.finished` lives on the persisted `ChainState`.
+pub const ChainDrive = struct {
+    lost_host: u8,
+    epoch: u32,
+    /// The one planned command for this chain; a second plan is refused until
+    /// its applied point is visible.
+    planned_host: ?u8 = null,
+    planned_position: ?u64 = null,
+    planned_slice: ?u128 = null,
+    planned_kind: ?ChainCommand.Kind = null,
+    /// Whether this drive was enqueued by survivor restart recovery from an
+    /// applied but unfinished persisted chain. Runtime-only.
+    recovered: bool = false,
+    /// Whether the recovered chain's first resumed command has been logged.
+    recovery_command_logged: bool = false,
+    /// Bounded retry pacing and operational-log deduplication metadata.
+    last_retry_tick: u64 = 0,
+    retry_last_pass: u64 = 0,
+    retry_backoff_ticks: u32 = 0,
+    backpressured: bool = false,
+    op_log_dedup_key: u64 = 0,
+};
+
+/// Per-index survivor-side isolation runtime state. Runtime-only.
+pub const IsolationRuntime = struct {
+    targets: std.ArrayList(PendingTarget) = .empty,
+    chains: std.ArrayList(ChainDrive) = .empty,
+    round_robin: usize = 0,
+    /// Deterministic wheel-pass counters for retry pacing. Each scheduling
+    /// call is one pass; backoff waits are counted in passes, never in wall
+    /// clock reads, so retry pacing is testable without a clock hook.
+    survivor_pass: u64 = 0,
+    chain_pass: u64 = 0,
+};
+
+/// Upper bound on the retry backoff exponent for survivor scheduling. The
+/// waits are 1, 2, 4, 8, and 16 wheel passes; the counter saturates there.
+pub const retry_backoff_cap: u32 = 5;
+/// One pass of backoff: the first failure retries on the next pass.
+pub const retry_max_wait_passes: u64 = 1 << (retry_backoff_cap - 1);
+
+/// Number of wheel passes to wait for a given bounded retry counter.
+pub fn retryWaitPasses(backoff: u32) u64 {
+    if (backoff == 0) return 1;
+    const exponent: u6 = @intCast(@min(backoff - 1, retry_backoff_cap - 1));
+    return @as(u64, 1) << exponent;
+}
+
+/// Saturating retry-backoff bump used by pending targets and chain drives.
+pub fn nextRetryBackoff(backoff: u32) u32 {
+    if (backoff >= retry_backoff_cap) return retry_backoff_cap;
+    return backoff + 1;
+}
+
+/// Whether a retry attempt is due on `pass`. A zero `last_pass` is the first
+/// attempt and is always due.
+pub fn retryPassDue(pass: u64, last_pass: u64, backoff: u32) bool {
+    if (last_pass == 0) return true;
+    if (pass <= last_pass) return false;
+    return pass - last_pass >= retryWaitPasses(backoff);
+}
+
+/// Stable isolation lifecycle event names (designs/isolation-full.md).
+pub const LifecycleEvent = enum {
+    isolation_start,
+    isolation_capture_step,
+    isolation_capture_finish,
+    isolation_finish,
+};
+
+/// Whether a lifecycle record describes the author's commit or a replica's
+/// apply/rejection.
+pub const LifecyclePhase = enum { commit, apply };
+
+/// The outcome carried by a lifecycle record.
+pub const LifecycleOutcome = enum { applied, rejected, err };
+
+/// The capture-step kind carried by `isolation_capture_step` and
+/// `isolation_capture_finish`.
+pub const LifecycleKind = enum { capture, capture_compensate, capture_finish };
+
+/// Operational event categories outside the stable acceptance contract.
+pub const OperationalKind = enum { election, failover, retry, abandonment, terminal_failure, recovery };
+
+/// The shared isolation lifecycle emitter used by both the authoring and the
+/// apply/rejection paths. One instance is built per index thread from
+/// `index.run`'s logging context; it allocates nothing and owns no memory.
+/// Events are runtime-only. `cutoff` and `point_slice` are 128-bit state ids
+/// rendered as decimal strings so the JSON sink preserves every bit.
+pub const LifecycleEmitter = struct {
+    logger: *resources.LoggerStuff,
+    ring_idx: u16,
+    index_idx: u16,
+
+    /// Common fields every lifecycle record carries.
+    pub const Common = struct {
+        lost_host_id: u8,
+        epoch: u32,
+    };
+
+    pub const Point = struct {
+        point_host: u8,
+        point_slice: u128,
+    };
+
+    pub fn init(
+        logger: *resources.LoggerStuff,
+        ring_idx: u16,
+        index_idx: u16,
+    ) LifecycleEmitter {
+        return .{
+            .logger = logger,
+            .ring_idx = ring_idx,
+            .index_idx = index_idx,
+        };
+    }
+
+    fn u128Text(buf: *[39]u8, value: u128) []const u8 {
+        return std.fmt.bufPrint(buf, "{d}", .{value}) catch unreachable;
+    }
+
+    pub fn isolationStart(
+        self: LifecycleEmitter,
+        common: Common,
+        cutoff: u128,
+        point: Point,
+        phase: LifecyclePhase,
+        outcome: LifecycleOutcome,
+    ) void {
+        var cutoff_buf: [39]u8 = undefined;
+        var slice_buf: [39]u8 = undefined;
+        const fields = [_]logging.Field{
+            .{ .name = "event", .value = .{ .string = "isolation_start" } },
+            .{ .name = "ring_idx", .value = .{ .uint = self.ring_idx } },
+            .{ .name = "index_idx", .value = .{ .uint = self.index_idx } },
+            .{ .name = "lost_host_id", .value = .{ .uint = common.lost_host_id } },
+            .{ .name = "epoch", .value = .{ .uint = common.epoch } },
+            .{ .name = "cutoff", .value = .{ .string = u128Text(&cutoff_buf, cutoff) } },
+            .{ .name = "point_host", .value = .{ .uint = point.point_host } },
+            .{ .name = "point_slice", .value = .{ .string = u128Text(&slice_buf, point.point_slice) } },
+            .{ .name = "phase", .value = .{ .string = @tagName(phase) } },
+            .{ .name = "outcome", .value = .{ .string = @tagName(outcome) } },
+        };
+        logging.writeStructured(&self.logger.logger, "isolation_start", &fields);
+    }
+
+    pub fn isolationCaptureStep(
+        self: LifecycleEmitter,
+        common: Common,
+        point: Point,
+        kind: LifecycleKind,
+        n: u32,
+        phase: LifecyclePhase,
+        outcome: LifecycleOutcome,
+    ) void {
+        var slice_buf: [39]u8 = undefined;
+        const fields = [_]logging.Field{
+            .{ .name = "event", .value = .{ .string = "isolation_capture_step" } },
+            .{ .name = "ring_idx", .value = .{ .uint = self.ring_idx } },
+            .{ .name = "index_idx", .value = .{ .uint = self.index_idx } },
+            .{ .name = "lost_host_id", .value = .{ .uint = common.lost_host_id } },
+            .{ .name = "epoch", .value = .{ .uint = common.epoch } },
+            .{ .name = "point_host", .value = .{ .uint = point.point_host } },
+            .{ .name = "point_slice", .value = .{ .string = u128Text(&slice_buf, point.point_slice) } },
+            .{ .name = "kind", .value = .{ .string = @tagName(kind) } },
+            .{ .name = "n", .value = .{ .uint = n } },
+            .{ .name = "phase", .value = .{ .string = @tagName(phase) } },
+            .{ .name = "outcome", .value = .{ .string = @tagName(outcome) } },
+        };
+        logging.writeStructured(&self.logger.logger, "isolation_capture_step", &fields);
+    }
+
+    pub fn isolationCaptureFinish(
+        self: LifecycleEmitter,
+        common: Common,
+        point: Point,
+        phase: LifecyclePhase,
+        outcome: LifecycleOutcome,
+    ) void {
+        var slice_buf: [39]u8 = undefined;
+        const fields = [_]logging.Field{
+            .{ .name = "event", .value = .{ .string = "isolation_capture_finish" } },
+            .{ .name = "ring_idx", .value = .{ .uint = self.ring_idx } },
+            .{ .name = "index_idx", .value = .{ .uint = self.index_idx } },
+            .{ .name = "lost_host_id", .value = .{ .uint = common.lost_host_id } },
+            .{ .name = "epoch", .value = .{ .uint = common.epoch } },
+            .{ .name = "point_host", .value = .{ .uint = point.point_host } },
+            .{ .name = "point_slice", .value = .{ .string = u128Text(&slice_buf, point.point_slice) } },
+            .{ .name = "kind", .value = .{ .string = "capture_finish" } },
+            .{ .name = "n", .value = .{ .uint = 0 } },
+            .{ .name = "phase", .value = .{ .string = @tagName(phase) } },
+            .{ .name = "outcome", .value = .{ .string = @tagName(outcome) } },
+        };
+        logging.writeStructured(&self.logger.logger, "isolation_capture_finish", &fields);
+    }
+
+    pub fn isolationFinish(
+        self: LifecycleEmitter,
+        common: Common,
+        phase: LifecyclePhase,
+        outcome: LifecycleOutcome,
+    ) void {
+        const fields = [_]logging.Field{
+            .{ .name = "event", .value = .{ .string = "isolation_finish" } },
+            .{ .name = "ring_idx", .value = .{ .uint = self.ring_idx } },
+            .{ .name = "index_idx", .value = .{ .uint = self.index_idx } },
+            .{ .name = "lost_host_id", .value = .{ .uint = common.lost_host_id } },
+            .{ .name = "epoch", .value = .{ .uint = common.epoch } },
+            .{ .name = "phase", .value = .{ .string = @tagName(phase) } },
+            .{ .name = "outcome", .value = .{ .string = @tagName(outcome) } },
+        };
+        logging.writeStructured(&self.logger.logger, "isolation_finish", &fields);
+    }
+
+    /// Emits an operational isolation event (election, failover, retry,
+    /// abandonment, terminal failure). These names are outside the stable
+    /// acceptance contract; `dedup_key` lets retry loops suppress repeated
+    /// identical lines before calling this method.
+    pub fn operational(
+        self: LifecycleEmitter,
+        common: Common,
+        kind: OperationalKind,
+        detail: []const u8,
+        dedup_key: u64,
+    ) void {
+        const fields = [_]logging.Field{
+            .{ .name = "event", .value = .{ .string = "isolation_operational" } },
+            .{ .name = "ring_idx", .value = .{ .uint = self.ring_idx } },
+            .{ .name = "index_idx", .value = .{ .uint = self.index_idx } },
+            .{ .name = "lost_host_id", .value = .{ .uint = common.lost_host_id } },
+            .{ .name = "epoch", .value = .{ .uint = common.epoch } },
+            .{ .name = "op", .value = .{ .string = @tagName(kind) } },
+            .{ .name = "detail", .value = .{ .string = detail } },
+            .{ .name = "dedup_key", .value = .{ .uint = dedup_key } },
+        };
+        logging.writeStructured(&self.logger.logger, "isolation_operational", &fields);
+    }
+};
+
 /// The index logic of one index thread: its `F` logs and their data sets.
 pub const IndexLogic = struct {
     ctrl: *resources.Controller,
@@ -541,6 +868,16 @@ pub const IndexLogic = struct {
     index_idx: u16,
     logs: []state.Log,
     restart: Restart = .{},
+    /// Survivor-side isolation runtime state for this index thread.
+    /// Runtime-only: nothing here is serialized or sent on the wire.
+    isolation: IsolationRuntime = .{},
+    /// Shared lifecycle emitter context from `index.run`. Runtime-only.
+    lifecycle: ?LifecycleEmitter = null,
+    /// Author-commit records already emitted by `commitMutation`, keyed by
+    /// the author's log host and slice, so applying the same record on the
+    /// author's own log does not emit a second event.
+    lifecycle_committed: [max_lifecycle_committed]LifecycleMark = undefined,
+    lifecycle_committed_len: usize = 0,
     /// The carrier built by `onBatchEnd` and not yet committed: its position
     /// and the number of verdicts its envelope covers. `commitMutation`
     /// covers them once the record is on the log.
@@ -554,10 +891,24 @@ pub const IndexLogic = struct {
     /// state; it only reports which sessions became live compensations.
     compensated: [max_compensated]u128 = undefined,
     compensated_len: usize = 0,
+    /// Startup recovery gate: while true, recovered chains are not driven
+    /// until `resumeRecoveredChains` runs after snapshot/WAL recovery and link
+    /// readiness. Runtime-only; false for a normally running driver and for
+    /// live chain scheduling.
+    recovery_pending: bool = false,
 
     /// One apply cannot free more sessions than a record carries, and a batch
     /// applies at most the log window, so this bound is a guard against a leak.
     pub const max_compensated: usize = 16;
+    /// Bounded mark list for lifecycle records whose author commit was already
+    /// emitted. Lifecycle records are rare; the bound keeps the driver
+    /// allocation-free.
+    pub const max_lifecycle_committed: usize = 64;
+
+    pub const LifecycleMark = struct {
+        host: u8,
+        slice: u128,
+    };
 
     const Carrier = struct {
         position: u64 = 0,
@@ -589,8 +940,1303 @@ pub const IndexLogic = struct {
         return self.ctrl.cfg.cluster == null;
     }
 
+    /// Author-side records carry `phase = "commit"`; a replica or observer
+    /// applying and rejecting the same record carries `phase = "apply"`.
+    fn lifecyclePhase(self: *const IndexLogic, author: u8) LifecyclePhase {
+        return if (author == self.ownHost()) .commit else .apply;
+    }
+
+    fn markLifecycleCommitted(self: *IndexLogic, host: u8, slice: u128) void {
+        if (self.lifecycle_committed_len == self.lifecycle_committed.len) return;
+        self.lifecycle_committed[self.lifecycle_committed_len] = .{ .host = host, .slice = slice };
+        self.lifecycle_committed_len += 1;
+    }
+
+    fn takeLifecycleCommitted(self: *IndexLogic, host: u8, slice: u128) bool {
+        var i: usize = 0;
+        while (i < self.lifecycle_committed_len) : (i += 1) {
+            const mark = self.lifecycle_committed[i];
+            if (mark.host != host or mark.slice != slice) continue;
+            self.lifecycle_committed_len -= 1;
+            self.lifecycle_committed[i] = self.lifecycle_committed[self.lifecycle_committed_len];
+            return true;
+        }
+        return false;
+    }
+
+    fn chainLifecycleEpoch(self: *const IndexLogic, cmd: ChainCommand) u32 {
+        if (cmd.lost_host < self.states.len) {
+            const st = self.states[cmd.lost_host];
+            if (st.terminal != 0) return state.epochOf(st.terminal);
+        }
+        return state.epochOf(cmd.host_state_id);
+    }
+
+    fn emitIsolateLifecycle(
+        self: *IndexLogic,
+        host: u8,
+        slice: u128,
+        record: Isolate,
+        phase: LifecyclePhase,
+        outcome: LifecycleOutcome,
+    ) void {
+        const emitter = self.lifecycle orelse return;
+        emitter.isolationStart(
+            .{
+                .lost_host_id = record.host_id,
+                .epoch = state.epochOf(record.lost_host_state_id),
+            },
+            record.lost_host_state_id,
+            .{ .point_host = host, .point_slice = slice },
+            phase,
+            outcome,
+        );
+    }
+
+    fn emitChainLifecycle(
+        self: *IndexLogic,
+        cmd: ChainCommand,
+        phase: LifecyclePhase,
+        outcome: LifecycleOutcome,
+    ) void {
+        const emitter = self.lifecycle orelse return;
+        const common: LifecycleEmitter.Common = .{
+            .lost_host_id = cmd.lost_host,
+            .epoch = self.chainLifecycleEpoch(cmd),
+        };
+        const point: LifecycleEmitter.Point = .{
+            .point_host = cmd.host_id,
+            .point_slice = cmd.host_state_id,
+        };
+        switch (cmd.kind) {
+            .capture => emitter.isolationCaptureStep(common, point, .capture, cmd.n, phase, outcome),
+            .capture_compensate => emitter.isolationCaptureStep(common, point, .capture_compensate, cmd.n, phase, outcome),
+            .capture_finish => emitter.isolationCaptureFinish(common, point, phase, outcome),
+        }
+    }
+
+    fn emitIsolationFinish(
+        self: *IndexLogic,
+        author: u8,
+        cmd: ChainCommand,
+        phase: LifecyclePhase,
+        outcome: LifecycleOutcome,
+    ) void {
+        _ = author;
+        const emitter = self.lifecycle orelse return;
+        emitter.isolationFinish(
+            .{
+                .lost_host_id = cmd.lost_host,
+                .epoch = self.chainLifecycleEpoch(cmd),
+            },
+            phase,
+            outcome,
+        );
+    }
+
+    /// Decodes a planned record body and emits its author-commit lifecycle
+    /// event. Bodies that are not lifecycle records produce no event.
+    fn emitPlannedLifecycle(
+        self: *IndexLogic,
+        host: u8,
+        slice: u128,
+        body: []const u8,
+    ) bool {
+        var r = binary.Reader.init(body);
+        const decoded = decodeLogBody(&r, &.{}) catch return false;
+        const phase: LifecyclePhase = .commit;
+        switch (decoded.op) {
+            .isolate => |record| {
+                self.emitIsolateLifecycle(host, slice, record, phase, .applied);
+                return true;
+            },
+            .capture, .capture_compensate, .capture_finish => {
+                const cmd = chainCommandOf(decoded.op) orelse return false;
+                self.emitChainLifecycle(cmd, phase, .applied);
+                return true;
+            },
+            else => return false,
+        }
+    }
+
+    /// Emits the `err` outcome for a lifecycle operation whose planning failed
+    /// before a body existed. The operation already carries the stable fields.
+    fn emitOpLifecycleError(self: *IndexLogic, host: u8, op: LogOp) void {
+        switch (op) {
+            .isolate => |record| {
+                const point_slice = std.math.add(u128, self.previousSlice(host), 1) catch 0;
+                self.emitIsolateLifecycle(host, point_slice, record, .commit, .err);
+            },
+            .capture, .capture_compensate, .capture_finish => {
+                const cmd = chainCommandOf(op) orelse return;
+                self.emitChainLifecycle(cmd, .commit, .err);
+            },
+            else => {},
+        }
+    }
+
+    /// Emits the `err` outcome for a lifecycle plan that could not be
+    /// transported. Decodes the plan body to keep the stable fields intact.
+    pub fn noteLifecyclePlanError(self: *IndexLogic, plan: Plan) void {
+        var r = binary.Reader.init(plan.body);
+        const decoded = decodeLogBody(&r, &.{}) catch return;
+        switch (decoded.op) {
+            .isolate => |record| self.emitIsolateLifecycle(plan.host, plan.slice, record, .commit, .err),
+            .capture, .capture_compensate, .capture_finish => {
+                const cmd = chainCommandOf(decoded.op) orelse return;
+                self.emitChainLifecycle(cmd, .commit, .err);
+            },
+            else => {},
+        }
+    }
+
     fn quorum(self: *const IndexLogic) u16 {
         return @intCast(self.logs.len / 2 + 1);
+    }
+
+    /// Closes the chain-drive gate at the start of startup recovery. The
+    /// index thread calls this before snapshot/WAL recovery so recovered chains
+    /// are not driven until `resumeRecoveredChains` runs after link readiness.
+    pub fn beginRecovery(self: *IndexLogic) void {
+        self.recovery_pending = true;
+    }
+
+    /// Whether startup recovery has completed and chains may be driven again.
+    pub fn recoveryDone(self: *const IndexLogic) bool {
+        return !self.recovery_pending;
+    }
+
+    /// Releases the runtime-only survivor state. Logs, chains and data sets
+    /// belong to the controller; only the per-thread pending lists live here.
+    pub fn deinitIsolation(self: *IndexLogic) void {
+        self.isolation.targets.deinit(self.ctrl.allocator);
+        self.isolation.chains.deinit(self.ctrl.allocator);
+        self.isolation = .{};
+    }
+
+    fn hostReachable(self: *const IndexLogic, view: SurvivorView, host: u8) bool {
+        if (host >= self.logs.len) return false;
+        if (host == self.ownHost()) return true;
+        return view.reachable.isSet(host) and !view.silent.isSet(host);
+    }
+
+    fn reachableCount(self: *const IndexLogic, view: SurvivorView) u16 {
+        var total: u16 = 0;
+        var host: usize = 0;
+        while (host < self.logs.len) : (host += 1) {
+            const h: u8 = @intCast(host);
+            if (self.hostReachable(view, h)) total += 1;
+        }
+        return total;
+    }
+
+    /// The lowest-numbered non-silent reachable host; null when nobody is
+    /// reachable. Self is always reachable, so a single-host group still
+    /// elects itself.
+    fn electedInitiator(self: *const IndexLogic, view: SurvivorView) ?u8 {
+        var host: usize = 0;
+        while (host < self.logs.len) : (host += 1) {
+            const h: u8 = @intCast(host);
+            if (self.hostReachable(view, h)) return h;
+        }
+        return null;
+    }
+
+    fn hasIsolation(self: *const IndexLogic, lost_host: u8, epoch: u32) bool {
+        for (self.logs) |*log| {
+            var it = log.registry.iterator();
+            while (it.next()) |bucket| {
+                if (bucket.key.host == lost_host and bucket.key.epoch == epoch) return true;
+            }
+        }
+        return false;
+    }
+
+    /// Whether the local replica of `lost_host`'s log is caught up enough to
+    /// propose a cutoff from `states[lost_host].state`:
+    /// - every position this replica has seen is either applied or rejected,
+    ///   so a decided but unapplied non-rejected record blocks readiness;
+    /// - no record was observed beyond the local tail and left a hole. A hole
+    ///   keeps the target pending until catch-up brings the applied frontier
+    ///   to the observed high water mark.
+    pub fn replicaReadyForIsolation(self: *const IndexLogic, lost_host: u8) bool {
+        if (lost_host >= self.logs.len) return false;
+        const log = &self.logs[lost_host];
+        var pos = log.applied_head + 1;
+        while (pos <= log.known_high) : (pos += 1) {
+            if (pos >= log.status.tail) return false;
+            const slot = log.status.retainedAt(pos) orelse return false;
+            if (slot.status != .rejected) return false;
+        }
+        return true;
+    }
+
+    /// The cutoff proposed from the lost host's applied data-set state, or
+    /// null while the local replica is not ready. `Isolate.lost_host_state_id`
+    /// is never taken from a stale frontier or from the current applied slice
+    /// while a seen position or gap is outstanding.
+    pub fn proposedIsolation(self: *const IndexLogic, lost_host: u8) ?Isolate {
+        if (lost_host >= self.states.len) return null;
+        if (!self.replicaReadyForIsolation(lost_host)) return null;
+        return .{ .host_id = lost_host, .lost_host_state_id = self.states[lost_host].state };
+    }
+
+    fn findTargetForHost(self: *IndexLogic, lost_host: u8) ?*PendingTarget {
+        for (self.isolation.targets.items) |*target| {
+            if (target.lost_host == lost_host) return target;
+        }
+        return null;
+    }
+
+    fn findTarget(self: *IndexLogic, lost_host: u8, epoch: u32) ?*PendingTarget {
+        for (self.isolation.targets.items) |*target| {
+            if (target.lost_host == lost_host and target.epoch == epoch) return target;
+        }
+        return null;
+    }
+
+    fn transitionDedupKey(
+        lost_host: u8,
+        epoch: u32,
+        old_elected: ?u8,
+        new_elected: ?u8,
+        role: SurvivorRole,
+    ) u64 {
+        const old_bits: u64 = if (old_elected) |h| @as(u64, h) + 1 else 0;
+        const new_bits: u64 = if (new_elected) |h| @as(u64, h) + 1 else 0;
+        var key: u64 = @as(u64, lost_host);
+        key = key *% 0x9e37_79b9_7f4a_7c15;
+        key ^= @as(u64, epoch) *% 0xbf58_476d_1ce4_e5b9;
+        key ^= old_bits *% 0x94d0_49bb_1331_11eb;
+        key ^= new_bits *% 0x2545_f491_4f6c_dd1d;
+        key ^= @as(u64, @intFromEnum(role)) *% 0x9e37_79b9_7f4a_7c15;
+        return if (key == 0) 1 else key;
+    }
+
+    const OpKeyKind = enum(u32) {
+        retry_pending,
+        retry_undecided_isolate,
+        retry_backpressured_isolate,
+        retry_rejected_isolate,
+        retry_undecided_chain,
+        retry_backpressured_chain,
+        retry_stale_chain,
+        retry_rejected_chain,
+        abandonment_competing,
+        terminal_failure_isolate,
+        terminal_failure_chain,
+        recovery_isolate,
+        recovery_chain,
+        recovery_reconnect,
+        recovery_start,
+        recovery_chosen,
+        recovery_command,
+    };
+
+    fn operationalDedupKey(lost_host: u8, epoch: u32, tag: OpKeyKind) u64 {
+        var key: u64 = @as(u64, lost_host) *% 0x9e37_79b9_7f4a_7c15;
+        key ^= @as(u64, epoch) *% 0xbf58_476d_1ce4_e5b9;
+        key ^= @as(u64, @intFromEnum(tag)) *% 0x94d0_49bb_1331_11eb;
+        key ^= 0x517c_c1b7_2722_0a95;
+        return if (key == 0) 1 else key;
+    }
+
+    fn emitOperational(
+        self: *IndexLogic,
+        lost_host: u8,
+        epoch: u32,
+        kind: OperationalKind,
+        detail: []const u8,
+        dedup_key: u64,
+    ) void {
+        const emitter = self.lifecycle orelse return;
+        emitter.operational(
+            .{ .lost_host_id = lost_host, .epoch = epoch },
+            kind,
+            detail,
+            dedup_key,
+        );
+    }
+
+    fn emitOperationalOnce(
+        self: *IndexLogic,
+        key_ptr: *u64,
+        lost_host: u8,
+        epoch: u32,
+        kind: OperationalKind,
+        detail: []const u8,
+        dedup_key: u64,
+    ) bool {
+        if (key_ptr.* == dedup_key) return false;
+        key_ptr.* = dedup_key;
+        self.emitOperational(lost_host, epoch, kind, detail, dedup_key);
+        return true;
+    }
+
+    /// Records one paced retry attempt for a pending target. The pass counter
+    /// and bounded backoff are deterministic; the operational line is emitted
+    /// once per distinct retry episode key so repeated ticks cannot flood it.
+    fn recordTargetRetry(
+        self: *IndexLogic,
+        target: *PendingTarget,
+        now_ns: u64,
+        pass: u64,
+        tag: OpKeyKind,
+        detail: []const u8,
+        force: bool,
+    ) bool {
+        if (!force and !retryPassDue(pass, target.retry_last_pass, target.retry_backoff_ticks)) {
+            return false;
+        }
+        target.last_retry_tick = now_ns;
+        target.retry_last_pass = pass;
+        target.retry_backoff_ticks = nextRetryBackoff(target.retry_backoff_ticks);
+        const key = operationalDedupKey(target.lost_host, target.epoch, tag);
+        _ = self.emitOperationalOnce(
+            &target.op_log_dedup_key,
+            target.lost_host,
+            target.epoch,
+            .retry,
+            detail,
+            key,
+        );
+        return true;
+    }
+
+    fn resetTargetRetry(target: *PendingTarget) void {
+        target.retry_last_pass = 0;
+        target.retry_backoff_ticks = 0;
+        target.backpressured = false;
+        target.op_log_dedup_key = 0;
+    }
+
+    fn noteTargetRecovery(self: *IndexLogic, target: *PendingTarget, detail: []const u8, tag: OpKeyKind) void {
+        target.retry_last_pass = 0;
+        target.retry_backoff_ticks = 0;
+        target.backpressured = false;
+        target.rejected_pass = 0;
+        const key = operationalDedupKey(target.lost_host, target.epoch, tag);
+        _ = self.emitOperationalOnce(
+            &target.op_log_dedup_key,
+            target.lost_host,
+            target.epoch,
+            .recovery,
+            detail,
+            key,
+        );
+    }
+
+    fn emitTargetTerminalFailure(
+        self: *IndexLogic,
+        target: *PendingTarget,
+        err: anyerror,
+        prefix: []const u8,
+    ) void {
+        var buf: [160]u8 = undefined;
+        const detail = std.fmt.bufPrint(&buf, "{s}: {s}", .{ prefix, @errorName(err) }) catch prefix;
+        const key = operationalDedupKey(target.lost_host, target.epoch, .terminal_failure_isolate);
+        _ = self.emitOperationalOnce(
+            &target.op_log_dedup_key,
+            target.lost_host,
+            target.epoch,
+            .terminal_failure,
+            detail,
+            key,
+        );
+    }
+
+    fn recordChainRetry(
+        self: *IndexLogic,
+        drive: *ChainDrive,
+        now_ns: u64,
+        pass: u64,
+        tag: OpKeyKind,
+        detail: []const u8,
+        force: bool,
+    ) bool {
+        if (!force and !retryPassDue(pass, drive.retry_last_pass, drive.retry_backoff_ticks)) {
+            return false;
+        }
+        drive.last_retry_tick = now_ns;
+        drive.retry_last_pass = pass;
+        drive.retry_backoff_ticks = nextRetryBackoff(drive.retry_backoff_ticks);
+        const key = operationalDedupKey(drive.lost_host, drive.epoch, tag);
+        _ = self.emitOperationalOnce(
+            &drive.op_log_dedup_key,
+            drive.lost_host,
+            drive.epoch,
+            .retry,
+            detail,
+            key,
+        );
+        return true;
+    }
+
+    fn resetChainRetry(drive: *ChainDrive) void {
+        drive.retry_last_pass = 0;
+        drive.retry_backoff_ticks = 0;
+        drive.backpressured = false;
+        drive.op_log_dedup_key = 0;
+    }
+
+    fn noteChainRecovery(self: *IndexLogic, drive: *ChainDrive, detail: []const u8) void {
+        drive.retry_last_pass = 0;
+        drive.retry_backoff_ticks = 0;
+        drive.backpressured = false;
+        const key = operationalDedupKey(drive.lost_host, drive.epoch, .recovery_chain);
+        _ = self.emitOperationalOnce(
+            &drive.op_log_dedup_key,
+            drive.lost_host,
+            drive.epoch,
+            .recovery,
+            detail,
+            key,
+        );
+    }
+
+    fn emitChainTerminalFailure(self: *IndexLogic, drive: *ChainDrive, err: anyerror) void {
+        var buf: [160]u8 = undefined;
+        const detail = std.fmt.bufPrint(&buf, "chain planning failed: {s}", .{@errorName(err)}) catch "chain planning failed";
+        const key = operationalDedupKey(drive.lost_host, drive.epoch, .terminal_failure_chain);
+        _ = self.emitOperationalOnce(
+            &drive.op_log_dedup_key,
+            drive.lost_host,
+            drive.epoch,
+            .terminal_failure,
+            detail,
+            key,
+        );
+    }
+
+    const TargetElection = struct {
+        elected_host: ?u8 = null,
+        role: SurvivorRole = .observer,
+    };
+
+    /// The same election rule used by live targets and restart recovery: the
+    /// lowest-numbered non-silent reachable host is the sole elected
+    /// initiator/capturer while quorum holds. A chain that is already applied
+    /// makes the elected host its capturer (if it moved the chain) or adopter.
+    fn computeTargetElection(
+        self: *IndexLogic,
+        lost: u8,
+        epoch: u32,
+        quorum_ok: bool,
+        elected: ?u8,
+        applied: bool,
+    ) TargetElection {
+        const own = self.ownHost();
+        var result: TargetElection = .{};
+        if (!quorum_ok) return result;
+        const e = elected orelse return result;
+        if (e == lost) return result;
+        result.elected_host = e;
+        if (e != own) return result;
+        if (applied) {
+            if (self.chainOf(lost, epoch)) |chain| {
+                if (chain.finished) {
+                    result.role = .observer;
+                } else if (chain.last_host == own) {
+                    result.role = .capturer;
+                } else {
+                    result.role = .adopter;
+                }
+            } else {
+                result.role = .capturer;
+            }
+        } else {
+            result.role = .initiator;
+        }
+        return result;
+    }
+
+    /// Reconciles an in-flight isolate proposal against the local status ring
+    /// and the applied registries. Returns true when the proposal was resolved
+    /// (rejected, abandoned, applied, or stale) and false while it remains
+    /// undecided. A rejected proposal is only re-proposed on a later pass after
+    /// link/silence state is re-read by the caller.
+    fn reconcilePendingProposal(
+        self: *IndexLogic,
+        target: *PendingTarget,
+        own: u8,
+        now_ns: u64,
+        pass: u64,
+    ) bool {
+        const pos = target.isolate_position orelse return true;
+        const log = &self.logs[own];
+        const lost = target.lost_host;
+        const epoch = target.epoch;
+
+        var reason: enum { none, in_flight, rejected, applied } = .none;
+        if (pos >= log.status.tail) {
+            reason = .in_flight;
+        } else if (pos >= log.status.head) {
+            const status = log.statusAt(pos).status;
+            switch (status) {
+                .none => reason = .in_flight,
+                .rejected => reason = .rejected,
+                .committed => {
+                    if (log.applied_head < pos) {
+                        reason = .in_flight;
+                    } else {
+                        reason = if (self.logs[own].chains.getPtr(
+                            state.ChainKey{ .lost_host = lost, .epoch = epoch },
+                        ) != null) .applied else .rejected;
+                    }
+                },
+            }
+        } else {
+            if (log.applied_head <= pos) {
+                reason = .in_flight;
+            } else {
+                reason = if (self.logs[own].chains.getPtr(
+                    state.ChainKey{ .lost_host = lost, .epoch = epoch },
+                ) != null) .applied else .rejected;
+            }
+        }
+
+        switch (reason) {
+            .none => return false,
+            .in_flight => {
+                // Another author's isolation may have won while our record is
+                // still undecided; abandon the proposal for this epoch.
+                const competing = self.hasIsolation(lost, epoch) and
+                    self.logs[own].chains.getPtr(state.ChainKey{ .lost_host = lost, .epoch = epoch }) == null;
+                if (competing) {
+                    target.abandoned = true;
+                    target.proposal_rejected = true;
+                    target.isolate_position = null;
+                    target.isolate_slice = null;
+                    target.cutoff = null;
+                    target.rejected_pass = pass;
+                    const key = operationalDedupKey(lost, epoch, .abandonment_competing);
+                    _ = self.emitOperationalOnce(
+                        &target.op_log_dedup_key,
+                        lost,
+                        epoch,
+                        .abandonment,
+                        "competing isolation won the epoch; proposal abandoned",
+                        key,
+                    );
+                    return true;
+                }
+                _ = self.recordTargetRetry(
+                    target,
+                    now_ns,
+                    pass,
+                    .retry_undecided_isolate,
+                    "in-flight isolate undecided; retry paced",
+                    false,
+                );
+                return false;
+            },
+            .applied => {
+                target.isolate_position = null;
+                target.isolate_slice = null;
+                target.rejected_pass = 0;
+                target.proposal_rejected = false;
+                resetTargetRetry(target);
+                return true;
+            },
+            .rejected => {
+                target.isolate_position = null;
+                target.isolate_slice = null;
+                target.cutoff = null;
+                target.rejected_pass = pass;
+                target.proposal_rejected = true;
+                const competing = self.hasIsolation(lost, epoch) or self.chainOf(lost, epoch) != null;
+                if (competing) {
+                    target.abandoned = true;
+                    const key = operationalDedupKey(lost, epoch, .abandonment_competing);
+                    _ = self.emitOperationalOnce(
+                        &target.op_log_dedup_key,
+                        lost,
+                        epoch,
+                        .abandonment,
+                        "competing isolation already won the epoch; proposal abandoned",
+                        key,
+                    );
+                } else {
+                    target.abandoned = false;
+                    _ = self.recordTargetRetry(
+                        target,
+                        now_ns,
+                        pass,
+                        .retry_rejected_isolate,
+                        "isolate rejected; re-checking silence before re-proposal",
+                        true,
+                    );
+                }
+                return true;
+            },
+        }
+    }
+
+    /// One survivor scheduling pass driven by the index wheel's silence sweep.
+    /// The caller has already marked silent links and built the reachability
+    /// view from this thread's link table.
+    ///
+    /// Pending targets are refreshed for `(lost_host, epoch)`, election and
+    /// failover transitions are logged as operational events, and at most one
+    /// `isolate` record is planned for the lowest silent host whose target is
+    /// owned by this thread, has quorum, is the elected initiator, and whose
+    /// local replica is ready. The caller commits the returned plan.
+    pub fn onSurvivorTick(
+        self: *IndexLogic,
+        view: SurvivorView,
+        now_ns: u64,
+    ) PlanError!?PlanSeq {
+        const own = self.ownHost();
+        if (self.logs.len == 0 or self.states.len == 0) return null;
+        if (own >= self.logs.len or own >= self.states.len) return null;
+        if (self.recovery_pending) return null;
+
+        self.isolation.survivor_pass +%= 1;
+        if (self.isolation.survivor_pass == 0) self.isolation.survivor_pass = 1;
+        const pass = self.isolation.survivor_pass;
+
+        // 1. Drop targets whose host reconnected before a proposal or whose
+        // epoch was superseded without an applied isolation. Once an
+        // isolation applied, the target stays so the chain survives reconnect.
+        var i: usize = 0;
+        while (i < self.isolation.targets.items.len) {
+            const target = &self.isolation.targets.items[i];
+            const lost = target.lost_host;
+            if (lost >= self.states.len or lost == own) {
+                _ = self.isolation.targets.swapRemove(i);
+                continue;
+            }
+            const reachable = self.hostReachable(view, lost);
+            const applied = self.hasIsolation(lost, target.epoch) or self.chainOf(lost, target.epoch) != null;
+            if (reachable and !applied) {
+                const key = operationalDedupKey(lost, target.epoch, .recovery_reconnect);
+                _ = self.emitOperationalOnce(
+                    &target.op_log_dedup_key,
+                    lost,
+                    target.epoch,
+                    .recovery,
+                    "silent peer reconnected; pending target cancelled",
+                    key,
+                );
+                _ = self.isolation.targets.swapRemove(i);
+                continue;
+            }
+            const current_epoch = state.epochOf(self.states[lost].state);
+            if (target.epoch != current_epoch and !applied) {
+                _ = self.isolation.targets.swapRemove(i);
+                continue;
+            }
+            i += 1;
+        }
+
+        // 2. Enumerate silent hosts in ascending host_id order and keep one
+        // pending target per observed silent target.
+        var host: usize = 0;
+        while (host < self.logs.len) : (host += 1) {
+            const h: u8 = @intCast(host);
+            if (!view.silent.isSet(h) or h == own) continue;
+            if (self.findTargetForHost(h) != null) continue;
+            const epoch = state.epochOf(self.states[h].state);
+            if (self.hasIsolation(h, epoch)) continue;
+            if (self.states[h].terminal != 0) {
+                const terminal_epoch = state.epochOf(self.states[h].terminal);
+                if (epoch == terminal_epoch + 1 and self.chainOf(h, terminal_epoch) != null) continue;
+            }
+            try self.isolation.targets.append(self.ctrl.allocator, .{
+                .lost_host = h,
+                .epoch = epoch,
+            });
+        }
+
+        // 3. Election: quorum of reachable hosts first, then the lowest-numbered
+        // non-silent reachable host as sole initiator. Only this thread's own
+        // target role uses the election to decide whether it may author.
+        // In-flight isolate proposals are reconciled first: rejected or stale
+        // points are dropped, competing winners abandon the proposal, and
+        // undecided records pace their retries on the wheel passes.
+        const quorum_ok = self.reachableCount(view) >= self.quorum();
+        const elected: ?u8 = if (quorum_ok) self.electedInitiator(view) else null;
+
+        for (self.isolation.targets.items) |*target| {
+            const lost = target.lost_host;
+            if (lost >= self.logs.len) continue;
+
+            if (target.isolate_position != null) {
+                _ = self.reconcilePendingProposal(target, own, now_ns, pass);
+            }
+
+            const applied = self.hasIsolation(lost, target.epoch) or self.chainOf(lost, target.epoch) != null;
+            if (target.proposal_rejected and !target.abandoned and applied and
+                self.logs[own].chains.getPtr(
+                    state.ChainKey{ .lost_host = lost, .epoch = target.epoch },
+                ) == null)
+            {
+                // A rejected proposal whose epoch was won by another author is
+                // abandoned even if the competing record landed after the
+                // rejection was first observed.
+                target.abandoned = true;
+                target.isolate_position = null;
+                target.isolate_slice = null;
+                target.cutoff = null;
+                const key = operationalDedupKey(lost, target.epoch, .abandonment_competing);
+                _ = self.emitOperationalOnce(
+                    &target.op_log_dedup_key,
+                    lost,
+                    target.epoch,
+                    .abandonment,
+                    "competing isolation already won the epoch; proposal abandoned",
+                    key,
+                );
+            }
+            const old_elected = target.elected_host;
+            const old_role = target.role;
+
+            const election = self.computeTargetElection(
+                lost,
+                target.epoch,
+                quorum_ok,
+                elected,
+                applied,
+            );
+            const new_elected = election.elected_host;
+            const new_role = election.role;
+
+            if (self.chainOf(lost, target.epoch)) |chain| {
+                target.applied_host = chain.last_host;
+                target.applied_slice = chain.last_state;
+            }
+
+            target.elected_host = new_elected;
+            target.role = new_role;
+
+            if (old_elected != new_elected or old_role != new_role) {
+                if (new_elected != null) {
+                    var kind: OperationalKind = .election;
+                    if (old_elected) |old| {
+                        if (old != new_elected.? and !self.hostReachable(view, old)) {
+                            kind = .failover;
+                        }
+                    }
+                    const key = transitionDedupKey(lost, target.epoch, old_elected, new_elected, new_role);
+                    if (key != target.log_dedup_key) {
+                        target.log_dedup_key = key;
+                        if (self.lifecycle) |emitter| {
+                            const detail: []const u8 = switch (kind) {
+                                .failover => "elected next survivor to adopt the chain",
+                                else => switch (new_role) {
+                                    .observer => "elected survivor observer",
+                                    .initiator => "elected isolation initiator",
+                                    .capturer => "elected chain capturer",
+                                    .adopter => "elected chain adopter",
+                                },
+                            };
+                            emitter.operational(
+                                .{ .lost_host_id = lost, .epoch = target.epoch },
+                                kind,
+                                detail,
+                                key,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!quorum_ok) return null;
+
+        // 4. Select work in ascending silent-target order. Only the elected
+        // initiator for a target may author its isolate, and only after its
+        // local replica of the lost host log is ready.
+        host = 0;
+        while (host < self.logs.len) : (host += 1) {
+            const h: u8 = @intCast(host);
+            if (!view.silent.isSet(h) or h == own) continue;
+            const target = self.findTargetForHost(h) orelse continue;
+            if (target.abandoned) continue;
+            if (target.role != .initiator or target.elected_host != own) continue;
+            if (self.hasIsolation(h, target.epoch) or self.chainOf(h, target.epoch) != null) continue;
+            if (target.epoch != state.epochOf(self.states[h].state)) continue;
+            // A rejection observed on this pass re-reads link/silence state
+            // here and waits for the next retry pass before re-proposing.
+            if (target.rejected_pass == pass) continue;
+
+            // Strictly one in-flight isolate proposal per target.
+            if (target.isolate_position != null) continue;
+
+            // Backpressured plans wait for the bounded backoff unless the
+            // authoring log has capacity again.
+            if (target.backpressured and !self.logs[own].canAccept() and
+                !retryPassDue(pass, target.retry_last_pass, target.retry_backoff_ticks))
+            {
+                continue;
+            }
+
+            const proposal = self.proposedIsolation(h) orelse {
+                target.cutoff = null;
+                _ = self.recordTargetRetry(
+                    target,
+                    now_ns,
+                    pass,
+                    .retry_pending,
+                    "pending target held: local replica not ready",
+                    false,
+                );
+                continue;
+            };
+
+            const seq = self.onMutation(own, .{ .isolate = proposal }) catch |err| {
+                target.last_retry_tick = now_ns;
+                if (err == error.Backpressured) {
+                    target.backpressured = true;
+                    _ = self.recordTargetRetry(
+                        target,
+                        now_ns,
+                        pass,
+                        .retry_backpressured_isolate,
+                        "isolate plan backpressured; retry paced",
+                        true,
+                    );
+                    return err;
+                }
+                self.emitTargetTerminalFailure(target, err, "isolate planning failed");
+                return err;
+            };
+            const last = seq.items[seq.len - 1];
+            const had_retry = target.retry_backoff_ticks != 0 or
+                target.retry_last_pass != 0 or
+                target.backpressured or
+                target.op_log_dedup_key != 0;
+            if (had_retry) {
+                self.noteTargetRecovery(target, "pending target planned after retries", .recovery_isolate);
+                target.op_log_dedup_key = 0;
+            } else {
+                resetTargetRetry(target);
+            }
+            target.cutoff = proposal.lost_host_state_id;
+            target.isolate_position = last.position;
+            target.isolate_slice = last.slice;
+            target.planned_host = own;
+            target.planned_position = last.position;
+            target.planned_slice = last.slice;
+            target.planned_kind = null;
+            target.last_retry_tick = now_ns;
+            target.abandoned = false;
+            target.proposal_rejected = false;
+            return seq;
+        }
+        return null;
+    }
+
+    /// Startup survivor recovery after snapshot/WAL recovery and link
+    /// readiness. Scans applied chains whose recovered persisted `finished`
+    /// flag is false; finished chains are ignored for driving and never emit a
+    /// second `isolation_finish`. Under the same quorum/election rules as a
+    /// live target, an unfinished chain this survivor is the elected
+    /// initiator/capturer/adopter for is enqueued into the runtime pending
+    /// chain set and resumes from the chain's recorded applied position
+    /// (`last_host`/`last_state`, `position`, members/parked as recovered).
+    ///
+    /// Returns true once the recovery pass ran; false while links are not
+    /// ready to establish quorum, leaving the gate closed for a later attempt.
+    pub fn resumeRecoveredChains(
+        self: *IndexLogic,
+        view: SurvivorView,
+        now_ns: u64,
+    ) !bool {
+        const own = self.ownHost();
+        if (self.logs.len == 0 or self.states.len == 0) return false;
+        if (own >= self.logs.len or own >= self.states.len) return false;
+        if (!self.recovery_pending) return true;
+
+        const quorum_ok = self.reachableCount(view) >= self.quorum();
+        if (!quorum_ok) return false;
+        const elected = self.electedInitiator(view);
+
+        for (self.logs) |*log| {
+            var it = log.chains.iterator();
+            while (it.next()) |bucket| {
+                const lost = bucket.key.lost_host;
+                const epoch = bucket.key.epoch;
+                if (lost >= self.states.len or lost == own) continue;
+                // Only process the first replica holding this chain key.
+                const first = self.chainOf(lost, epoch) orelse continue;
+                if (first != &bucket.val) continue;
+                // The persisted recovered flag is the sole authority for
+                // whether the chain is finished.
+                if (first.finished) continue;
+
+                var target: *PendingTarget = undefined;
+                if (self.findTarget(lost, epoch)) |existing| {
+                    target = existing;
+                } else {
+                    try self.isolation.targets.append(self.ctrl.allocator, .{
+                        .lost_host = lost,
+                        .epoch = epoch,
+                    });
+                    target = &self.isolation.targets.items[self.isolation.targets.items.len - 1];
+                }
+                const election = self.computeTargetElection(lost, epoch, quorum_ok, elected, true);
+                target.elected_host = election.elected_host;
+                target.role = election.role;
+                target.applied_host = first.last_host;
+                target.applied_slice = first.last_state;
+                target.last_retry_tick = now_ns;
+
+                const start_key = operationalDedupKey(lost, epoch, .recovery_start);
+                self.emitOperational(
+                    lost,
+                    epoch,
+                    .recovery,
+                    "survivor recovery start: scanning unfinished recovered chain",
+                    start_key,
+                );
+
+                if (!self.drivesChainEligible(lost, epoch, first)) continue;
+                if (self.findChainDrive(lost, epoch) == null) {
+                    try self.isolation.chains.append(self.ctrl.allocator, .{
+                        .lost_host = lost,
+                        .epoch = epoch,
+                        .recovered = true,
+                        .last_retry_tick = now_ns,
+                    });
+                }
+                const chosen_key = operationalDedupKey(lost, epoch, .recovery_chosen);
+                self.emitOperational(
+                    lost,
+                    epoch,
+                    .recovery,
+                    "chosen recovered chain for resume from applied position",
+                    chosen_key,
+                );
+            }
+        }
+
+        self.recovery_pending = false;
+        return true;
+    }
+
+    fn findChainDrive(self: *IndexLogic, lost_host: u8, epoch: u32) ?*ChainDrive {
+        for (self.isolation.chains.items) |*drive| {
+            if (drive.lost_host == lost_host and drive.epoch == epoch) return drive;
+        }
+        return null;
+    }
+
+    fn targetAdoptedByOwn(self: *const IndexLogic, lost_host: u8, epoch: u32) bool {
+        const own = self.ownHost();
+        for (self.isolation.targets.items) |*target| {
+            if (target.lost_host != lost_host or target.epoch != epoch) continue;
+            if (target.elected_host != own) continue;
+            return target.role == .capturer or target.role == .adopter;
+        }
+        return false;
+    }
+
+    fn drivesChainEligible(self: *const IndexLogic, lost_host: u8, epoch: u32, chain: *const state.ChainState) bool {
+        if (chain.finished) return false;
+        if (chain.last_host == self.ownHost()) return true;
+        return self.targetAdoptedByOwn(lost_host, epoch);
+    }
+
+    fn drivesChain(self: *const IndexLogic, lost_host: u8, epoch: u32, chain: *const state.ChainState) bool {
+        if (self.recovery_pending) return false;
+        return self.drivesChainEligible(lost_host, epoch, chain);
+    }
+
+    /// Builds the runtime drive list from the chains opened by applied
+    /// isolations. Only chains this survivor is the current capturer (or has
+    /// been elected to adopt) are driven; finished and foreign chains are
+    /// ignored. The chain map lives in the isolation author's log replica.
+    fn syncChainDrives(self: *IndexLogic) void {
+        var i: usize = 0;
+        while (i < self.isolation.chains.items.len) {
+            const drive = self.isolation.chains.items[i];
+            const chain = self.chainOf(drive.lost_host, drive.epoch) orelse {
+                _ = self.isolation.chains.swapRemove(i);
+                continue;
+            };
+            if (!self.drivesChain(drive.lost_host, drive.epoch, chain)) {
+                _ = self.isolation.chains.swapRemove(i);
+                continue;
+            }
+            i += 1;
+        }
+
+        for (self.logs) |*log| {
+            var it = log.chains.iterator();
+            while (it.next()) |bucket| {
+                const lost = bucket.key.lost_host;
+                const epoch = bucket.key.epoch;
+                if (lost >= self.states.len) continue;
+                if (!self.drivesChain(lost, epoch, &bucket.val)) continue;
+                if (self.findChainDrive(lost, epoch) != null) continue;
+                self.isolation.chains.append(self.ctrl.allocator, .{
+                    .lost_host = lost,
+                    .epoch = epoch,
+                }) catch {};
+            }
+        }
+        if (self.isolation.chains.items.len != 0 and
+            self.isolation.round_robin >= self.isolation.chains.items.len)
+        {
+            self.isolation.round_robin = 0;
+        }
+    }
+
+    const ChainPlanGate = enum { ready, wait };
+
+    fn clearChainPlan(drive: *ChainDrive) void {
+        drive.planned_host = null;
+        drive.planned_position = null;
+        drive.planned_slice = null;
+        drive.planned_kind = null;
+    }
+
+    fn dropStaleChainPlan(
+        self: *IndexLogic,
+        drive: *ChainDrive,
+        tag: OpKeyKind,
+        detail: []const u8,
+        now_realtime_ns: u64,
+    ) void {
+        const pos = drive.planned_position orelse 0;
+        clearChainPlan(drive);
+        drive.retry_last_pass = 0;
+        drive.retry_backoff_ticks = 0;
+        drive.backpressured = false;
+        drive.last_retry_tick = now_realtime_ns;
+        var key = operationalDedupKey(drive.lost_host, drive.epoch, tag);
+        key ^= (pos +% 1) *% 0x9e37_79b9_7f4a_7c15;
+        if (key == 0) key = 1;
+        _ = self.emitOperationalOnce(
+            &drive.op_log_dedup_key,
+            drive.lost_host,
+            drive.epoch,
+            .retry,
+            detail,
+            key,
+        );
+    }
+
+    /// Whether the chain's next command may be planned. A planned command is
+    /// in flight until its record applies locally and the chain's applied
+    /// point moves to it; a second plan is refused until then. A rejected or
+    /// superseded record is dropped so planning can resume from the chain's
+    /// current applied point.
+    fn chainPlanGate(
+        self: *IndexLogic,
+        drive: *ChainDrive,
+        chain: *const state.ChainState,
+        now_realtime_ns: u64,
+    ) ChainPlanGate {
+        const planned_host = drive.planned_host orelse return .ready;
+        if (chain.last_host == planned_host and
+            drive.planned_slice != null and
+            chain.last_state == drive.planned_slice.?)
+        {
+            clearChainPlan(drive);
+            return .ready;
+        }
+        const pos = drive.planned_position orelse return .ready;
+        const log = &self.logs[planned_host];
+        // The plan has not been committed to the log yet (or was reset):
+        // never author a second record for the same planned position.
+        if (pos >= log.status.tail) return .wait;
+        if (pos < log.status.head) {
+            if (log.applied_head >= pos) {
+                self.dropStaleChainPlan(
+                    drive,
+                    .retry_stale_chain,
+                    "stale chain command dropped; continuing from applied point",
+                    now_realtime_ns,
+                );
+                return .ready;
+            }
+            return .wait;
+        }
+        switch (log.statusAt(pos).status) {
+            .none => return .wait,
+            .rejected => {
+                self.dropStaleChainPlan(
+                    drive,
+                    .retry_rejected_chain,
+                    "rejected chain command dropped; continuing from applied point",
+                    now_realtime_ns,
+                );
+                return .ready;
+            },
+            .committed => {
+                // Still waiting for the decision to apply in log order.
+                if (log.applied_head < pos) return .wait;
+                // Applied without moving the chain (for example an apply-fence
+                // rejection): drop the stale point and continue from the
+                // chain's current applied state.
+                self.dropStaleChainPlan(
+                    drive,
+                    .retry_stale_chain,
+                    "stale chain command dropped; continuing from applied point",
+                    now_realtime_ns,
+                );
+                return .ready;
+            },
+        }
+    }
+
+    fn planChainCommand(
+        self: *IndexLogic,
+        drive: *ChainDrive,
+        chain: *const state.ChainState,
+        now_realtime_ns: u64,
+    ) PlanError!PlanSeq {
+        const own = self.ownHost();
+        const lost = drive.lost_host;
+        const st = self.states[lost];
+
+        const kind: ChainCommand.Kind = if (st.order.len() != 0)
+            .capture
+        else if (st.replay_queue.count() != 0)
+            .capture_compensate
+        else
+            .capture_finish;
+
+        const n: u32 = switch (kind) {
+            .capture, .capture_compensate => @intCast(@min(
+                sourceLength(st, kind),
+                @as(usize, capture_batch_max),
+            )),
+            .capture_finish => 0,
+        };
+
+        const point_host = chain.last_host;
+        const point_slice = chain.last_state;
+        const retry_time: u64 = if (kind == .capture)
+            plusDelay(now_realtime_ns, self.ctrl.cfg.compensation_delay.value()) catch |err| {
+                self.emitChainLifecycle(.{
+                    .kind = .capture,
+                    .lost_host = lost,
+                    .host_id = point_host,
+                    .host_state_id = point_slice,
+                    .n = n,
+                }, .commit, .err);
+                return err;
+            }
+        else
+            0;
+        const op: LogOp = switch (kind) {
+            .capture => .{ .capture = .{
+                .lost_host_id = lost,
+                .host_id = point_host,
+                .host_state_id = point_slice,
+                .n = n,
+                .retry_time = retry_time,
+            } },
+            .capture_compensate => .{ .capture_compensate = .{
+                .lost_host_id = lost,
+                .host_id = point_host,
+                .host_state_id = point_slice,
+                .n = n,
+            } },
+            .capture_finish => .{ .capture_finish = .{
+                .lost_host_id = lost,
+                .host_id = point_host,
+                .host_state_id = point_slice,
+            } },
+        };
+
+        const seq = try self.onMutation(own, op);
+        const last = seq.items[seq.len - 1];
+        drive.planned_host = own;
+        drive.planned_position = last.position;
+        drive.planned_slice = last.slice;
+        drive.planned_kind = kind;
+        drive.last_retry_tick = now_realtime_ns;
+        return seq;
+    }
+
+    /// One chain-planning pass. At most one chain command is planned across
+    /// all independently driven chains, starting at the round-robin cursor so
+    /// two lost hosts make progress in turn. The caller commits the returned
+    /// plan; `retry_time` is fixed here from the author's supplied clock.
+    pub fn onChainTick(self: *IndexLogic, now_realtime_ns: u64) PlanError!?PlanSeq {
+        const own = self.ownHost();
+        if (self.logs.len == 0 or self.states.len == 0) return null;
+        if (own >= self.logs.len or own >= self.states.len) return null;
+
+        self.isolation.chain_pass +%= 1;
+        if (self.isolation.chain_pass == 0) self.isolation.chain_pass = 1;
+        const pass = self.isolation.chain_pass;
+
+        self.syncChainDrives();
+        const count = self.isolation.chains.items.len;
+        if (count == 0) return null;
+
+        const start = self.isolation.round_robin % count;
+        var offset: usize = 0;
+        while (offset < count) : (offset += 1) {
+            const idx = (start + offset) % count;
+            const drive = &self.isolation.chains.items[idx];
+            const chain = self.chainOf(drive.lost_host, drive.epoch) orelse continue;
+            if (chain.finished) continue;
+            if (!self.drivesChain(drive.lost_host, drive.epoch, chain)) continue;
+            if (self.chainPlanGate(drive, chain, now_realtime_ns) == .wait) {
+                _ = self.recordChainRetry(
+                    drive,
+                    now_realtime_ns,
+                    pass,
+                    .retry_undecided_chain,
+                    "in-flight chain command undecided; retry paced",
+                    false,
+                );
+                continue;
+            }
+            if (drive.backpressured and !self.logs[own].canAccept() and
+                !retryPassDue(pass, drive.retry_last_pass, drive.retry_backoff_ticks))
+            {
+                continue;
+            }
+            const seq = self.planChainCommand(drive, chain, now_realtime_ns) catch |err| {
+                drive.last_retry_tick = now_realtime_ns;
+                if (err == error.Backpressured) {
+                    drive.backpressured = true;
+                    _ = self.recordChainRetry(
+                        drive,
+                        now_realtime_ns,
+                        pass,
+                        .retry_backpressured_chain,
+                        "chain command plan backpressured; retry paced",
+                        true,
+                    );
+                    return err;
+                }
+                self.emitChainTerminalFailure(drive, err);
+                return err;
+            };
+            const had_retry = drive.retry_backoff_ticks != 0 or
+                drive.retry_last_pass != 0 or
+                drive.backpressured or
+                drive.op_log_dedup_key != 0;
+            if (had_retry) {
+                self.noteChainRecovery(drive, "chain command planned after retries");
+                drive.op_log_dedup_key = 0;
+            } else {
+                resetChainRetry(drive);
+            }
+            if (drive.recovered and !drive.recovery_command_logged) {
+                var buf: [128]u8 = undefined;
+                const kind_name: []const u8 = if (drive.planned_kind) |k| @tagName(k) else "capture";
+                const detail = std.fmt.bufPrint(
+                    &buf,
+                    "resumed {s} command from recovered applied point",
+                    .{kind_name},
+                ) catch "resumed command from recovered applied point";
+                const key = operationalDedupKey(drive.lost_host, drive.epoch, .recovery_command);
+                self.emitOperational(drive.lost_host, drive.epoch, .recovery, detail, key);
+                drive.recovery_command_logged = true;
+            }
+            self.isolation.round_robin = (idx + 1) % count;
+            return seq;
+        }
+        return null;
     }
 
     fn previousSlice(self: *const IndexLogic, host: u8) u128 {
@@ -629,6 +2275,7 @@ pub const IndexLogic = struct {
     /// sessions untouched.
     pub fn onMutation(self: *IndexLogic, host: u8, op: LogOp) PlanError!PlanSeq {
         std.debug.assert(host < self.logs.len);
+        errdefer self.emitOpLifecycleError(host, op);
         const log = &self.logs[host];
 
         if (!log.canAccept()) return error.Backpressured;
@@ -706,6 +2353,10 @@ pub const IndexLogic = struct {
             const pushed = log.pushSlot(tick);
             const entry = log.entry(plan.position);
             entry.* = .{ .slice = plan.slice, .body = plan.body, .kind = plan.kind };
+
+            if (self.emitPlannedLifecycle(plan.host, plan.slice, plan.body) and !dev) {
+                self.markLifecycleCommitted(plan.host, plan.slice);
+            }
 
             if (dev) {
                 pushed.slot.decide(.committed);
@@ -1140,7 +2791,11 @@ pub const IndexLogic = struct {
         while (i < count) : (i += 1) {
             const slice = envelope.start_state_idx + i;
             const pos = state.sliceOf(slice);
-            if (pos < log.status.head or pos >= log.status.tail) return;
+            // A replica may already have covered a prefix of the envelope's
+            // range after applying it independently; skip those positions
+            // instead of aborting the rest of the bitmap.
+            if (pos < log.status.head) continue;
+            if (pos >= log.status.tail) return;
 
             const entry = log.entry(pos);
             if (entry.slice != slice) return;
@@ -1285,22 +2940,45 @@ pub const IndexLogic = struct {
                 self.collectChains();
             },
             .isolate => {
-                if (status != .committed) return;
-                if (!self.mayApply(host, slice)) return;
+                // Decode before any reject or apply-fence return: the stable
+                // rejection event still needs the isolation's own fields.
                 var r = binary.Reader.init(body);
                 const decoded = try decodeLogBody(&r, &.{});
                 const record = switch (decoded.op) {
                     .isolate => |v| v,
                     else => return error.CorruptInput,
                 };
-                try self.applyIsolate(host, slice, record);
+                const phase = self.lifecyclePhase(host);
+                if (status != .committed or !self.mayApply(host, slice)) {
+                    _ = self.takeLifecycleCommitted(host, slice);
+                    self.emitIsolateLifecycle(host, slice, record, phase, .rejected);
+                    return;
+                }
+                const authored = self.takeLifecycleCommitted(host, slice);
+                self.applyIsolate(host, slice, record) catch |err| {
+                    self.emitIsolateLifecycle(host, slice, record, phase, .err);
+                    return err;
+                };
+                if (!authored) {
+                    self.emitIsolateLifecycle(host, slice, record, phase, .applied);
+                }
             },
             .capture, .capture_compensate, .capture_finish => {
-                if (!self.mayApply(host, slice)) return;
                 var r = binary.Reader.init(body);
                 const decoded = try decodeLogBody(&r, &.{});
                 const record = chainCommandOf(decoded.op) orelse return error.CorruptInput;
-                try self.applyChainCommand(host, slice, record, status == .committed);
+                const phase = self.lifecyclePhase(host);
+                if (!self.mayApply(host, slice)) {
+                    _ = self.takeLifecycleCommitted(host, slice);
+                    self.emitChainLifecycle(record, phase, .rejected);
+                    return;
+                }
+                // A committed author record already emitted its commit event
+                // in commitMutation; applying it on the author's own log must
+                // not emit a second record.
+                const authored = self.takeLifecycleCommitted(host, slice);
+                const emit_step = !(authored and status == .committed);
+                try self.applyChainCommandInternal(host, slice, record, status == .committed, emit_step);
             },
             .compensate => {
                 if (status != .committed) return;
@@ -1439,6 +3117,39 @@ pub const IndexLogic = struct {
         cmd: ChainCommand,
         committed: bool,
     ) ApplyError!void {
+        return self.applyChainCommandInternal(author, slice, cmd, committed, true);
+    }
+
+    fn applyChainCommandInternal(
+        self: *IndexLogic,
+        author: u8,
+        slice: u128,
+        cmd: ChainCommand,
+        committed: bool,
+        emit_step: bool,
+    ) ApplyError!void {
+        const phase = self.lifecyclePhase(author);
+        const transitioned = self.applyChainCommandBody(author, slice, cmd, committed) catch |err| {
+            if (emit_step) self.emitChainLifecycle(cmd, phase, .err);
+            return err;
+        };
+        if (emit_step) {
+            self.emitChainLifecycle(
+                cmd,
+                phase,
+                if (committed) .applied else .rejected,
+            );
+        }
+        if (transitioned) self.emitIsolationFinish(author, cmd, .apply, .applied);
+    }
+
+    fn applyChainCommandBody(
+        self: *IndexLogic,
+        author: u8,
+        slice: u128,
+        cmd: ChainCommand,
+        committed: bool,
+    ) ApplyError!bool {
         const lost_host = cmd.lost_host;
         if (lost_host >= self.states.len or cmd.host_id >= self.logs.len) {
             return error.CorruptInput;
@@ -1455,7 +3166,7 @@ pub const IndexLogic = struct {
             if (is_current) {
                 try chain.parked.append(self.ctrl.allocator, .{ .host = author, .slice = slice });
             }
-            return;
+            return false;
         }
 
         if (!is_current) return error.CorruptInput;
@@ -1466,6 +3177,7 @@ pub const IndexLogic = struct {
             {
                 return error.CorruptInput;
             }
+            const was_finished = chain.finished;
             try chain.members.append(self.ctrl.allocator, slice);
             chain.finished = true;
             chain.last_host = author;
@@ -1473,7 +3185,7 @@ pub const IndexLogic = struct {
             chain.parked.clearRetainingCapacity();
             self.restartCaptureFinish(lost_host);
             self.collectChains();
-            return;
+            return !was_finished;
         }
 
         if (cmd.n == 0 or cmd.n > sourceLength(st, cmd.kind)) {
@@ -1500,6 +3212,7 @@ pub const IndexLogic = struct {
         chain.last_host = author;
         chain.last_state = slice;
         chain.parked.clearRetainingCapacity();
+        return false;
     }
 
     /// Applying a `Compensate`: the queued session leaves the queue and comes
@@ -1681,6 +3394,7 @@ pub const IndexLogic = struct {
         persisted: *const state.LogPersisted,
     ) !void {
         if (host >= self.logs.len) return error.CorruptInput;
+        self.recovery_pending = true;
         try self.ctrl.installLogPersisted(self.logs, host, persisted);
     }
 
@@ -1697,6 +3411,7 @@ pub const IndexLogic = struct {
     /// newest positions and rejects the rest. The caller has already loaded
     /// the pair snapshots and installed their consensus sections.
     pub fn recover(self: *IndexLogic, tails: []const RecoveryTail) ApplyError!void {
+        self.recovery_pending = true;
         const dev = self.isDev();
         const fleet: u16 = @intCast(self.logs.len);
         const window: usize = @intCast(self.logs[0].status.window());
@@ -2006,6 +3721,7 @@ pub const Fixture = struct {
     consensus: resources.Controller.Consensus = undefined,
     set: state.IndexState = undefined,
     set_ptrs: [1]*state.IndexState = undefined,
+    logger: *resources.LoggerStuff = undefined,
     logic: IndexLogic = undefined,
 
     pub fn init(self: *Fixture) !void {
@@ -2038,15 +3754,19 @@ pub const Fixture = struct {
             .compensators = config.Compensators.marker,
         };
         try self.ctrl.init(testing.allocator, &self.cfg);
+        self.logger = try self.ctrl.getInitLogger();
         self.consensus = try self.ctrl.initConsensus(1, self.cfg.ring_ops_exponent);
         try self.ctrl.initIndexState(&self.set);
         self.set_ptrs[0] = &self.set;
         self.logic = IndexLogic.init(&self.ctrl, &self.consensus, &self.set_ptrs, 0);
+        self.logic.lifecycle = LifecycleEmitter.init(self.logger, 0, 0);
     }
 
     pub fn deinit(self: *Fixture) void {
+        self.logic.deinitIsolation();
         self.ctrl.deinitConsensus(&self.consensus);
         self.ctrl.deinitIndexState(&self.set);
+        self.ctrl.releaseLogger(self.logger);
         self.ctrl.deinit();
         testing.allocator.free(self.dir);
         self.tmp.cleanup();
@@ -2146,6 +3866,7 @@ pub const ClusterFixture = struct {
     consensus: resources.Controller.Consensus = undefined,
     sets: [CLUSTER_HOSTS]state.IndexState = undefined,
     pointers: [CLUSTER_HOSTS]*state.IndexState = undefined,
+    logger: *resources.LoggerStuff = undefined,
     logic: IndexLogic = undefined,
 
     pub fn init(self: *ClusterFixture) !void {
@@ -2153,6 +3874,10 @@ pub const ClusterFixture = struct {
     }
 
     pub fn initWithBase(self: *ClusterFixture, base_interval: u32) !void {
+        try self.initAsHost(base_interval, 0);
+    }
+
+    pub fn initAsHost(self: *ClusterFixture, base_interval: u32, own: u16) !void {
         self.tmp = std.testing.tmpDir(.{});
         self.dir = try std.fmt.allocPrint(
             testing.allocator,
@@ -2169,6 +3894,7 @@ pub const ClusterFixture = struct {
             .ring_slots_capacity = 4096,
             .ring_ops_exponent = 4,
             .base_interval = base_interval,
+            .host_index = own,
             .wal = .{ .shmem = .{
                 .shm = shm,
                 .dir = self.dir,
@@ -2188,17 +3914,21 @@ pub const ClusterFixture = struct {
             .compensators = config.Compensators.marker,
         };
         try self.ctrl.init(testing.allocator, &self.cfg);
+        self.logger = try self.ctrl.getInitLogger();
         self.consensus = try self.ctrl.initConsensus(CLUSTER_HOSTS, self.cfg.ring_ops_exponent);
         for (&self.sets, 0..) |*st, i| {
             try self.ctrl.initIndexState(st);
             self.pointers[i] = st;
         }
         self.logic = IndexLogic.init(&self.ctrl, &self.consensus, &self.pointers, 0);
+        self.logic.lifecycle = LifecycleEmitter.init(self.logger, 0, 0);
     }
 
     pub fn deinit(self: *ClusterFixture) void {
+        self.logic.deinitIsolation();
         self.ctrl.deinitConsensus(&self.consensus);
         for (&self.sets) |*st| self.ctrl.deinitIndexState(st);
+        self.ctrl.releaseLogger(self.logger);
         self.ctrl.deinit();
         testing.allocator.free(self.dir);
         self.tmp.cleanup();

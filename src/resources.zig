@@ -2421,10 +2421,37 @@ pub const Controller = struct {
         self.closeViaRing(ring, task, self.takeSocket(sock));
     }
 
-    /// Opens a non-blocking client socket for a peer dial.
+    /// Opens a non-blocking client socket for a reverse compensator dial.
     pub fn dialTcp(self: *Self) !res_handle.SocketHandle {
         _ = self;
         return res_handle.adopt(try zigring.createTCPClientSocket(null));
+    }
+
+    /// Opens a non-blocking client socket for a peer dial, bound to the host's
+    /// configured `bind` address when one is configured. Binding the source
+    /// makes the advertised peer address match the source address the peer's
+    /// address check observes, including when multiple hosts share one machine
+    /// through distinct loopback addresses.
+    pub fn dialPeerTcp(self: *Self) !res_handle.SocketHandle {
+        const fd = try zigring.createTCPClientSocket(null);
+        errdefer _ = std.os.linux.close(fd);
+
+        const bind = self.cfg.bind;
+        if (bind.len == 0) return res_handle.adopt(fd);
+        const ip = if (std.mem.eql(u8, bind, "localhost"))
+            std.Io.net.Ip4Address.loopback(0)
+        else
+            try std.Io.net.Ip4Address.parse(bind, 0);
+        const local = posix.sockaddr.in{
+            .family = posix.AF.INET,
+            .port = 0,
+            .addr = @bitCast(ip.bytes),
+        };
+        const bind_res = std.os.linux.bind(fd, @ptrCast(&local), @sizeOf(posix.sockaddr.in));
+        if (std.os.linux.errno(bind_res) != .SUCCESS) {
+            return posix.unexpectedErrno(std.os.linux.errno(bind_res));
+        }
+        return res_handle.adopt(fd);
     }
 
     /// One index's client-connection pool. The caller must pass an
