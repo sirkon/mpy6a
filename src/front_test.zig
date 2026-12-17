@@ -119,11 +119,17 @@ pub const HandoffFixture = struct {
         return &self.peers[idx];
     }
 
-    /// Opens every index's accept gate, as `runThread` does before the index
-    /// reports `INITIALIZED`.
+    /// Opens every index's client accept gate, as an operational index does.
     pub fn openGates(self: *HandoffFixture) void {
         var k: u16 = 0;
-        while (k < self.cfg.indexes) : (k += 1) self.ctrl.setAccepting(k, true);
+        while (k < self.cfg.indexes) : (k += 1) self.ctrl.setClientAccepting(k, true);
+    }
+
+    /// Opens every index's peer accept gate (WAL recovery complete) while the
+    /// client gates stay closed.
+    pub fn openPeerGates(self: *HandoffFixture) void {
+        var k: u16 = 0;
+        while (k < self.cfg.indexes) : (k += 1) self.ctrl.setPeerAccepting(k, true);
     }
 
     /// A front context over `handoffs`. The ring is left unset: every path the
@@ -352,9 +358,12 @@ test "a peer greet for a closed index is rejected with not_accepting" {
         .compensators_digest = fx.ctrl.compensators_digest,
     }, &handshakes[0].greet);
 
-    // Index 1 never reported `INITIALIZED`, so its gate is closed: the
-    // candidate is answered with the reject instead of being handed over.
-    try std.testing.expect(!fx.ctrl.accepts(1));
+    // The client gate is open but the peer gate is closed: a peer greet is
+    // governed by the peer gate, so the candidate is still rejected with
+    // `not_accepting` instead of being handed over.
+    fx.ctrl.setClientAccepting(1, true);
+    try std.testing.expect(fx.ctrl.acceptsClient(1));
+    try std.testing.expect(!fx.ctrl.acceptsPeer(1));
     file.onGreetComplete(&ctx, 0);
 
     var reply_bytes: [cluster_transport.REPLY_LEN]u8 = undefined;
@@ -377,6 +386,50 @@ test "a peer greet for a closed index is rejected with not_accepting" {
     file.handleReplySend(&ctx, reply_idx, 0, cqe);
     try std.testing.expectEqual(file.PeerHandshake.State.free, handshakes[0].state);
     try std.testing.expect(!handshakes[0].fd.isHeld());
+}
+
+test "a peer greet is accepted through the peer gate while clients are refused" {
+    var fx: HandoffFixture = undefined;
+    try fx.initWithHosts(2);
+    defer fx.deinit();
+    // Ring 0 is the front's own; ring 1 is index 0's ring and ring 2 is
+    // index 1's ring.
+    try fx.openRings(3);
+
+    var handshakes: [1]file.PeerHandshake = .{.{ .state = .reading }};
+    var ctx = fx.postingCtx(&.{});
+    ctx.handshakes = &handshakes;
+
+    const pair = try socketPair();
+    handshakes[0].fd = fx.ctrl.adoptSocket(pair[0]);
+    var peer = fx.ctrl.adoptSocket(pair[1]);
+    defer fx.ctrl.closeSocket(&peer);
+
+    cluster_transport.encodeGreet(.{
+        .version = cluster_transport.VERSION,
+        .host_idx = 1,
+        .index_idx = 1,
+        .ring_ops_exponent = fx.cfg.ring_ops_exponent,
+        .compensators_digest = fx.ctrl.compensators_digest,
+    }, &handshakes[0].greet);
+
+    // Peer gate open after WAL recovery, client gate still closed during a
+    // non-operational restart: the peer handshake routes to the index.
+    fx.ctrl.setPeerAccepting(1, true);
+    try std.testing.expect(!fx.ctrl.acceptsClient(1));
+    file.onGreetComplete(&ctx, 0);
+
+    // The hand-over posted a PeerLink payload to index 1's ring (target ring
+    // 1 + index_idx = 2).
+    const cqe = file.cqeBefore(&fx.ctrl.rings[2].ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
+        return error.PeerLinkCqeTimeout;
+    try std.testing.expectEqual(messages.CrossTaskMessageIdx, cqe.taskIdx());
+    const slot: u32 = @intCast(cqe.res);
+    const payload = fx.ctrl.cross_slots.at(slot).PeerLink;
+    try std.testing.expectEqual(@as(u8, 1), payload.host_idx);
+    try std.testing.expectEqual(@as(u16, 1), payload.index_idx);
+    fx.ctrl.cross_slots.release(slot);
+    _ = std.os.linux.close(payload.fd);
 }
 
 test "a peer greet from another registry is refused" {
@@ -616,9 +669,12 @@ test "the gate skips an index that does not accept" {
     try fx.init();
     defer fx.deinit();
 
-    // Index 0 is closed, index 1 accepts: the round robin skips the first and
-    // leaves the cursor after the index it picked.
-    fx.ctrl.setAccepting(1, true);
+    // Peer gates do not affect client routing. Index 0 is closed to clients,
+    // index 1 accepts clients: the round robin skips the first and leaves the
+    // cursor after the index it picked even when both peer gates are open.
+    fx.ctrl.setPeerAccepting(0, true);
+    fx.ctrl.setPeerAccepting(1, true);
+    fx.ctrl.setClientAccepting(1, true);
     var table: [2]file.ClientHandoff = @splat(.{});
     var ctx = fx.ctx(&table);
     try std.testing.expectEqual(@as(u16, 0), ctx.round_robin);
@@ -627,9 +683,11 @@ test "the gate skips an index that does not accept" {
     try std.testing.expectEqual(@as(u16, 1), first.index);
     try std.testing.expectEqual(@as(u16, 0), ctx.round_robin);
 
-    // The cursor did not move past the closed index, so once index 0 opens it
-    // takes the next connection: a closed index never keeps its share away.
-    fx.ctrl.setAccepting(0, true);
+    // The cursor did not move past the closed index, so once index 0 opens its
+    // client gate it takes the next connection: a closed index never keeps its
+    // share away, and a closed peer gate never blocks a client.
+    fx.ctrl.setPeerAccepting(1, false);
+    fx.ctrl.setClientAccepting(0, true);
     const second = file.chooseClientIndex(&ctx, .{});
     try std.testing.expectEqual(@as(u16, 0), second.index);
     try std.testing.expectEqual(@as(u16, 1), ctx.round_robin);
@@ -653,7 +711,9 @@ test "nobody accepting answers not accepting" {
     try fx.init();
     defer fx.deinit();
 
-    // Every gate is still closed: no index has reported `INITIALIZED`.
+    // Every client gate is still closed; opening the peer gates (WAL
+    // recovery complete) does not route clients before operational readiness.
+    fx.openPeerGates();
     var table: [2]file.ClientHandoff = @splat(.{});
     var ctx = fx.ctx(&table);
 
@@ -671,6 +731,40 @@ test "nobody accepting answers not accepting" {
     }
 }
 
+test "a client greeting is refused with not_accepting while peer gates are open" {
+    var fx: HandoffFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    try fx.openRings(2);
+    // WAL recovery is complete for peers, but no index has reached operational
+    // client readiness.
+    fx.openPeerGates();
+
+    var table: [1]file.ClientHandoff = @splat(.{});
+    var ctx = fx.postingCtx(&table);
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    var accepted = try fx.connect();
+    file.routeAccepted(&ctx, &accepted);
+    var greet_storage: [64]u8 = undefined;
+    const greet = try file.encodeClientGreet(&greet_storage, "", 4, 1800);
+
+    const greeting = try file.runClientGreet(&ctx, fx.peerEnd(0).fd, greet, deadline);
+    try std.testing.expectEqual(@as(?u32, null), greeting.slot);
+    const decoded = try client_protocol.decode(greeting.body[0..greeting.len]);
+    const result = switch (decoded.args) {
+        .handshake_result => |value| value,
+        else => return error.UnexpectedAnswer,
+    };
+    const refusal = result.err orelse return error.ExpectedRefusal;
+    try std.testing.expectEqual(@backingInt(client_protocol.Code.not_accepting), refusal.code);
+
+    try std.testing.expect(!accepted.isHeld());
+    try std.testing.expectEqual(file.ClientHandoff.State.free, table[0].state);
+    var byte: [1]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), try posix.read(fx.peerEnd(0).fd, &byte));
+}
+
 test "an accepted client is greeted and posted to its index ring" {
     var fx: HandoffFixture = undefined;
     try fx.initWith(1, config.Compensators.marker, 5);
@@ -678,6 +772,10 @@ test "an accepted client is greeted and posted to its index ring" {
     // Ring 0 is the front's; rings 1 and 2 stand in for the two indexes.
     try fx.openRings(3);
     fx.openGates();
+    // Client routing follows client gates even while every peer gate stays
+    // closed.
+    try std.testing.expect(!fx.ctrl.acceptsPeer(0));
+    try std.testing.expect(!fx.ctrl.acceptsPeer(1));
 
     var table: [2]file.ClientHandoff = @splat(.{});
     var ctx = fx.postingCtx(&table);

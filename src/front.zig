@@ -740,9 +740,11 @@ pub fn onGreetComplete(ctx: *Ctx, entry_idx: u32) void {
                 beginReject(ctx, entry_idx, .compensators_mismatch);
                 return;
             }
-            // The accept gate is read before the entry posts: refusing here is
-            // cheaper than handing a socket to an index that would close it.
-            if (!ctx.ctrl.accepts(route.index_idx)) {
+            // The peer accept gate is read before the entry posts. It is
+            // independent of the client gate so inbound peer handshakes,
+            // replication and consensus stay available during a restart while
+            // the index refuses clients.
+            if (!ctx.ctrl.acceptsPeer(route.index_idx)) {
                 entry.state = .replying;
                 cancelDeadline(ctx, entry);
                 beginReject(ctx, entry_idx, .not_accepting);
@@ -1143,7 +1145,10 @@ pub fn chooseClientIndex(ctx: *Ctx, excluded: client_protocol.IndexSet) IndexCho
     while (tries < indexes) : (tries += 1) {
         const candidate = (ctx.round_robin + tries) % indexes;
         if (excluded.contains(candidate)) continue;
-        if (!ctx.ctrl.accepts(candidate)) continue;
+        // Client routing follows the per-index client gate, never the peer
+        // gate: an index that is replicating consensus during restart is still
+        // refused to new clients with `not_accepting`.
+        if (!ctx.ctrl.acceptsClient(candidate)) continue;
         ctx.round_robin = (candidate + 1) % indexes;
         return .{ .index = candidate };
     }

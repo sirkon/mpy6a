@@ -3984,7 +3984,7 @@ test "a peer link with a foreign ring exponent is rejected" {
     try testing.expect(!entry.fd.isHeld());
 }
 
-test "the peer link check reads the accept gate" {
+test "the peer link check reads the peer accept gate" {
     const testing = std.testing;
 
     var tmp = std.testing.tmpDir(.{});
@@ -3996,10 +3996,11 @@ test "the peer link check reads the accept gate" {
     try f.init(dir);
     defer f.deinit();
 
-    // A WAL that left `.serving` and a soft drain both drop the gate, so a
-    // candidate arriving then is refused on the spot: no entry is created and
-    // the peer reads end of stream.
-    f.ctrl.setAccepting(f.frame.index_idx, false);
+    // The peer gate is independent of the client gate: closing it refuses a
+    // candidate on the spot with no entry created and end of stream for the
+    // peer, even while the client gate stays open.
+    f.ctrl.setPeerAccepting(f.frame.index_idx, false);
+    try testing.expect(f.ctrl.acceptsClient(f.frame.index_idx));
     try testing.expectEqual(snapshot.Serve.serving, f.frame.snap.serve);
 
     const refused = try socketPair();
@@ -4017,9 +4018,9 @@ test "the peer link check reads the accept gate" {
     var byte: [1]u8 = undefined;
     try testing.expectEqual(@as(usize, 0), try std.posix.read(refused[1], &byte));
 
-    // The same candidate goes up once the gate opens: the check reads the
-    // gate itself, not the WAL state it is derived from.
-    f.ctrl.setAccepting(f.frame.index_idx, true);
+    // The same candidate goes up once the peer gate opens: the check reads the
+    // peer gate itself, not the WAL state or the client gate.
+    f.ctrl.setPeerAccepting(f.frame.index_idx, true);
     const accepted = try socketPair();
     defer _ = std.os.linux.close(accepted[1]);
     file.onPeerLink(&f.frame, .{
@@ -8255,6 +8256,27 @@ fn completeSurvivorChainPlan(f: *SurvivorFixture) !void {
     try f.pumpSends();
 }
 
+/// Completes the latest own-log chain plan (which may be on any configured
+/// own host, including the restarted host in crash-recovery tests).
+fn completeOwnRestartChainPlan(f: *SurvivorFixture) !void {
+    const own: u8 = @intCast(f.cfg.host_index);
+    const log = &f.logic.logs[own];
+    if (log.status.tail <= log.status.head) return error.NoChainPlan;
+    const pos = log.status.tail - 1;
+    const slice = log.entry(pos).slice;
+    if (log.statusAt(pos).status == .none) {
+        const voter: u8 = if (own == 0) 1 else 0;
+        f.logic.onDecision(own, voter, .{
+            .state_id = slice,
+            .decision = .confirmed,
+        });
+    }
+    const nop = try f.logic.onMutation(own, .nop);
+    f.logic.commitMutation(nop.slice(), 0, 0);
+    file.finishBatch(&f.frame, own);
+    try f.pumpSends();
+}
+
 test "index chain tick drives an applied isolation through capture_finish" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -9333,4 +9355,2697 @@ test "multiple lost hosts across independent indexes schedule chains independent
     try std.testing.expectEqual(@as(u64, 1), second.logic.logs[1].status.tail);
     try first.pumpSends();
     try second.pumpSends();
+}
+
+test "index restart crash recovery resumes own chain while recovery gate stays closed" {
+    var src_tmp = std.testing.tmpDir(.{});
+    defer src_tmp.cleanup();
+    const src_dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{src_tmp.sub_path[0..]});
+    defer std.testing.allocator.free(src_dir);
+    var tgt_tmp = std.testing.tmpDir(.{});
+    defer tgt_tmp.cleanup();
+    const tgt_dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tgt_tmp.sub_path[0..]});
+    defer std.testing.allocator.free(tgt_dir);
+
+    var source: SurvivorFixture = undefined;
+    try source.init(src_dir, 1, 0, 1);
+    defer source.deinit();
+
+    try seedSurvivorDirect(&source, 1, 2);
+    try source.apply(1, .{ .isolate = .{ .host_id = 1, .lost_host_state_id = 2 } }, 3);
+    source.logic.carrier = .{};
+    try std.testing.expect(source.logic.isSelfAuthoredChain(1, 0));
+    try std.testing.expect(!source.logic.chainOf(1, 0).?.finished);
+    try std.testing.expectEqual(@as(u32, 1), state.epochOf(source.sets[1].state));
+    try std.testing.expectEqual(@as(u128, 2), source.sets[1].terminal);
+    try std.testing.expectEqual(@as(u32, 2), source.sets[1].order.len());
+
+    var target: SurvivorFixture = undefined;
+    try target.init(tgt_dir, 1, 0, 1);
+    defer target.deinit();
+    try restoreSurvivorSnapshots(&target, &source);
+
+    try std.testing.expect(target.logic.isSelfAuthoredChain(1, 0));
+    try std.testing.expect(!target.logic.recoveryDone());
+    try std.testing.expectEqual(@as(u32, 1), state.epochOf(target.sets[1].state));
+    try std.testing.expectEqual(@as(u128, 2), target.sets[1].terminal);
+
+    const now: u64 = 10_000_000_000;
+    _ = try target.attachHealthy(2, now);
+    target.logic.beginRestart(1);
+    try std.testing.expectEqual(consensus_driver.RestartPhase.finalizing, target.logic.restartPhase());
+    try std.testing.expect(target.logic.restart_probe.branch == .immediate_finalization);
+    try std.testing.expect(!target.logic.recoveryDone());
+    // No second self_isolate was authored; the chain resumes from its applied
+    // isolate point.
+    try std.testing.expectEqual(@as(u64, 1), target.logic.logs[1].status.tail);
+
+    file.chainTickAt(&target.frame, 100);
+    try std.testing.expectEqual(@as(u64, 3), target.logic.logs[1].status.tail);
+    try std.testing.expectEqual(state.LogOpTag.base, target.logic.logs[1].entry(1).kind);
+    try std.testing.expectEqual(state.LogOpTag.capture, target.logic.logs[1].entry(2).kind);
+    try completeOwnRestartChainPlan(&target);
+    try std.testing.expectEqual(@as(u32, 0), target.sets[1].order.len());
+    try std.testing.expectEqual(@as(usize, 2), target.sets[1].replay_queue.count());
+    try std.testing.expectEqual(@as(u32, 1), state.epochOf(target.sets[1].state));
+
+    file.chainTickAt(&target.frame, 200);
+    try std.testing.expectEqual(state.LogOpTag.capture_finish, target.logic.logs[1].entry(target.logic.logs[1].status.tail - 1).kind);
+    try completeOwnRestartChainPlan(&target);
+
+    try std.testing.expectEqual(consensus_driver.RestartPhase.operational, target.logic.restartPhase());
+    try std.testing.expect(target.logic.restart_probe.finalized);
+    try std.testing.expect(target.logic.chainOf(1, 0).?.finished);
+    try std.testing.expectEqual(@as(u64, 1), target.logic.logs[1].status.tail);
+    try std.testing.expectEqual(@as(u32, 1), state.epochOf(target.sets[1].state));
+    try std.testing.expectEqual(@as(u128, 2), target.sets[1].terminal);
+    try std.testing.expectEqual(@as(usize, 2), target.sets[1].replay_queue.count());
+    // Phase 4 owns clearing the recovery gate.
+    try std.testing.expect(!target.logic.recoveryDone());
+    file.chainTickAt(&target.frame, 300);
+    try std.testing.expectEqual(@as(u64, 1), target.logic.logs[1].status.tail);
+}
+
+test "index restored finished own chain finalizes idempotently with no chain plan" {
+    var src_tmp = std.testing.tmpDir(.{});
+    defer src_tmp.cleanup();
+    const src_dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{src_tmp.sub_path[0..]});
+    defer std.testing.allocator.free(src_dir);
+    var tgt_tmp = std.testing.tmpDir(.{});
+    defer tgt_tmp.cleanup();
+    const tgt_dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tgt_tmp.sub_path[0..]});
+    defer std.testing.allocator.free(tgt_dir);
+
+    var source: SurvivorFixture = undefined;
+    try source.init(src_dir, 1, 0, 1);
+    defer source.deinit();
+
+    const new_epoch_start = state.atEpochStart(@as(u128, 3), 1);
+    const finish_slice = new_epoch_start + 2;
+    source.sets[1].terminal = 2;
+    source.sets[1].state = new_epoch_start;
+    const registry = try source.logic.logs[1].registry.getOrPut(.{ .host = 1, .epoch = 0 });
+    registry.value_ptr.* = .{ .host = 1, .epoch = 0, .slice = 2, .decided = true };
+    const chain = try source.logic.logs[1].chains.getOrPut(.{ .lost_host = 1, .epoch = 0 });
+    chain.value_ptr.* = .{
+        .terminal = 2,
+        .position = 1,
+        .last_host = 1,
+        .last_state = finish_slice,
+        .finished = true,
+    };
+    try chain.value_ptr.members.append(source.ctrl.allocator, 1);
+    try chain.value_ptr.members.append(source.ctrl.allocator, finish_slice);
+
+    var target: SurvivorFixture = undefined;
+    try target.init(tgt_dir, 1, 0, 1);
+    defer target.deinit();
+    try restoreSurvivorSnapshots(&target, &source);
+
+    try std.testing.expect(target.logic.isSelfAuthoredChain(1, 0));
+    try std.testing.expect(target.logic.chainOf(1, 0).?.finished);
+    const members_before = target.logic.chainOf(1, 0).?.members.items.len;
+
+    target.logic.beginRestart(1);
+    try std.testing.expectEqual(consensus_driver.RestartPhase.operational, target.logic.restartPhase());
+    try std.testing.expect(target.logic.restart_probe.finalized);
+    try std.testing.expect(target.logic.restart_probe.branch == .immediate_finalization);
+    try std.testing.expect(!target.logic.recoveryDone());
+    try std.testing.expectEqual(@as(u64, 1), target.logic.logs[1].status.tail);
+    try std.testing.expectEqual(@as(u32, 1), state.epochOf(target.sets[1].state));
+    try std.testing.expectEqual(@as(u128, 2), target.sets[1].terminal);
+
+    // Repeated finalization and chain passes drive nothing and emit no
+    // duplicate finish: the restored chain keeps its finished shape.
+    target.logic.restartFinalized();
+    target.logic.restartCaptureFinish(1);
+    target.logic.reconcileRestart(0);
+    try std.testing.expectEqual(consensus_driver.RestartPhase.operational, target.logic.restartPhase());
+    file.chainTickAt(&target.frame, 100);
+    try std.testing.expectEqual(@as(u64, 1), target.logic.logs[1].status.tail);
+    try std.testing.expectEqual(members_before, target.logic.chainOf(1, 0).?.members.items.len);
+    try std.testing.expect(target.logic.chainOf(1, 0).?.finished);
+    try std.testing.expect(!target.logic.recoveryDone());
+}
+
+const restart_phases = [_]consensus_driver.RestartPhase{
+    .isolating,
+    .awaiting_capture,
+    .finalizing,
+    .awaiting_finalize,
+};
+
+test "restart phases suppress compensation, session wheel, chain, and deliveries" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    try fx.install(1, null);
+
+    const queued_id = try createSession(&fx, deadline, "queued");
+    const wheel_id = try createSession(&fx, deadline, "wheel");
+    const deliver_id = try createSession(&fx, deadline, "deliver");
+
+    // A pending outbound delivery (record applied, not yet pumped) and a due
+    // replay-queue head plus an abandoned active session on the pulse wheel.
+    try compensateQueued(&fx, deliver_id, 1000);
+    const repeat_seq = try fx.logic.onMutation(0, .{ .repeat = .{
+        .session_id = queued_id,
+        .retry_time = 1,
+        .attempted = false,
+    } });
+    file.commitPlans(&fx.frame, 0, repeat_seq.slice());
+    file.finishBatch(&fx.frame, 0);
+    try testing.expectEqual(@as(usize, 1), fx.set.replay_queue.count());
+    const head = (try fx.frame.peekDueHead(0)) orelse return error.MissingDueHead;
+    const wheel_session = fx.set.sessions.get(wheel_id) orelse return error.MissingSession;
+    wheel_session.last_active_ns = 1;
+
+    for (restart_phases) |phase| {
+        fx.logic.beginRestart(0);
+        fx.logic.restart.phase = phase;
+        try testing.expect(fx.logic.restartBackgroundSuppressed());
+
+        const tail_before = fx.logic.logs[0].status.tail;
+        const queue_before = fx.set.replay_queue.count();
+        const sessions_before = fx.set.sessions.count();
+
+        file.compensationTick(&fx.frame);
+        try testing.expectEqual(tail_before, fx.logic.logs[0].status.tail);
+        try testing.expect((try fx.logic.onWheelTicker(0, head, .suitable)) == null);
+        file.chainTickAt(&fx.frame, resources.nowRealtimeNs());
+        try testing.expectEqual(tail_before, fx.logic.logs[0].status.tail);
+        file.onWheelDue(&fx.frame);
+        file.onWheelTick(&fx.frame);
+        try testing.expectEqual(tail_before, fx.logic.logs[0].status.tail);
+
+        // The session pulse wheel does not expire the abandoned session.
+        var i: usize = 0;
+        while (i < 8) : (i += 1) file.tickSessionWheel(&fx.frame, zigring.monotonicNs());
+        try testing.expect(fx.set.sessions.get(wheel_id) != null);
+        try testing.expectEqual(sessions_before, fx.set.sessions.count());
+        try testing.expectEqual(queue_before, fx.set.replay_queue.count());
+
+        // The pending compensated delivery is not started or sent.
+        file.drainClientConns(&fx.frame);
+        try testing.expectEqual(@as(usize, 0), fx.frame.pool.?.delivery_len);
+        try testing.expect(fx.frame.pool.?.findDelivery(1000) == null);
+        try testing.expectEqual(tail_before, fx.logic.logs[0].status.tail);
+    }
+
+    // Once operational, the same background work resumes: compensation plans
+    // a record and the pending delivery starts.
+    fx.logic.restart.phase = .operational;
+    file.syncClientReadiness(&fx.frame);
+    try testing.expect(fx.ctrl.acceptsClient(0));
+    const tail_before = fx.logic.logs[0].status.tail;
+    file.compensationTick(&fx.frame);
+    try testing.expect(fx.logic.logs[0].status.tail > tail_before);
+    file.drainClientConns(&fx.frame);
+    try testing.expect(fx.frame.pool.?.delivery_len != 0);
+    try testing.expect(fx.frame.pool.?.findDelivery(1000) != null);
+}
+
+test "restart phases suppress survivor chain ticking and survivor scheduling" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: SurvivorFixture = undefined;
+    try f.init(dir, 0, 0, 1);
+    defer f.deinit();
+
+    try seedSurvivorDirect(&f, 1, 1);
+    try f.apply(0, .{ .isolate = .{ .host_id = 1, .lost_host_state_id = 1 } }, 1);
+    f.logic.carrier = .{};
+    _ = try f.attachHealthy(2, zigring.monotonicNs());
+
+    const log = &f.logic.logs[0];
+    const chain_tail = log.status.tail;
+    for (restart_phases) |phase| {
+        f.logic.beginRestart(0);
+        f.logic.restart.phase = phase;
+        const before = log.status.tail;
+        file.chainTickAt(&f.frame, 100);
+        file.onWheelDue(&f.frame);
+        file.onWheelTick(&f.frame);
+        try testing.expectEqual(before, log.status.tail);
+        try testing.expectEqual(@as(u32, 1), f.sets[1].order.len());
+        try testing.expectEqual(@as(usize, 0), f.sets[0].replay_queue.count());
+    }
+    f.logic.restart.phase = .operational;
+    file.chainTickAt(&f.frame, 100);
+    try testing.expectEqual(chain_tail + 1, log.status.tail);
+    try f.pumpSends();
+
+    var s_tmp = std.testing.tmpDir(.{});
+    defer s_tmp.cleanup();
+    const s_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{s_tmp.sub_path[0..]});
+    defer testing.allocator.free(s_dir);
+
+    var g: SurvivorFixture = undefined;
+    try g.init(s_dir, 0, 0, 1);
+    defer g.deinit();
+
+    const window_ns: u64 = @intCast(g.cfg.isolation_window_ms.value());
+    const now: u64 = 10_000_000_000;
+    _ = try g.attachHealthy(1, now);
+    _ = try g.attachFailed(2, now - window_ns);
+
+    for (restart_phases) |phase| {
+        g.logic.beginRestart(0);
+        g.logic.restart.phase = phase;
+        file.sweepLinkSilence(&g.frame, now);
+        try testing.expectEqual(@as(u64, 1), g.logic.logs[0].status.tail);
+        try testing.expectEqual(@as(usize, 0), g.logic.isolation.targets.items.len);
+        const view = consensus_driver.SurvivorView{};
+        try testing.expect((try g.logic.onSurvivorTick(view, now)) == null);
+    }
+}
+
+test "restart phases suppress survivor recovery scheduling" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: SurvivorFixture = undefined;
+    try f.init(dir, 0, 0, 1);
+    defer f.deinit();
+
+    const now: u64 = 10_000_000_000;
+    _ = try f.attachHealthy(1, now);
+    _ = try f.attachHealthy(2, now);
+
+    f.logic.beginRecovery();
+    for (restart_phases) |phase| {
+        f.logic.beginRestart(0);
+        f.logic.restart.phase = phase;
+        file.resumeSurvivorChains(&f.frame, now);
+        try testing.expect(!f.logic.recoveryDone());
+    }
+    f.logic.restart.phase = .operational;
+    file.resumeSurvivorChains(&f.frame, now);
+    try testing.expect(f.logic.recoveryDone());
+}
+
+test "restart suppression and client readiness are per index thread" {
+    const testing = std.testing;
+
+    var tmp0 = std.testing.tmpDir(.{});
+    defer tmp0.cleanup();
+    const dir0 = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp0.sub_path[0..]});
+    defer testing.allocator.free(dir0);
+    var tmp1 = std.testing.tmpDir(.{});
+    defer tmp1.cleanup();
+    const dir1 = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp1.sub_path[0..]});
+    defer testing.allocator.free(dir1);
+
+    var first: SurvivorFixture = undefined;
+    try first.init(dir0, 0, 0, 2);
+    defer first.deinit();
+    var second: SurvivorFixture = undefined;
+    try second.init(dir1, 0, 1, 2);
+    defer second.deinit();
+
+    const window_ns: u64 = @intCast(first.cfg.isolation_window_ms.value());
+    const now: u64 = 10_000_000_000;
+    for ([_]*SurvivorFixture{ &first, &second }) |f| {
+        _ = try f.attachHealthy(1, now);
+        _ = try f.attachFailed(2, now - window_ns);
+        f.ctrl.setClientAccepting(f.frame.index_idx, false);
+        f.ctrl.setPeerAccepting(f.frame.index_idx, true);
+    }
+
+    // Index 0 is in a non-operational restart; index 1 is cold/idle.
+    first.logic.beginRestart(0);
+    first.logic.restart.phase = .isolating;
+    file.sweepLinkSilence(&first.frame, now);
+    file.sweepLinkSilence(&second.frame, now);
+    try testing.expectEqual(@as(u64, 1), first.logic.logs[0].status.tail);
+    try testing.expectEqual(@as(usize, 0), first.logic.isolation.targets.items.len);
+    try testing.expectEqual(@as(u64, 2), second.logic.logs[0].status.tail);
+
+    file.syncClientReadiness(&first.frame);
+    file.syncClientReadiness(&second.frame);
+    try testing.expect(!first.ctrl.acceptsClient(0));
+    try testing.expect(first.ctrl.acceptsPeer(0));
+    try testing.expect(second.ctrl.acceptsClient(1));
+    try testing.expect(second.ctrl.acceptsPeer(1));
+
+    // The restarted index opens its client gate only at `.operational`.
+    for (restart_phases) |phase| {
+        first.logic.restart.phase = phase;
+        file.syncClientReadiness(&first.frame);
+        try testing.expect(!first.ctrl.acceptsClient(0));
+        try testing.expect(first.ctrl.acceptsPeer(0));
+    }
+    first.logic.restart.phase = .operational;
+    file.syncClientReadiness(&first.frame);
+    try testing.expect(first.ctrl.acceptsClient(0));
+    try first.pumpSends();
+    try second.pumpSends();
+}
+
+test "restart non-operational phase refuses index client links even if gate is stale" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: SurvivorFixture = undefined;
+    try f.init(dir, 0, 0, 1);
+    defer f.deinit();
+    f.logic.beginRestart(0);
+    f.logic.restart.phase = .awaiting_capture;
+    f.ctrl.setClientAccepting(0, true);
+
+    const pair = try socketPair();
+    var handed = f.ctrl.adoptSocket(pair[0]);
+    var watcher = f.ctrl.adoptSocket(pair[1]);
+    defer f.ctrl.closeSocket(&watcher);
+
+    file.onClientLink(&f.frame, .{ .fd = f.ctrl.takeSocket(&handed), .index_idx = 0 });
+    try testing.expect(!handed.isHeld());
+    try testing.expect(try file.readsEndOfStream(f.ctrl.borrowSocket(&watcher)));
+}
+
+test "peer link handshakes are accepted during every non-operational restart phase" {
+    const testing = std.testing;
+
+    for (restart_phases) |phase| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+        defer testing.allocator.free(dir);
+
+        var f: SurvivorFixture = undefined;
+        try f.init(dir, 0, 0, 1);
+        defer f.deinit();
+
+        f.logic.beginRestart(0);
+        f.logic.restart.phase = phase;
+        f.ctrl.setPeerAccepting(0, true);
+        f.ctrl.setClientAccepting(0, false);
+
+        const pair = try socketPair();
+        defer _ = std.os.linux.close(pair[1]);
+        file.onPeerLink(&f.frame, .{
+            .fd = pair[0],
+            .host_idx = 1,
+            .index_idx = 0,
+            .version = cluster_transport.VERSION,
+            .ring_ops_exponent = f.ctrl.cfg.ring_ops_exponent,
+            .source_ok = true,
+        });
+        const entry = f.ctrl.link_tables[0].get(1) orelse return error.MissingLinkEntry;
+        try testing.expectEqual(cluster_transport.LinkState.greeting, entry.state);
+        var buf: [cluster_transport.REPLY_LEN]u8 = undefined;
+        const got = try std.posix.read(pair[1], &buf);
+        try testing.expectEqual(@as(usize, cluster_transport.REPLY_LEN), got);
+        try testing.expectEqual(cluster_transport.Verdict.ok, (try cluster_transport.decodeReply(&buf)).verdict);
+
+        const cqe = file.cqeBefore(&f.ctrl.rings[1].ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
+            return error.GreetingCqeTimeout;
+        file.stepCQE(&f.frame, cqe);
+        try testing.expectEqual(cluster_transport.LinkState.up, entry.state);
+        try testing.expect(!f.ctrl.acceptsClient(0));
+        try testing.expect(f.ctrl.acceptsPeer(0));
+        file.cancelKeepalive(&f.frame, entry);
+        f.ctrl.closeSocket(&entry.fd);
+    }
+}
+
+test "peer record apply and consensus voting continue during restart suppression" {
+    const testing = std.testing;
+
+    for (restart_phases) |phase| {
+        var author: file.ReplicaFixture = undefined;
+        try author.init(0);
+        defer author.deinit();
+        var replica: file.ReplicaFixture = undefined;
+        try replica.init(1);
+        defer replica.deinit();
+
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const to_replica = try author.attach(1, outward);
+
+        const inward = try socketPair();
+        defer _ = std.os.linux.close(inward[1]);
+        const to_author = try replica.attach(0, inward);
+
+        const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+        replica.logic.beginRestart(1);
+        replica.logic.restart.phase = phase;
+        replica.ctrl.setPeerAccepting(replica.frame.index_idx, true);
+        replica.ctrl.setClientAccepting(replica.frame.index_idx, true);
+        try testing.expect(replica.logic.restartBackgroundSuppressed());
+        try testing.expect(!replica.logic.clientReady());
+
+        file.recordClientOp(&author.frame, author.frame.pool.?, 0, .{
+            .op = .create,
+            .args = .{ .create = .{
+                .correlation_id = 1,
+                .compensator = "marker",
+                .payload = "peer",
+            } },
+        });
+
+        var record: [cluster_transport.FRAME_CAP]u8 = undefined;
+        var successor: [cluster_transport.FRAME_CAP]u8 = undefined;
+        try testing.expect(file.pumpSends(&author.frame, to_replica, deadline));
+        const record_len = try file.readFrame(outward[1], &record);
+        const successor_len = try file.readFrame(outward[1], &successor);
+        try testing.expectEqual(cluster_transport.OP_CREATE, record[21]);
+        try testing.expectEqual(cluster_transport.OP_NOP, successor[21]);
+
+        try to_author.reorder.push(0, record[0..record_len]);
+        file.drainFrames(&replica.frame, to_author);
+        try testing.expectEqual(@as(u64, 2), replica.logic.logs[0].status.tail);
+        try testing.expectEqual(state.OpStatus.none, replica.logic.logs[0].statusAt(1).status);
+
+        try to_author.reorder.push(1, successor[0..successor_len]);
+        file.drainFrames(&replica.frame, to_author);
+        try testing.expectEqual(@as(u64, 3), replica.logic.logs[0].status.tail);
+
+        // The suppressed replica still votes on the inbound peer record.
+        var vote: [cluster_transport.FRAME_CAP]u8 = undefined;
+        try testing.expect(file.pumpSends(&replica.frame, to_author, deadline));
+        const vote_len = try file.readFrame(inward[1], &vote);
+        try testing.expectEqual(cluster_transport.OP_DECISION, vote[21]);
+        try to_replica.reorder.push(0, vote[0..vote_len]);
+        file.drainFrames(&author.frame, to_replica);
+        try testing.expectEqual(@as(usize, 1), author.frame.data_sets[0].sessions.count());
+        try testing.expectEqual(@as(u128, 1), author.frame.data_sets[0].state);
+
+        // The author's carrier applies the replicated record on the suppressed
+        // replica too, while its restart phase stays non-operational.
+        var carrier: [cluster_transport.FRAME_CAP]u8 = undefined;
+        try testing.expect(file.pumpSends(&author.frame, to_replica, deadline));
+        const carrier_len = try file.readFrame(outward[1], &carrier);
+        try testing.expectEqual(cluster_transport.OP_NOP, carrier[21]);
+        try to_author.reorder.push(2, carrier[0..carrier_len]);
+        file.drainFrames(&replica.frame, to_author);
+        try testing.expectEqual(@as(usize, 1), replica.frame.data_sets[0].sessions.count());
+        try testing.expectEqual(author.frame.data_sets[0].state, replica.frame.data_sets[0].state);
+        try testing.expect(replica.logic.restartBackgroundSuppressed());
+        try testing.expect(!replica.ctrl.acceptsClient(replica.frame.index_idx));
+        try testing.expect(replica.ctrl.acceptsPeer(replica.frame.index_idx));
+    }
+}
+
+test "client readiness turns on automatically when the index reaches operational" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+
+    fx.ctrl.setClientAccepting(fx.frame.index_idx, false);
+    fx.ctrl.setPeerAccepting(fx.frame.index_idx, true);
+    fx.logic.beginRestart(0);
+    fx.logic.restart.phase = .finalizing;
+
+    // While non-operational, a wheel pass keeps the client gate closed and
+    // the peer gate open.
+    file.onWheelTick(&fx.frame);
+    try testing.expect(!fx.ctrl.acceptsClient(fx.frame.index_idx));
+    try testing.expect(fx.ctrl.acceptsPeer(fx.frame.index_idx));
+
+    // Reaching `.operational` turns readiness on through the production wheel
+    // path without a separate gate write.
+    fx.logic.restartFinalized();
+    try testing.expect(fx.logic.restartPhase() == .operational);
+    file.onWheelTick(&fx.frame);
+    try testing.expect(fx.ctrl.acceptsClient(fx.frame.index_idx));
+    try testing.expect(fx.ctrl.acceptsPeer(fx.frame.index_idx));
+}
+
+test "dev mode client readiness opens immediately after recovery" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .idle), fx.logic.restartPhase());
+    try testing.expect(fx.logic.clientReady());
+    fx.ctrl.setClientAccepting(fx.frame.index_idx, false);
+    fx.ctrl.setPeerAccepting(fx.frame.index_idx, true);
+    file.syncClientReadiness(&fx.frame);
+    try testing.expect(fx.ctrl.acceptsClient(fx.frame.index_idx));
+    // Client readiness never touches the independent peer gate.
+    try testing.expect(fx.ctrl.acceptsPeer(fx.frame.index_idx));
+}
+
+// ============================================================================
+// Phase 4: per-index startup order, restart wiring and lifecycle events
+// ============================================================================
+
+const StartupLogCapture = struct {
+    file_fd: posix.fd_t,
+    saved_fd: posix.fd_t,
+    active: bool = true,
+
+    fn begin() !StartupLogCapture {
+        const raw = std.os.linux.memfd_create("mpy6a-startup-test", 0);
+        const mem_errno = std.os.linux.errno(raw);
+        if (mem_errno != .SUCCESS) return std.posix.unexpectedErrno(mem_errno);
+        const file_fd: posix.fd_t = @intCast(raw);
+        errdefer _ = std.os.linux.close(file_fd);
+
+        const saved_raw = std.os.linux.dup(2);
+        const dup_errno = std.os.linux.errno(saved_raw);
+        if (dup_errno != .SUCCESS) return std.posix.unexpectedErrno(dup_errno);
+        const saved_fd: posix.fd_t = @intCast(saved_raw);
+        errdefer _ = std.os.linux.close(saved_fd);
+
+        const replaced = std.os.linux.dup2(file_fd, 2);
+        const replace_errno = std.os.linux.errno(replaced);
+        if (replace_errno != .SUCCESS) return std.posix.unexpectedErrno(replace_errno);
+        return .{ .file_fd = file_fd, .saved_fd = saved_fd };
+    }
+
+    fn restore(self: *StartupLogCapture) !void {
+        if (!self.active) return;
+        const replaced = std.os.linux.dup2(self.saved_fd, 2);
+        const errno = std.os.linux.errno(replaced);
+        if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
+        _ = std.os.linux.close(self.saved_fd);
+        self.active = false;
+    }
+
+    fn finish(self: *StartupLogCapture) ![]u8 {
+        try self.restore();
+        defer _ = std.os.linux.close(self.file_fd);
+
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(std.testing.allocator);
+        var buf: [4096]u8 = undefined;
+        var offset: usize = 0;
+        while (true) {
+            const res = std.os.linux.pread(self.file_fd, &buf, buf.len, @intCast(offset));
+            const errno = std.os.linux.errno(res);
+            if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
+            if (res == 0) break;
+            try out.appendSlice(std.testing.allocator, buf[0..res]);
+            offset += res;
+        }
+        return out.toOwnedSlice(std.testing.allocator);
+    }
+
+    fn cancel(self: *StartupLogCapture) void {
+        if (!self.active) return;
+        _ = std.os.linux.dup2(self.saved_fd, 2);
+        _ = std.os.linux.close(self.saved_fd);
+        _ = std.os.linux.close(self.file_fd);
+        self.active = false;
+    }
+};
+
+const StartupLogRecord = struct {
+    parsed: std.json.Parsed(std.json.Value),
+
+    fn deinit(self: *StartupLogRecord) void {
+        self.parsed.deinit();
+    }
+
+    fn field(self: *const StartupLogRecord, name: []const u8) ?std.json.Value {
+        return self.parsed.value.object.get(name);
+    }
+
+    fn text(self: *const StartupLogRecord, name: []const u8) ?[]const u8 {
+        const value = self.field(name) orelse return null;
+        return switch (value) {
+            .string => |s| s,
+            else => null,
+        };
+    }
+
+    fn number(self: *const StartupLogRecord, name: []const u8) ?u64 {
+        const value = self.field(name) orelse return null;
+        return switch (value) {
+            .integer => |i| if (i >= 0) @intCast(i) else null,
+            else => null,
+        };
+    }
+
+    fn boolean(self: *const StartupLogRecord, name: []const u8) ?bool {
+        const value = self.field(name) orelse return null;
+        return switch (value) {
+            .bool => |b| b,
+            else => null,
+        };
+    }
+
+    fn eventName(self: *const StartupLogRecord) ?[]const u8 {
+        return self.text("event");
+    }
+};
+
+fn parseStartupLogRecords(text: []const u8) ![]StartupLogRecord {
+    var records: std.ArrayList(StartupLogRecord) = .empty;
+    errdefer {
+        for (records.items) |*record| record.deinit();
+        records.deinit(std.testing.allocator);
+    }
+
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \r\t");
+        if (line.len == 0) continue;
+        try std.testing.expectEqual(@as(u8, '{'), line[0]);
+        try std.testing.expectEqual(@as(u8, '}'), line[line.len - 1]);
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, line, .{});
+        try std.testing.expect(parsed.value == .object);
+        try records.append(std.testing.allocator, .{ .parsed = parsed });
+    }
+    return records.toOwnedSlice(std.testing.allocator);
+}
+
+fn freeStartupLogRecords(records: []StartupLogRecord) void {
+    for (records) |*record| record.deinit();
+    std.testing.allocator.free(records);
+}
+
+fn expectStartupRecoveryRecord(
+    record: *const StartupLogRecord,
+    ring_idx: u64,
+    index_idx: u64,
+    host_id: u64,
+    state_text: []const u8,
+    epoch: u64,
+    durable: bool,
+    phase: []const u8,
+) !void {
+    try std.testing.expectEqualStrings("startup_recovery", record.eventName() orelse return error.MissingEvent);
+    try std.testing.expectEqualStrings("startup_recovery", record.text("message") orelse "startup_recovery");
+    try std.testing.expectEqual(ring_idx, record.number("ring_idx") orelse return error.MissingRingIdx);
+    try std.testing.expectEqual(index_idx, record.number("index_idx") orelse return error.MissingIndexIdx);
+    try std.testing.expectEqual(host_id, record.number("host_id") orelse return error.MissingHostId);
+    try std.testing.expectEqualStrings(state_text, record.text("state") orelse return error.MissingState);
+    try std.testing.expectEqual(epoch, record.number("epoch") orelse return error.MissingEpoch);
+    try std.testing.expectEqual(durable, record.boolean("durable_prior_state") orelse return error.MissingDurable);
+    try std.testing.expectEqualStrings(phase, record.text("restart_phase") orelse return error.MissingPhase);
+}
+
+/// Writes `source`'s per-host data sets and consensus sections as recoverable
+/// snapshot/registry/empty-WAL pairs in `target`'s index directory.
+fn writeRecoveredStartupPairs(target: *SurvivorFixture, source: *SurvivorFixture) !void {
+    const allocator = std.testing.allocator;
+    const index_idx = target.frame.index_idx;
+    try target.ctrl.ensureIndexDir(index_idx);
+    const dir = try target.ctrl.indexDirPath(index_idx);
+    defer allocator.free(dir);
+
+    for (0..source.sets.len) |host| {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const persisted = try source.ctrl.cloneLogPersisted(
+            source.logic.logs,
+            @intCast(host),
+            arena.allocator(),
+        );
+        var dump: std.ArrayList(u8) = .empty;
+        defer dump.deinit(allocator);
+        try source.ctrl.dumpIndexState(&source.sets[host], &persisted, &dump);
+
+        const tag = source.sets[host].state;
+        const snapshot_path = try wal.snapshotPath(allocator, dir, @intCast(host), index_idx, tag);
+        defer allocator.free(snapshot_path);
+        try target.ctrl.writeSnapshotDump(snapshot_path, dump.items);
+
+        const wal_path = try wal.walPath(allocator, dir, @intCast(host), index_idx, tag);
+        defer allocator.free(wal_path);
+        const fd = try createWalFile(wal_path);
+        _ = std.os.linux.close(fd);
+
+        try target.ctrl.rewriteRegistry(index_idx, .{
+            .host_idx = @intCast(host),
+            .snapshot_path = @constCast(snapshot_path),
+            .wal_path = @constCast(wal_path),
+            .state = tag,
+        });
+    }
+}
+
+/// Runs the production per-pair recovery boundary for every host pair of the
+/// target index thread and returns the aggregated durable-prior-state outcome.
+fn recoverStartupPairs(target: *SurvivorFixture) !snapshot.RecoveryOutcome {
+    target.logic.beginRecovery();
+    var outcome: snapshot.RecoveryOutcome = .{};
+    const hosts = target.cfg.wal.hosts();
+    for (0..hosts) |host| {
+        try snapshot.recoverPairIntoWithOutcome(
+            &target.ctrl,
+            &target.ctrl.rings[1],
+            &target.logger.logger,
+            target.frame.index_idx,
+            @intCast(host),
+            &target.sets[host],
+            target.consensus.logs,
+            &outcome,
+        );
+    }
+    return outcome;
+}
+
+fn latestOwnLogOp(f: *SurvivorFixture) !consensus_driver.LogOp {
+    const own: u8 = @intCast(f.cfg.host_index);
+    const log = &f.logic.logs[own];
+    if (log.status.tail <= log.status.head) return error.NoLogEntry;
+    return survivorChainOpOf(log.entry(log.status.tail - 1));
+}
+
+test "startup entry condition requires clustered durable prior state" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    // Dev mode (cluster absent, single host) never enters the restart state
+    // machine even with durable prior state.
+    var dev: ClientFixture = undefined;
+    try dev.init(dir);
+    defer dev.deinit();
+    try testing.expect(!file.restartEntryCondition(&dev.ctrl, .{ .durable_prior_state = true }));
+    try testing.expect(!file.restartEntryCondition(&dev.ctrl, .{}));
+
+    // A single-host group is unchanged even if a cluster block is presented.
+    var sh_tmp = std.testing.tmpDir(.{});
+    defer sh_tmp.cleanup();
+    const sh_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{sh_tmp.sub_path[0..]});
+    defer testing.allocator.free(sh_dir);
+    var sh_cfg = try file.testConfig(sh_dir, 1, 0, .{});
+    sh_cfg.cluster = .{ .peer_port = 7001, .peers = &[_][]const u8{""} };
+    var sh_ctrl: resources.Controller = undefined;
+    try sh_ctrl.init(testing.allocator, &sh_cfg);
+    defer sh_ctrl.deinit();
+    try testing.expect(!file.restartEntryCondition(&sh_ctrl, .{ .durable_prior_state = true }));
+
+    // A clustered group enters only when recovery found durable prior state.
+    var c_tmp = std.testing.tmpDir(.{});
+    defer c_tmp.cleanup();
+    const c_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{c_tmp.sub_path[0..]});
+    defer testing.allocator.free(c_dir);
+    var clustered: SurvivorFixture = undefined;
+    try clustered.init(c_dir, 0, 0, 1);
+    defer clustered.deinit();
+    try testing.expect(!file.restartEntryCondition(&clustered.ctrl, .{}));
+    try testing.expect(file.restartEntryCondition(&clustered.ctrl, .{ .durable_prior_state = true }));
+}
+
+test "cold start emits no restart phase or isolate and opens clients immediately" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: SurvivorFixture = undefined;
+    try f.init(dir, 0, 0, 1);
+    defer f.deinit();
+
+    f.ctrl.setClientAccepting(f.frame.index_idx, false);
+    f.ctrl.setPeerAccepting(f.frame.index_idx, true);
+
+    var capture = try StartupLogCapture.begin();
+    defer capture.cancel();
+
+    file.beginIndexStartup(&f.frame, .{});
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .idle), f.logic.restartPhase());
+    try testing.expect(!f.frame.restart_armed);
+    // Client readiness follows the idle/operational phase immediately after
+    // recovery, not the diagnostic event.
+    file.syncClientReadiness(&f.frame);
+    try testing.expect(f.ctrl.acceptsClient(f.frame.index_idx));
+    try testing.expect(f.ctrl.acceptsPeer(f.frame.index_idx));
+
+    const tail_before = f.logic.logs[0].status.tail;
+    file.onWheelTick(&f.frame);
+    try testing.expectEqual(tail_before, f.logic.logs[0].status.tail);
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .idle), f.logic.restartPhase());
+
+    const text = try capture.finish();
+    defer testing.allocator.free(text);
+    const records = try parseStartupLogRecords(text);
+    defer freeStartupLogRecords(records);
+
+    var startup_count: usize = 0;
+    var self_isolate_count: usize = 0;
+    for (records) |*record| {
+        if (record.eventName()) |name| {
+            if (std.mem.eql(u8, name, "startup_recovery")) {
+                try expectStartupRecoveryRecord(record, 1, 0, 0, "0", 0, false, "idle");
+                startup_count += 1;
+            }
+            if (std.mem.eql(u8, name, "self_isolate")) self_isolate_count += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), startup_count);
+    try testing.expectEqual(@as(usize, 0), self_isolate_count);
+}
+
+test "durable prior state begins restart after recovery before link readiness and emits startup_recovery" {
+    const testing = std.testing;
+
+    var src_tmp = std.testing.tmpDir(.{});
+    defer src_tmp.cleanup();
+    const src_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{src_tmp.sub_path[0..]});
+    defer testing.allocator.free(src_dir);
+    var tgt_tmp = std.testing.tmpDir(.{});
+    defer tgt_tmp.cleanup();
+    const tgt_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tgt_tmp.sub_path[0..]});
+    defer testing.allocator.free(tgt_dir);
+
+    var source: SurvivorFixture = undefined;
+    try source.init(src_dir, 0, 0, 1);
+    defer source.deinit();
+    try seedSurvivorDirect(&source, 0, 2);
+
+    var target: SurvivorFixture = undefined;
+    try target.init(tgt_dir, 0, 0, 1);
+    defer target.deinit();
+    try writeRecoveredStartupPairs(&target, &source);
+    const outcome = try recoverStartupPairs(&target);
+    try testing.expect(outcome.durable_prior_state);
+    try testing.expectEqual(@as(u128, 2), target.sets[0].state);
+    try testing.expectEqual(@as(usize, 2), target.sets[0].sessions.count());
+    try testing.expect(!target.logic.recoveryDone());
+
+    target.ctrl.setClientAccepting(target.frame.index_idx, false);
+    target.ctrl.setPeerAccepting(target.frame.index_idx, true);
+
+    var capture = try StartupLogCapture.begin();
+    defer capture.cancel();
+
+    file.beginIndexStartup(&target.frame, outcome);
+    try testing.expect(target.frame.restart_armed);
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .isolating), target.logic.restartPhase());
+    try testing.expectEqual(@as(u8, 0), target.logic.restart.host);
+    try testing.expectEqual(@as(u32, 1), target.logic.restart.epoch);
+    try testing.expectEqual(@as(u128, 2), target.logic.restartIsolate(0).lost_host_state_id);
+
+    // No links are ready yet: the thread stays in .isolating and plans no
+    // restartIsolate without its link view reaching quorum.
+    file.syncClientReadiness(&target.frame);
+    try testing.expect(!target.ctrl.acceptsClient(target.frame.index_idx));
+    const tail_before = target.logic.logs[0].status.tail;
+    file.onWheelTick(&target.frame);
+    try testing.expectEqual(tail_before, target.logic.logs[0].status.tail);
+    try testing.expectEqual(consensus_driver.RestartBranch.undecided, target.logic.restart_probe.branch);
+    try testing.expectEqual(@as(u64, 1), target.logic.restart_probe.attempt_pass);
+    try testing.expectEqual(@as(u32, 1), target.logic.restart_probe.retry_backoff_ticks);
+
+    const text = try capture.finish();
+    defer testing.allocator.free(text);
+    const records = try parseStartupLogRecords(text);
+    defer freeStartupLogRecords(records);
+
+    var startup_count: usize = 0;
+    var self_isolate_count: usize = 0;
+    for (records) |*record| {
+        if (record.eventName()) |name| {
+            if (std.mem.eql(u8, name, "startup_recovery")) {
+                try expectStartupRecoveryRecord(record, 1, 0, 0, "2", 0, true, "isolating");
+                startup_count += 1;
+            }
+            if (std.mem.eql(u8, name, "self_isolate")) self_isolate_count += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), startup_count);
+    try testing.expectEqual(@as(usize, 0), self_isolate_count);
+}
+
+test "restart wheel does not plan without quorum and paces transient retries without branch change" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: SurvivorFixture = undefined;
+    try f.init(dir, 0, 0, 1);
+    defer f.deinit();
+
+    f.sets[0].state = 2;
+    f.ctrl.setClientAccepting(f.frame.index_idx, false);
+    file.beginIndexStartup(&f.frame, .{ .durable_prior_state = true });
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .isolating), f.logic.restartPhase());
+
+    // Two wheel passes without quorum: no isolate is planned, the retry
+    // backoff grows, and the branch stays undecided.
+    const tail_before = f.logic.logs[0].status.tail;
+    file.onWheelTick(&f.frame);
+    file.onWheelTick(&f.frame);
+    try testing.expectEqual(tail_before, f.logic.logs[0].status.tail);
+    try testing.expectEqual(consensus_driver.RestartBranch.undecided, f.logic.restart_probe.branch);
+    try testing.expectEqual(@as(u64, 2), f.logic.restart_probe.attempt_pass);
+    try testing.expectEqual(@as(u32, 2), f.logic.restart_probe.retry_backoff_ticks);
+    try testing.expect(f.logic.restart_probe.retry_backoff_ticks <= consensus_driver.retry_backoff_cap);
+
+    // Quorum returns; bounded pacing holds the next pass, the following pass
+    // plans the own isolate once.
+    _ = try f.attachHealthy(2, zigring.monotonicNs());
+    file.onWheelTick(&f.frame);
+    try testing.expectEqual(tail_before, f.logic.logs[0].status.tail);
+    file.onWheelTick(&f.frame);
+    try testing.expectEqual(tail_before + 1, f.logic.logs[0].status.tail);
+    const planned = try latestOwnLogOp(&f);
+    switch (planned) {
+        .isolate => |record| {
+            try testing.expectEqual(@as(u8, 0), record.host_id);
+            try testing.expectEqual(@as(u128, 2), record.lost_host_state_id);
+        },
+        else => return error.ExpectedIsolate,
+    }
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .isolating), f.logic.restartPhase());
+    try testing.expectEqual(consensus_driver.RestartBranch.undecided, f.logic.restart_probe.branch);
+
+    // A lost delivery task is transient: the probe retires the plan for a paced
+    // retry of the same cutoff without selecting a branch.
+    const planned_pos = f.logic.restart_probe.planned_isolate_position orelse return error.MissingPlanPosition;
+    f.logic.onLostTask(0, planned_pos, 2);
+    f.logic.onLostTask(0, planned_pos, 2);
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .isolating), f.logic.restartPhase());
+    try testing.expectEqual(consensus_driver.RestartBranch.undecided, f.logic.restart_probe.branch);
+    try testing.expectEqual(@as(?u64, null), f.logic.restart_probe.planned_isolate_position);
+
+    file.onWheelTick(&f.frame);
+    const retried = try latestOwnLogOp(&f);
+    switch (retried) {
+        .isolate => |record| {
+            try testing.expectEqual(@as(u8, 0), record.host_id);
+            try testing.expectEqual(@as(u128, 2), record.lost_host_state_id);
+        },
+        else => return error.ExpectedIsolate,
+    }
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .isolating), f.logic.restartPhase());
+    try testing.expectEqual(consensus_driver.RestartBranch.undecided, f.logic.restart_probe.branch);
+
+    // An inflight timeout is transient too: rejected on the inflight tick,
+    // retried on a later wheel tick with the same cutoff and branch.
+    f.frame.inflight_tick = f.cfg.inflight_timeout_ticks + 1;
+    file.onInflightTick(&f.frame);
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .isolating), f.logic.restartPhase());
+    try testing.expectEqual(consensus_driver.RestartBranch.undecided, f.logic.restart_probe.branch);
+    try testing.expectEqual(@as(?u64, null), f.logic.restart_probe.planned_isolate_position);
+
+    file.onWheelTick(&f.frame);
+    const after_timeout = try latestOwnLogOp(&f);
+    switch (after_timeout) {
+        .isolate => |record| {
+            try testing.expectEqual(@as(u8, 0), record.host_id);
+            try testing.expectEqual(@as(u128, 2), record.lost_host_state_id);
+        },
+        else => return error.ExpectedIsolate,
+    }
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .isolating), f.logic.restartPhase());
+    try testing.expectEqual(consensus_driver.RestartBranch.undecided, f.logic.restart_probe.branch);
+    try f.pumpSends();
+}
+
+test "startup fast restart orders recovery, beginRestart, quorum isolate, branch event, finalization, then survivor gate" {
+    const testing = std.testing;
+
+    var src_tmp = std.testing.tmpDir(.{});
+    defer src_tmp.cleanup();
+    const src_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{src_tmp.sub_path[0..]});
+    defer testing.allocator.free(src_dir);
+    var tgt_tmp = std.testing.tmpDir(.{});
+    defer tgt_tmp.cleanup();
+    const tgt_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tgt_tmp.sub_path[0..]});
+    defer testing.allocator.free(tgt_dir);
+
+    // Recovered durable state: two active own sessions plus an unfinished
+    // survivor chain for another lost host (host 1) on the own log.
+    var source: SurvivorFixture = undefined;
+    try source.init(src_dir, 0, 0, 1);
+    defer source.deinit();
+    try seedSurvivorDirect(&source, 0, 2);
+    try seedSurvivorDirect(&source, 1, 1);
+    try source.apply(0, .{ .isolate = .{ .host_id = 1, .lost_host_state_id = 1 } }, 1);
+    source.logic.carrier = .{};
+
+    var target: SurvivorFixture = undefined;
+    try target.init(tgt_dir, 0, 0, 1);
+    defer target.deinit();
+    try writeRecoveredStartupPairs(&target, &source);
+    const outcome = try recoverStartupPairs(&target);
+    try testing.expect(outcome.durable_prior_state);
+    try testing.expectEqual(@as(u128, 2), target.sets[0].state);
+    try testing.expectEqual(@as(usize, 2), target.sets[0].sessions.count());
+    try testing.expect(target.logic.chainOf(1, 0) != null);
+    try testing.expect(!target.logic.chainOf(1, 0).?.finished);
+    try testing.expect(!target.logic.recoveryDone());
+
+    target.ctrl.setClientAccepting(target.frame.index_idx, false);
+    target.ctrl.setPeerAccepting(target.frame.index_idx, true);
+
+    var capture = try StartupLogCapture.begin();
+    defer capture.cancel();
+
+    file.beginIndexStartup(&target.frame, outcome);
+    file.syncClientReadiness(&target.frame);
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .isolating), target.logic.restartPhase());
+    try testing.expect(!target.ctrl.acceptsClient(target.frame.index_idx));
+
+    // Quorum-gated isolate: no plan without quorum, then one planned and
+    // committed through the normal mutation/publication path.
+    const before_quorum = target.logic.logs[0].status.tail;
+    file.onWheelTick(&target.frame);
+    try testing.expectEqual(before_quorum, target.logic.logs[0].status.tail);
+    const now = zigring.monotonicNs();
+    _ = try target.attachHealthy(2, now);
+    file.onWheelTick(&target.frame);
+    try testing.expectEqual(before_quorum + 1, target.logic.logs[0].status.tail);
+    const isolate_plan_index = target.logic.logs[0].status.tail - 1;
+    const isolate_slice = target.logic.logs[0].entry(isolate_plan_index).slice;
+    switch (try latestOwnLogOp(&target)) {
+        .isolate => |record| {
+            try testing.expectEqual(@as(u8, 0), record.host_id);
+            try testing.expectEqual(@as(u128, 2), record.lost_host_state_id);
+        },
+        else => return error.ExpectedIsolate,
+    }
+
+    try completeOwnRestartChainPlan(&target);
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .finalizing), target.logic.restartPhase());
+    try testing.expectEqual(consensus_driver.RestartBranch.immediate_finalization, target.logic.restart_probe.branch);
+    try testing.expect(target.logic.restart_probe.branch_logged);
+    try testing.expectEqual(@as(u32, 1), state.epochOf(target.sets[0].state));
+    try testing.expectEqual(@as(u128, 2), target.sets[0].terminal);
+    try testing.expect(target.logic.isSelfAuthoredChain(0, 0));
+    try testing.expect(!target.logic.recoveryDone());
+    try testing.expect(!target.ctrl.acceptsClient(target.frame.index_idx));
+    // No survivor drive for host 1 before the own branch is operational.
+    for (target.logic.isolation.chains.items) |drive| {
+        try testing.expect(drive.lost_host == 0);
+    }
+
+    const delay_ns: u64 = @intCast(target.cfg.compensation_delay.value());
+    const capture_time: u64 = 1_000_000_000;
+    file.chainTickAt(&target.frame, capture_time);
+    switch (try latestOwnLogOp(&target)) {
+        .capture => |record| {
+            try testing.expectEqual(@as(u8, 0), record.lost_host_id);
+            try testing.expectEqual(@as(u8, 0), record.host_id);
+            try testing.expectEqual(@as(u32, 2), record.n);
+            try testing.expectEqual(capture_time +% delay_ns, record.retry_time);
+        },
+        else => return error.ExpectedCapture,
+    }
+    try completeOwnRestartChainPlan(&target);
+    try testing.expectEqual(@as(u32, 0), target.sets[0].order.len());
+    try testing.expectEqual(@as(usize, 2), target.sets[0].replay_queue.count());
+    const capture_slice = target.logic.chainOf(0, 0).?.last_state;
+
+    file.chainTickAt(&target.frame, capture_time + 500);
+    switch (try latestOwnLogOp(&target)) {
+        .capture_finish => |record| {
+            try testing.expectEqual(@as(u8, 0), record.lost_host_id);
+            try testing.expectEqual(@as(u8, 0), record.host_id);
+            try testing.expectEqual(capture_slice, record.host_state_id);
+        },
+        else => return error.ExpectedCaptureFinish,
+    }
+    try completeOwnRestartChainPlan(&target);
+
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .operational), target.logic.restartPhase());
+    try testing.expect(target.logic.restart_probe.finalized);
+    try testing.expect(target.logic.chainOf(0, 0).?.finished);
+    try testing.expectEqual(@as(u64, 1), target.logic.logs[0].status.tail);
+    // Client gate opens at .operational, but survivor recovery stays gated
+    // until the explicit step 5 settle pass.
+    try testing.expect(target.ctrl.acceptsClient(target.frame.index_idx));
+    try testing.expect(!target.logic.recoveryDone());
+    for (target.logic.isolation.chains.items) |drive| {
+        try testing.expect(drive.lost_host == 0);
+    }
+
+    file.settleOperationalStartup(&target.frame, 2_000_000);
+    try testing.expect(target.logic.recoveryDone());
+    var found_lost_drive = false;
+    for (target.logic.isolation.chains.items) |drive| {
+        if (drive.lost_host == 1) found_lost_drive = true;
+    }
+    try testing.expect(found_lost_drive);
+    var found_lost_target = false;
+    for (target.logic.isolation.targets.items) |pending| {
+        if (pending.lost_host == 1) found_lost_target = true;
+    }
+    try testing.expect(found_lost_target);
+
+    // After the gate opens the recovered survivor chain is planned from its
+    // applied position.
+    const log_tail_after_settle = target.logic.logs[0].status.tail;
+    file.chainTickAt(&target.frame, 2_100_000);
+    try testing.expectEqual(log_tail_after_settle + 1, target.logic.logs[0].status.tail);
+    switch (try latestOwnLogOp(&target)) {
+        .capture => |record| try testing.expectEqual(@as(u8, 1), record.lost_host_id),
+        else => return error.ExpectedCapture,
+    }
+    try target.pumpSends();
+
+    const text = try capture.finish();
+    defer testing.allocator.free(text);
+    const records = try parseStartupLogRecords(text);
+    defer freeStartupLogRecords(records);
+
+    var startup_index: ?usize = null;
+    var branch_index: ?usize = null;
+    var completion_index: ?usize = null;
+    var branch_count: usize = 0;
+    for (records, 0..) |*record, idx| {
+        const event = record.eventName() orelse continue;
+        if (std.mem.eql(u8, event, "startup_recovery")) {
+            try testing.expect(startup_index == null);
+            try expectStartupRecoveryRecord(record, 1, 0, 0, "2", 0, true, "isolating");
+            startup_index = idx;
+        } else if (std.mem.eql(u8, event, "self_isolate")) {
+            if (record.field("branch") != null) {
+                branch_count += 1;
+                branch_index = idx;
+                try testing.expectEqualStrings("restart_self_isolate", record.text("message") orelse return error.MissingMessage);
+                try testing.expectEqual(@as(u64, 1), record.number("ring_idx") orelse return error.MissingRingIdx);
+                try testing.expectEqual(@as(u64, 0), record.number("index_idx") orelse return error.MissingIndexIdx);
+                try testing.expectEqual(@as(u64, 0), record.number("lost_host_id") orelse return error.MissingLostHost);
+                try testing.expectEqual(@as(u64, 1), record.number("epoch") orelse return error.MissingEpoch);
+                try testing.expectEqualStrings("2", record.text("cutoff") orelse return error.MissingCutoff);
+                try testing.expectEqual(@as(u64, 0), record.number("point_host") orelse return error.MissingPointHost);
+                const slice_buf = try std.fmt.allocPrint(testing.allocator, "{d}", .{isolate_slice});
+                defer testing.allocator.free(slice_buf);
+                try testing.expectEqualStrings(slice_buf, record.text("point_slice") orelse return error.MissingPointSlice);
+                try testing.expectEqualStrings("immediate_finalization", record.text("branch") orelse return error.MissingBranch);
+            } else if (record.field("outcome") != null) {
+                completion_index = idx;
+                try testing.expectEqualStrings("restart_self_isolate", record.text("message") orelse return error.MissingMessage);
+                try testing.expectEqual(@as(u64, 1), record.number("ring_idx") orelse return error.MissingRingIdx);
+                try testing.expectEqual(@as(u64, 0), record.number("index_idx") orelse return error.MissingIndexIdx);
+                try testing.expectEqual(@as(u64, 0), record.number("lost_host_id") orelse return error.MissingLostHost);
+                try testing.expectEqual(@as(u64, 1), record.number("epoch") orelse return error.MissingEpoch);
+                try testing.expectEqualStrings("applied", record.text("outcome") orelse return error.MissingOutcome);
+                try testing.expectEqualStrings("operational", record.text("restart_phase") orelse return error.MissingPhase);
+            }
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), branch_count);
+    const s_idx = startup_index orelse return error.MissingStartupEvent;
+    const b_idx = branch_index orelse return error.MissingBranchEvent;
+    const c_idx = completion_index orelse return error.MissingCompletionEvent;
+    try testing.expect(s_idx < b_idx);
+    try testing.expect(b_idx < c_idx);
+}
+
+test "startup wait branch selects await_capture_finish and gates survivor duties until operational" {
+    const testing = std.testing;
+
+    var src_tmp = std.testing.tmpDir(.{});
+    defer src_tmp.cleanup();
+    const src_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{src_tmp.sub_path[0..]});
+    defer testing.allocator.free(src_dir);
+    var tgt_tmp = std.testing.tmpDir(.{});
+    defer tgt_tmp.cleanup();
+    const tgt_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tgt_tmp.sub_path[0..]});
+    defer testing.allocator.free(tgt_dir);
+
+    // Recovered durable state: two active own sessions plus an unfinished
+    // survivor chain for host 2 on the own log.
+    var source: SurvivorFixture = undefined;
+    try source.init(src_dir, 0, 0, 1);
+    defer source.deinit();
+    try seedSurvivorDirect(&source, 0, 2);
+    try seedSurvivorDirect(&source, 2, 1);
+    try source.apply(0, .{ .isolate = .{ .host_id = 2, .lost_host_state_id = 1 } }, 1);
+    source.logic.carrier = .{};
+
+    var target: SurvivorFixture = undefined;
+    try target.init(tgt_dir, 0, 0, 1);
+    defer target.deinit();
+    try writeRecoveredStartupPairs(&target, &source);
+    const outcome = try recoverStartupPairs(&target);
+    try testing.expect(outcome.durable_prior_state);
+    try testing.expectEqual(@as(u128, 2), target.sets[0].state);
+    try testing.expectEqual(@as(usize, 2), target.sets[0].sessions.count());
+    try testing.expect(target.logic.chainOf(2, 0) != null);
+    try testing.expect(!target.logic.chainOf(2, 0).?.finished);
+
+    target.ctrl.setClientAccepting(target.frame.index_idx, false);
+    target.ctrl.setPeerAccepting(target.frame.index_idx, true);
+
+    var capture = try StartupLogCapture.begin();
+    defer capture.cancel();
+
+    file.beginIndexStartup(&target.frame, outcome);
+    file.syncClientReadiness(&target.frame);
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .isolating), target.logic.restartPhase());
+    try testing.expect(!target.ctrl.acceptsClient(target.frame.index_idx));
+
+    const window_ns: u64 = @intCast(target.cfg.isolation_window_ms.value());
+    const now = zigring.monotonicNs();
+    const before_quorum = target.logic.logs[0].status.tail;
+    file.onWheelTick(&target.frame);
+    try testing.expectEqual(before_quorum, target.logic.logs[0].status.tail);
+
+    // Quorum through host 1; host 2 is the silent recovered lost target.
+    _ = try target.attachHealthy(1, now);
+    _ = try target.attachFailed(2, now -| window_ns);
+    file.onWheelTick(&target.frame);
+    try testing.expectEqual(before_quorum + 1, target.logic.logs[0].status.tail);
+    switch (try latestOwnLogOp(&target)) {
+        .isolate => |record| {
+            try testing.expectEqual(@as(u8, 0), record.host_id);
+            try testing.expectEqual(@as(u128, 2), record.lost_host_state_id);
+        },
+        else => return error.ExpectedIsolate,
+    }
+
+    // Peer isolation wins the epoch on host 1's log: branch selection emits
+    // await_capture_finish and the own probe never opens an own chain.
+    try target.place(1, .{ .isolate = .{
+        .host_id = 0,
+        .lost_host_state_id = 2,
+    } }, 1, .committed);
+    try target.place(1, .nop, 2, .committed);
+    file.finishBatch(&target.frame, 1);
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .awaiting_capture), target.logic.restartPhase());
+    try testing.expectEqual(consensus_driver.RestartBranch.await_capture_finish, target.logic.restart_probe.branch);
+    try testing.expect(target.logic.restart_probe.branch_logged);
+    try testing.expectEqual(@as(u8, 1), target.logic.chainOwnership(0, 0).?.author);
+    try testing.expect(!target.logic.isSelfAuthoredChain(0, 0));
+    try testing.expectEqual(@as(u32, 1), state.epochOf(target.sets[0].state));
+    try testing.expectEqual(@as(u128, 2), target.sets[0].terminal);
+    try testing.expect(!target.ctrl.acceptsClient(target.frame.index_idx));
+    try testing.expect(!target.logic.recoveryDone());
+
+    // No survivor scheduling, drive or chain ticking before .operational.
+    file.sweepLinkSilence(&target.frame, now + 1);
+    try testing.expectEqual(@as(usize, 0), target.logic.isolation.targets.items.len);
+    try testing.expectEqual(@as(usize, 0), target.logic.isolation.chains.items.len);
+    const waiting_tail = target.logic.logs[0].status.tail;
+    file.chainTickAt(&target.frame, 500);
+    try testing.expectEqual(waiting_tail, target.logic.logs[0].status.tail);
+    try testing.expect(!target.logic.recoveryDone());
+
+    // The survivor chain on host 1 captures the own sessions and finishes.
+    // Applying peer records (host 1 is a foreign log) goes through the
+    // production finishBatch path, which opens the client gate at .operational.
+    try target.place(1, .{ .capture = .{
+        .lost_host_id = 0,
+        .host_id = 1,
+        .host_state_id = 1,
+        .n = 2,
+        .retry_time = 0x99,
+    } }, 3, .committed);
+    try target.place(1, .nop, 4, .committed);
+    file.finishBatch(&target.frame, 1);
+    try testing.expectEqual(@as(usize, 0), target.sets[0].order.len());
+    try testing.expectEqual(@as(usize, 2), target.sets[1].replay_queue.count());
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .awaiting_capture), target.logic.restartPhase());
+
+    try target.place(1, .{ .capture_finish = .{
+        .lost_host_id = 0,
+        .host_id = 1,
+        .host_state_id = 3,
+    } }, 5, .committed);
+    try target.place(1, .nop, 6, .committed);
+    file.finishBatch(&target.frame, 1);
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .operational), target.logic.restartPhase());
+    try testing.expect(target.logic.restart_probe.finalized);
+    try testing.expect(target.logic.chainOf(0, 0).?.finished);
+    try testing.expect(target.ctrl.acceptsClient(target.frame.index_idx));
+    // Survivor recovery gate is still closed until the step 5 settle pass.
+    try testing.expect(!target.logic.recoveryDone());
+    try testing.expectEqual(@as(usize, 0), target.logic.isolation.chains.items.len);
+
+    file.settleOperationalStartup(&target.frame, 2_000_000);
+    try testing.expect(target.logic.recoveryDone());
+    var found_lost_drive = false;
+    for (target.logic.isolation.chains.items) |drive| {
+        if (drive.lost_host == 2) found_lost_drive = true;
+    }
+    try testing.expect(found_lost_drive);
+    const recovered_tail = target.logic.logs[0].status.tail;
+    file.chainTickAt(&target.frame, 2_100_000);
+    try testing.expect(target.logic.logs[0].status.tail > recovered_tail);
+    switch (try latestOwnLogOp(&target)) {
+        .capture => |record| try testing.expectEqual(@as(u8, 2), record.lost_host_id),
+        else => return error.ExpectedCapture,
+    }
+    try target.pumpSends();
+
+    const text = try capture.finish();
+    defer testing.allocator.free(text);
+    const records = try parseStartupLogRecords(text);
+    defer freeStartupLogRecords(records);
+
+    var startup_index: ?usize = null;
+    var branch_index: ?usize = null;
+    var completion_index: ?usize = null;
+    var branch_count: usize = 0;
+    for (records, 0..) |*record, idx| {
+        const event = record.eventName() orelse continue;
+        if (std.mem.eql(u8, event, "startup_recovery")) {
+            try testing.expect(startup_index == null);
+            try expectStartupRecoveryRecord(record, 1, 0, 0, "2", 0, true, "isolating");
+            startup_index = idx;
+        } else if (std.mem.eql(u8, event, "self_isolate")) {
+            if (record.field("branch") != null) {
+                branch_count += 1;
+                branch_index = idx;
+                try testing.expectEqualStrings("restart_self_isolate", record.text("message") orelse return error.MissingMessage);
+                try testing.expectEqual(@as(u64, 1), record.number("ring_idx") orelse return error.MissingRingIdx);
+                try testing.expectEqual(@as(u64, 0), record.number("index_idx") orelse return error.MissingIndexIdx);
+                try testing.expectEqual(@as(u64, 0), record.number("lost_host_id") orelse return error.MissingLostHost);
+                try testing.expectEqual(@as(u64, 1), record.number("epoch") orelse return error.MissingEpoch);
+                try testing.expectEqualStrings("2", record.text("cutoff") orelse return error.MissingCutoff);
+                try testing.expectEqual(@as(u64, 1), record.number("point_host") orelse return error.MissingPointHost);
+                try testing.expectEqualStrings("1", record.text("point_slice") orelse return error.MissingPointSlice);
+                try testing.expectEqualStrings("await_capture_finish", record.text("branch") orelse return error.MissingBranch);
+            } else if (record.field("outcome") != null) {
+                completion_index = idx;
+                try testing.expectEqualStrings("restart_self_isolate", record.text("message") orelse return error.MissingMessage);
+                try testing.expectEqual(@as(u64, 1), record.number("ring_idx") orelse return error.MissingRingIdx);
+                try testing.expectEqual(@as(u64, 0), record.number("index_idx") orelse return error.MissingIndexIdx);
+                try testing.expectEqual(@as(u64, 0), record.number("lost_host_id") orelse return error.MissingLostHost);
+                try testing.expectEqual(@as(u64, 1), record.number("epoch") orelse return error.MissingEpoch);
+                try testing.expectEqualStrings("applied", record.text("outcome") orelse return error.MissingOutcome);
+                try testing.expectEqualStrings("operational", record.text("restart_phase") orelse return error.MissingPhase);
+            }
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), branch_count);
+    const s_idx = startup_index orelse return error.MissingStartupEvent;
+    const b_idx = branch_index orelse return error.MissingBranchEvent;
+    const c_idx = completion_index orelse return error.MissingCompletionEvent;
+    try testing.expect(s_idx < b_idx);
+    try testing.expect(b_idx < c_idx);
+}
+
+test "startup restart state and readiness are independent across index threads" {
+    const testing = std.testing;
+
+    var tmp0 = std.testing.tmpDir(.{});
+    defer tmp0.cleanup();
+    const dir0 = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp0.sub_path[0..]});
+    defer testing.allocator.free(dir0);
+    var tmp1 = std.testing.tmpDir(.{});
+    defer tmp1.cleanup();
+    const dir1 = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp1.sub_path[0..]});
+    defer testing.allocator.free(dir1);
+
+    var first: SurvivorFixture = undefined;
+    try first.init(dir0, 0, 0, 2);
+    defer first.deinit();
+    var second: SurvivorFixture = undefined;
+    try second.init(dir1, 0, 1, 2);
+    defer second.deinit();
+
+    first.sets[0].state = 2;
+    first.ctrl.setClientAccepting(0, false);
+    second.ctrl.setClientAccepting(1, false);
+
+    var capture = try StartupLogCapture.begin();
+    defer capture.cancel();
+
+    file.beginIndexStartup(&first.frame, .{ .durable_prior_state = true });
+    file.beginIndexStartup(&second.frame, .{});
+    file.syncClientReadiness(&first.frame);
+    file.syncClientReadiness(&second.frame);
+
+    try testing.expect(first.frame.restart_armed);
+    try testing.expect(!second.frame.restart_armed);
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .isolating), first.logic.restartPhase());
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .idle), second.logic.restartPhase());
+    try testing.expect(!first.ctrl.acceptsClient(0));
+    try testing.expect(second.ctrl.acceptsClient(1));
+
+    // The restarted index thread plans its own isolate at quorum while the
+    // cold peer index thread remains untouched.
+    const now = zigring.monotonicNs();
+    _ = try first.attachHealthy(2, now);
+    _ = try second.attachHealthy(2, now);
+    file.onWheelTick(&first.frame);
+    file.onWheelTick(&second.frame);
+    try testing.expectEqual(@as(u64, 2), first.logic.logs[0].status.tail);
+    try testing.expectEqual(@as(u64, 1), second.logic.logs[0].status.tail);
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .isolating), first.logic.restartPhase());
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .idle), second.logic.restartPhase());
+    try first.pumpSends();
+    try second.pumpSends();
+
+    const text = try capture.finish();
+    defer testing.allocator.free(text);
+    const records = try parseStartupLogRecords(text);
+    defer freeStartupLogRecords(records);
+
+    var first_seen = false;
+    var second_seen = false;
+    for (records) |*record| {
+        const event = record.eventName() orelse continue;
+        if (!std.mem.eql(u8, event, "startup_recovery")) continue;
+        const index_idx = record.number("index_idx") orelse return error.MissingIndexIdx;
+        if (index_idx == 0) {
+            try expectStartupRecoveryRecord(record, 1, 0, 0, "2", 0, true, "isolating");
+            first_seen = true;
+        } else if (index_idx == 1) {
+            try expectStartupRecoveryRecord(record, 1, 1, 0, "0", 0, false, "idle");
+            second_seen = true;
+        }
+    }
+    try testing.expect(first_seen);
+    try testing.expect(second_seen);
+}
+
+test "recovery outcome reports durable prior state presence without an on-disk field" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: SurvivorFixture = undefined;
+    try f.init(dir, 0, 0, 1);
+    defer f.deinit();
+
+    var outcome = snapshot.RecoveryOutcome{};
+    outcome.observePair(false, &f.sets[0], f.logic.logs);
+    try testing.expect(!outcome.durable_prior_state);
+
+    // Winning snapshot/registry alone counts.
+    outcome.noteWinningSnapshot();
+    try testing.expect(outcome.durable_prior_state);
+
+    // Recovered nonzero state.
+    outcome = .{};
+    f.sets[0].state = 3;
+    outcome.observePair(false, &f.sets[0], f.logic.logs);
+    try testing.expect(outcome.durable_prior_state);
+    f.sets[0].state = 0;
+
+    // Terminal slice.
+    outcome = .{};
+    f.sets[0].terminal = 1;
+    outcome.observePair(false, &f.sets[0], f.logic.logs);
+    try testing.expect(outcome.durable_prior_state);
+    f.sets[0].terminal = 0;
+
+    // Recovered isolation registry on a log replica.
+    outcome = .{};
+    const reg_key = state.IsolationKey{ .host = 1, .epoch = 0 };
+    const reg = try f.logic.logs[0].registry.getOrPut(reg_key);
+    reg.value_ptr.* = .{ .host = 1, .epoch = 0, .slice = 1, .decided = true };
+    outcome.observePair(false, &f.sets[0], f.logic.logs);
+    try testing.expect(outcome.durable_prior_state);
+    _ = f.logic.logs[0].registry.remove(reg_key);
+
+    // Recovered chain history on a log replica.
+    outcome = .{};
+    const chain_key = state.ChainKey{ .lost_host = 1, .epoch = 0 };
+    _ = try f.logic.logs[0].chains.getOrPut(chain_key);
+    outcome.observePair(false, &f.sets[0], f.logic.logs);
+    try testing.expect(outcome.durable_prior_state);
+    _ = f.logic.logs[0].chains.remove(chain_key);
+
+    // Active sessions with a nonzero order list.
+    outcome = .{};
+    try seedSurvivorDirect(&f, 0, 1);
+    f.sets[0].state = 0;
+    outcome.observePair(false, &f.sets[0], f.logic.logs);
+    try testing.expect(outcome.durable_prior_state);
+}
+
+test "recovered peer-authored isolation resolves wait and finished chains at startup" {
+    const testing = std.testing;
+
+    var src_tmp = std.testing.tmpDir(.{});
+    defer src_tmp.cleanup();
+    const src_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{src_tmp.sub_path[0..]});
+    defer testing.allocator.free(src_dir);
+
+    var source: SurvivorFixture = undefined;
+    try source.init(src_dir, 0, 0, 1);
+    defer source.deinit();
+    source.sets[0].state = 2;
+    try source.apply(1, .{ .isolate = .{ .host_id = 0, .lost_host_state_id = 2 } }, 1);
+    source.logic.carrier = .{};
+    try testing.expectEqual(@as(u8, 1), source.logic.chainOwnership(0, 0).?.author);
+    try testing.expect(!source.logic.chainOf(0, 0).?.finished);
+    const wait_state = source.sets[0].state;
+    const wait_state_buf = try std.fmt.allocPrint(testing.allocator, "{d}", .{wait_state});
+    defer testing.allocator.free(wait_state_buf);
+
+    var wait_tmp = std.testing.tmpDir(.{});
+    defer wait_tmp.cleanup();
+    const wait_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{wait_tmp.sub_path[0..]});
+    defer testing.allocator.free(wait_dir);
+    var wait_target: SurvivorFixture = undefined;
+    try wait_target.init(wait_dir, 0, 0, 1);
+    defer wait_target.deinit();
+    try writeRecoveredStartupPairs(&wait_target, &source);
+    const wait_outcome = try recoverStartupPairs(&wait_target);
+    try testing.expect(wait_outcome.durable_prior_state);
+
+    var wait_capture = try StartupLogCapture.begin();
+    defer wait_capture.cancel();
+    file.beginIndexStartup(&wait_target.frame, wait_outcome);
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .awaiting_capture), wait_target.logic.restartPhase());
+    try testing.expectEqual(consensus_driver.RestartBranch.await_capture_finish, wait_target.logic.restart_probe.branch);
+    try testing.expectEqual(@as(u64, 1), wait_target.logic.logs[0].status.tail);
+    try testing.expect(wait_target.logic.chainOwnership(0, 0) != null);
+    try testing.expect(wait_target.logic.logs[0].chains.count() == 0);
+    const wait_text = try wait_capture.finish();
+    defer testing.allocator.free(wait_text);
+    const wait_records = try parseStartupLogRecords(wait_text);
+    defer freeStartupLogRecords(wait_records);
+    var wait_branches: usize = 0;
+    var wait_startups: usize = 0;
+    for (wait_records) |*record| {
+        const event = record.eventName() orelse continue;
+        if (std.mem.eql(u8, event, "startup_recovery")) {
+            try expectStartupRecoveryRecord(record, 1, 0, 0, wait_state_buf, 1, true, "isolating");
+            wait_startups += 1;
+        } else if (std.mem.eql(u8, event, "self_isolate")) {
+            if (record.field("branch") != null) wait_branches += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), wait_startups);
+    try testing.expectEqual(@as(usize, 1), wait_branches);
+
+    // Finish the peer-authored chain in the source and recover again: startup
+    // resolves directly to operational without authoring an own isolate.
+    try source.apply(1, .{ .capture_finish = .{
+        .lost_host_id = 0,
+        .host_id = 1,
+        .host_state_id = 1,
+    } }, 3);
+    source.logic.carrier = .{};
+    try testing.expect(source.logic.chainOf(0, 0).?.finished);
+
+    var done_tmp = std.testing.tmpDir(.{});
+    defer done_tmp.cleanup();
+    const done_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{done_tmp.sub_path[0..]});
+    defer testing.allocator.free(done_dir);
+    var done_target: SurvivorFixture = undefined;
+    try done_target.init(done_dir, 0, 0, 1);
+    defer done_target.deinit();
+    try writeRecoveredStartupPairs(&done_target, &source);
+    const done_outcome = try recoverStartupPairs(&done_target);
+    try testing.expect(done_outcome.durable_prior_state);
+
+    var done_capture = try StartupLogCapture.begin();
+    defer done_capture.cancel();
+    file.beginIndexStartup(&done_target.frame, done_outcome);
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .operational), done_target.logic.restartPhase());
+    try testing.expect(done_target.logic.restart_probe.finalized);
+    try testing.expectEqual(@as(u64, 1), done_target.logic.logs[0].status.tail);
+    const done_text = try done_capture.finish();
+    defer testing.allocator.free(done_text);
+    const done_records = try parseStartupLogRecords(done_text);
+    defer freeStartupLogRecords(done_records);
+    var done_branches: usize = 0;
+    var done_completions: usize = 0;
+    for (done_records) |*record| {
+        const event = record.eventName() orelse continue;
+        if (!std.mem.eql(u8, event, "self_isolate")) continue;
+        if (record.field("branch") != null) done_branches += 1;
+        if (record.field("outcome") != null) done_completions += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), done_branches);
+    try testing.expectEqual(@as(usize, 1), done_completions);
+}
+
+// ============================================================================
+// Phase 5: wait-for-capture replicated application and replication boundary
+// ============================================================================
+
+fn seedWaitOldEpochState(
+    ctrl: *resources.Controller,
+    st: *state.IndexState,
+) !u128 {
+    st.state = 1;
+    _ = try ctrl.applyIndexOp(st, .{ .create = .{ .compensator = "marker", .payload = "a" } });
+    st.state = 2;
+    _ = try ctrl.applyIndexOp(st, .{ .create = .{ .compensator = "marker", .payload = "b" } });
+    st.state = 3;
+    _ = try ctrl.applyIndexOp(st, .{ .create = .{ .compensator = "marker", .payload = "c" } });
+    st.state = 4;
+    _ = try ctrl.applyIndexOp(st, .{ .close = .{ .session_id = 1 } });
+    st.state = 5;
+    _ = try ctrl.applyIndexOp(st, .{ .repeat = .{
+        .session_id = 2,
+        .retry_time = 0x33,
+        .attempted = false,
+    } });
+    return 5;
+}
+
+fn waitReplicaFrameCode(op: consensus_driver.LogOp) u8 {
+    return switch (op) {
+        .create => cluster_transport.OP_CREATE,
+        .append => cluster_transport.OP_APPEND,
+        .overwrite => cluster_transport.OP_OVERWRITE,
+        .close => cluster_transport.OP_CLOSE,
+        .repeat => cluster_transport.OP_REPEAT,
+        .compensate => cluster_transport.OP_COMPENSATE,
+        .isolate => cluster_transport.OP_ISOLATE,
+        .capture => cluster_transport.OP_CAPTURE,
+        .capture_compensate => cluster_transport.OP_CAPTURE_COMPENSATE,
+        .capture_finish => cluster_transport.OP_CAPTURE_FINISH,
+        .nop => cluster_transport.OP_NOP,
+        .base => cluster_transport.OP_BASE,
+        .delay => cluster_transport.OP_DELAY,
+    };
+}
+
+/// Feeds one peer-authored consensus record through the normal frame dispatch
+/// path (`onRecordFrame`/`onConsensusFrame`) and completes the vote send. This
+/// is the existing replicated peer-application path, not a catch-up message.
+fn feedReplicaConsensusFrame(
+    f: *file.ReplicaFixture,
+    entry: *cluster_transport.LinkEntry,
+    seq_id: u16,
+    op: consensus_driver.LogOp,
+    slice: u128,
+    prev: u128,
+) !void {
+    var payload: [cluster_transport.FRAME_CAP]u8 = undefined;
+    var w = binary.Writer.init(&payload);
+    try consensus_driver.encodeLogBody(&w, op, null);
+    var wire: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const len = try cluster_transport.encodeFrame(&wire, .{
+        .seq_id = seq_id,
+        .vector_clock_frame = .{ .host_idx = entry.host_idx, .state = 0 },
+        .op_code = waitReplicaFrameCode(op),
+        .op_payload = payload[0..w.pos],
+        .state_id = slice,
+        .prev_state_id = prev,
+    });
+    try entry.reorder.push(seq_id, wire[0..len]);
+    file.drainFrames(&f.frame, entry);
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    if (!file.pumpSends(&f.frame, entry, deadline)) return error.SendTimeout;
+}
+
+test "replicated peer isolate capture compensate finish ends wait and opens client readiness" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const terminal = try seedWaitOldEpochState(&replica.ctrl, &replica.sets[0]);
+    replica.ctrl.setClientAccepting(replica.frame.index_idx, false);
+    replica.ctrl.setPeerAccepting(replica.frame.index_idx, true);
+    replica.logic.beginRestart(0);
+
+    // The own isolate is planned, then rejected through the full-slice
+    // envelope routing path, selecting the wait branch.
+    var view = consensus_driver.SurvivorView{};
+    view.reachable.set(0);
+    view.reachable.set(1);
+    const own_seq = (try replica.logic.onRestartTick(view, 1_000)).?;
+    const own_plan = own_seq.items[own_seq.len - 1];
+    replica.logic.commitMutation(own_seq.slice(), 1, 0);
+    const rejected_bits = [_]u8{0};
+    replica.logic.onEnvelope(0, .{
+        .start_state_idx = own_plan.slice,
+        .no_of_decisions = 1,
+        .decisions = &rejected_bits,
+    });
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .awaiting_capture), replica.logic.restartPhase());
+    try testing.expectEqual(consensus_driver.RestartBranch.await_capture_finish, replica.logic.restart_probe.branch);
+    try testing.expect(!replica.ctrl.acceptsClient(replica.frame.index_idx));
+    try testing.expect(replica.ctrl.acceptsPeer(replica.frame.index_idx));
+    try testing.expectEqual(@as(u32, 0), state.epochOf(replica.sets[0].state));
+
+    const inward = try socketPair();
+    defer _ = std.os.linux.close(inward[1]);
+    const author_entry = try replica.attach(1, inward);
+
+    var seq_id: u16 = 0;
+    // Peer isolate at slice 1, Nop successor at slice 2.
+    try feedReplicaConsensusFrame(&replica, author_entry, seq_id, .{
+        .isolate = .{ .host_id = 0, .lost_host_state_id = terminal },
+    }, 1, 0);
+    seq_id += 1;
+    try feedReplicaConsensusFrame(&replica, author_entry, seq_id, .nop, 2, 1);
+    seq_id += 1;
+    // Decisions route by the full slice while positions still run old epoch.
+    replica.logic.onDecision(1, 0, .{ .state_id = 1, .decision = .confirmed });
+    file.finishBatch(&replica.frame, 1);
+    try testing.expectEqual(@as(u64, 3), replica.logic.logs[1].status.tail);
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .awaiting_capture), replica.logic.restartPhase());
+    try testing.expectEqual(@as(u8, 1), replica.logic.chainOwnership(0, 0).?.author);
+    try testing.expectEqual(@as(u32, 1), state.epochOf(replica.sets[0].state));
+    try testing.expectEqual(terminal, replica.sets[0].terminal);
+    try testing.expectEqual(@as(usize, 1), replica.sets[0].order.len());
+    try testing.expectEqual(@as(usize, 1), replica.sets[0].replay_queue.count());
+    try testing.expect(!replica.ctrl.acceptsClient(replica.frame.index_idx));
+
+    // Peer capture at slice 3: active old-epoch session leaves the order list
+    // and enters the survivor's queue; the pre-existing queue blob stays on
+    // the restarted host for capture_compensate.
+    try feedReplicaConsensusFrame(&replica, author_entry, seq_id, .{
+        .capture = .{
+            .lost_host_id = 0,
+            .host_id = 1,
+            .host_state_id = 1,
+            .n = 1,
+            .retry_time = 0x44,
+        },
+    }, 3, 2);
+    seq_id += 1;
+    try feedReplicaConsensusFrame(&replica, author_entry, seq_id, .nop, 4, 3);
+    seq_id += 1;
+    const accept_bits = [_]u8{1};
+    replica.logic.onEnvelope(1, .{
+        .start_state_idx = 3,
+        .no_of_decisions = 1,
+        .decisions = &accept_bits,
+    });
+    file.finishBatch(&replica.frame, 1);
+    try testing.expectEqual(@as(usize, 0), replica.sets[0].order.len());
+    try testing.expectEqual(@as(usize, 0), replica.sets[0].sessions.count());
+    try testing.expectEqual(@as(usize, 1), replica.sets[0].replay_queue.count());
+    try testing.expectEqual(@as(usize, 1), replica.sets[1].replay_queue.count());
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .awaiting_capture), replica.logic.restartPhase());
+    try testing.expect(!replica.ctrl.acceptsClient(replica.frame.index_idx));
+
+    const queued_blob = try testing.allocator.dupe(u8, (try replica.sets[0].replay_queue.peek()).?);
+    defer testing.allocator.free(queued_blob);
+
+    // Peer capture_compensate at slice 5 moves the queued blob byte-for-byte.
+    try feedReplicaConsensusFrame(&replica, author_entry, seq_id, .{
+        .capture_compensate = .{
+            .lost_host_id = 0,
+            .host_id = 1,
+            .host_state_id = 3,
+            .n = 1,
+        },
+    }, 5, 4);
+    seq_id += 1;
+    try feedReplicaConsensusFrame(&replica, author_entry, seq_id, .nop, 6, 5);
+    seq_id += 1;
+    replica.logic.onEnvelope(1, .{
+        .start_state_idx = 5,
+        .no_of_decisions = 1,
+        .decisions = &accept_bits,
+    });
+    file.finishBatch(&replica.frame, 1);
+    try testing.expectEqual(@as(usize, 0), replica.sets[0].replay_queue.count());
+    try testing.expectEqual(@as(usize, 2), replica.sets[1].replay_queue.count());
+    const handles = try replica.sets[1].replay_queue.snapshotHandles();
+    defer testing.allocator.free(handles);
+    var moved_verbatim = false;
+    for (handles) |blob| {
+        if (std.mem.eql(u8, blob, queued_blob)) moved_verbatim = true;
+    }
+    try testing.expect(moved_verbatim);
+    try testing.expectEqual(@as(?u64, 0x33), try replica.sets[1].replay_queue.peekRetryTime());
+
+    // Peer capture_finish at slice 7 ends the wait through finishBatch:
+    // operational, own log reset, client gate opened.
+    try feedReplicaConsensusFrame(&replica, author_entry, seq_id, .{
+        .capture_finish = .{
+            .lost_host_id = 0,
+            .host_id = 1,
+            .host_state_id = 5,
+        },
+    }, 7, 6);
+    seq_id += 1;
+    try feedReplicaConsensusFrame(&replica, author_entry, seq_id, .nop, 8, 7);
+    replica.logic.onEnvelope(1, .{
+        .start_state_idx = 7,
+        .no_of_decisions = 1,
+        .decisions = &accept_bits,
+    });
+    file.finishBatch(&replica.frame, 1);
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .operational), replica.logic.restartPhase());
+    try testing.expect(replica.logic.restart_probe.finalized);
+    try testing.expect(replica.logic.chainOf(0, 0).?.finished);
+    try testing.expect(replica.ctrl.acceptsClient(replica.frame.index_idx));
+    try testing.expect(replica.ctrl.acceptsPeer(replica.frame.index_idx));
+    try testing.expectEqual(@as(u64, 1), replica.logic.logs[0].status.tail);
+    try testing.expectEqual(@as(u64, 0), replica.logic.logs[0].applied_head);
+    try testing.expectEqual(@as(usize, 0), replica.logic.logs[0].chains.count());
+    try testing.expectEqual(@as(usize, 1), replica.logic.logs[1].chains.count());
+    try testing.expectEqual(state.atEpochStart(terminal, 1), replica.sets[0].state);
+    try testing.expectEqual(terminal, replica.sets[0].terminal);
+    try testing.expectEqual(@as(usize, 0), replica.sets[0].order.len());
+    try testing.expectEqual(@as(usize, 0), replica.sets[0].replay_queue.count());
+    try testing.expectEqual(@as(usize, 0), replica.sets[0].sessions.count());
+    try testing.expectEqual(@as(usize, 2), replica.sets[1].replay_queue.count());
+
+    // Already captured/queued/closed old-epoch sessions are not delivered
+    // again after the wait ends.
+    file.compensationTick(&replica.frame);
+    file.onWheelDue(&replica.frame);
+    try testing.expectEqual(@as(u64, 1), replica.logic.logs[0].status.tail);
+    try testing.expectEqual(@as(usize, 2), replica.sets[1].replay_queue.count());
+    try testing.expectEqual(@as(usize, 0), replica.sets[0].sessions.count());
+}
+
+test "replicated capture_finish before own rejection observation stays operational" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    replica.sets[0].state = 5;
+    replica.ctrl.setClientAccepting(replica.frame.index_idx, false);
+    replica.ctrl.setPeerAccepting(replica.frame.index_idx, true);
+    replica.logic.beginRestart(0);
+
+    var view = consensus_driver.SurvivorView{};
+    view.reachable.set(0);
+    view.reachable.set(1);
+    const own_seq = (try replica.logic.onRestartTick(view, 1_000)).?;
+    const own_plan = own_seq.items[own_seq.len - 1];
+    replica.logic.commitMutation(own_seq.slice(), 1, 0);
+
+    const inward = try socketPair();
+    defer _ = std.os.linux.close(inward[1]);
+    const author_entry = try replica.attach(1, inward);
+
+    var seq_id: u16 = 0;
+    try feedReplicaConsensusFrame(&replica, author_entry, seq_id, .{
+        .isolate = .{ .host_id = 0, .lost_host_state_id = 5 },
+    }, 1, 0);
+    seq_id += 1;
+    try feedReplicaConsensusFrame(&replica, author_entry, seq_id, .nop, 2, 1);
+    seq_id += 1;
+    replica.logic.onDecision(1, 0, .{ .state_id = 1, .decision = .confirmed });
+    file.finishBatch(&replica.frame, 1);
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .awaiting_capture), replica.logic.restartPhase());
+
+    try feedReplicaConsensusFrame(&replica, author_entry, seq_id, .{
+        .capture_finish = .{
+            .lost_host_id = 0,
+            .host_id = 1,
+            .host_state_id = 1,
+        },
+    }, 3, 2);
+    seq_id += 1;
+    try feedReplicaConsensusFrame(&replica, author_entry, seq_id, .nop, 4, 3);
+    const accept_bits = [_]u8{1};
+    replica.logic.onEnvelope(1, .{
+        .start_state_idx = 3,
+        .no_of_decisions = 1,
+        .decisions = &accept_bits,
+    });
+    file.finishBatch(&replica.frame, 1);
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .operational), replica.logic.restartPhase());
+    try testing.expect(replica.logic.restart_probe.finalized);
+    try testing.expect(replica.ctrl.acceptsClient(replica.frame.index_idx));
+    try testing.expectEqual(@as(u64, 1), replica.logic.logs[0].status.tail);
+
+    // The late own rejection through both routing paths cannot regress.
+    const reject_bits = [_]u8{0};
+    replica.logic.onDecision(0, 1, .{
+        .state_id = own_plan.slice,
+        .decision = .rejected_you_are_late,
+    });
+    replica.logic.onEnvelope(0, .{
+        .start_state_idx = own_plan.slice,
+        .no_of_decisions = 1,
+        .decisions = &reject_bits,
+    });
+    replica.logic.restartIsolateFailed();
+    replica.logic.reconcileRestart(0);
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .operational), replica.logic.restartPhase());
+    try testing.expectEqual(@as(u64, 1), replica.logic.logs[0].status.tail);
+    try testing.expect(replica.ctrl.acceptsClient(replica.frame.index_idx));
+}
+
+test "restart after recovered peer mid-chain waits and finalizes on replicated finish" {
+    const testing = std.testing;
+
+    var src_tmp = std.testing.tmpDir(.{});
+    defer src_tmp.cleanup();
+    const src_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{src_tmp.sub_path[0..]});
+    defer testing.allocator.free(src_dir);
+    var tgt_tmp = std.testing.tmpDir(.{});
+    defer tgt_tmp.cleanup();
+    const tgt_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tgt_tmp.sub_path[0..]});
+    defer testing.allocator.free(tgt_dir);
+
+    var source: SurvivorFixture = undefined;
+    try source.init(src_dir, 0, 0, 1);
+    defer source.deinit();
+    const terminal = try seedWaitOldEpochState(&source.ctrl, &source.sets[0]);
+    try source.apply(1, .{ .isolate = .{ .host_id = 0, .lost_host_state_id = terminal } }, 1);
+    source.logic.carrier = .{};
+    try source.apply(1, .{ .capture = .{
+        .lost_host_id = 0,
+        .host_id = 1,
+        .host_state_id = 1,
+        .n = 1,
+        .retry_time = 0x44,
+    } }, 3);
+    source.logic.carrier = .{};
+    try testing.expect(!source.logic.chainOf(0, 0).?.finished);
+    try testing.expectEqual(@as(usize, 1), source.sets[0].replay_queue.count());
+    try testing.expectEqual(@as(usize, 1), source.sets[1].replay_queue.count());
+
+    var target: SurvivorFixture = undefined;
+    try target.init(tgt_dir, 0, 0, 1);
+    defer target.deinit();
+    try writeRecoveredStartupPairs(&target, &source);
+    const outcome = try recoverStartupPairs(&target);
+    try testing.expect(outcome.durable_prior_state);
+    try testing.expect(!target.logic.chainOf(0, 0).?.finished);
+    try testing.expectEqual(@as(usize, 1), target.sets[0].replay_queue.count());
+
+    target.ctrl.setClientAccepting(target.frame.index_idx, false);
+    target.ctrl.setPeerAccepting(target.frame.index_idx, true);
+    file.beginIndexStartup(&target.frame, outcome);
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .awaiting_capture), target.logic.restartPhase());
+    try testing.expectEqual(consensus_driver.RestartBranch.await_capture_finish, target.logic.restart_probe.branch);
+    try testing.expectEqual(@as(u64, 1), target.logic.logs[0].status.tail);
+    try testing.expectEqual(@as(usize, 0), target.logic.logs[0].chains.count());
+    try testing.expectEqual(@as(usize, 1), target.logic.logs[1].chains.count());
+    try testing.expect(!target.ctrl.acceptsClient(target.frame.index_idx));
+    file.onWheelTick(&target.frame);
+    try testing.expectEqual(@as(u64, 1), target.logic.logs[0].status.tail);
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .awaiting_capture), target.logic.restartPhase());
+
+    // Replicated peer records resume the chain from its recovered mid-chain
+    // point and finish it; no duplicate own isolate or chain is authored.
+    try target.place(1, .{ .capture_compensate = .{
+        .lost_host_id = 0,
+        .host_id = 1,
+        .host_state_id = 3,
+        .n = 1,
+    } }, 5, .committed);
+    try target.place(1, .nop, 6, .committed);
+    file.finishBatch(&target.frame, 1);
+    try testing.expectEqual(@as(usize, 0), target.sets[0].replay_queue.count());
+    try testing.expectEqual(@as(usize, 2), target.sets[1].replay_queue.count());
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .awaiting_capture), target.logic.restartPhase());
+
+    try target.place(1, .{ .capture_finish = .{
+        .lost_host_id = 0,
+        .host_id = 1,
+        .host_state_id = 5,
+    } }, 7, .committed);
+    try target.place(1, .nop, 8, .committed);
+    file.finishBatch(&target.frame, 1);
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .operational), target.logic.restartPhase());
+    try testing.expect(target.logic.restart_probe.finalized);
+    try testing.expect(target.logic.chainOf(0, 0).?.finished);
+    try testing.expect(target.ctrl.acceptsClient(target.frame.index_idx));
+    try testing.expectEqual(@as(u64, 1), target.logic.logs[0].status.tail);
+    try testing.expectEqual(@as(usize, 0), target.logic.logs[0].chains.count());
+    try testing.expectEqual(@as(usize, 1), target.logic.logs[1].chains.count());
+    try testing.expectEqual(@as(usize, 2), target.sets[1].replay_queue.count());
+    try testing.expectEqual(@as(usize, 0), target.sets[0].replay_queue.count());
+    try testing.expectEqual(@as(usize, 0), target.sets[0].order.len());
+    file.onWheelDue(&target.frame);
+    try testing.expectEqual(@as(u64, 1), target.logic.logs[0].status.tail);
+    try target.pumpSends();
+}
+
+test "phase 5 adds no catch-up path: OP_DELIVER_LOG frames remain unhandled transport" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+
+    const transport_ops = [_]u8{
+        cluster_transport.OP_DELIVER_LOG,
+        cluster_transport.OP_DELIVER_LOG_RESPONSE,
+        cluster_transport.OP_DELIVER_LOG_COMMIT,
+        cluster_transport.OP_DELIVER_SNAPSHOT,
+        cluster_transport.OP_DELIVER_SNAPSHOT_RESPONSE,
+        cluster_transport.OP_DELIVER_SNAPSHOT_COMMIT,
+    };
+    for (transport_ops, 0..) |op, seq| {
+        var wire: [cluster_transport.FRAME_CAP]u8 = undefined;
+        const len = try cluster_transport.encodeFrame(&wire, .{
+            .seq_id = @intCast(seq),
+            .vector_clock_frame = .{ .host_idx = 0, .state = 0 },
+            .op_code = op,
+            .op_payload = &.{},
+        });
+        try testing.expectEqual(
+            file.DispatchResult.retry,
+            file.dispatchFrame(&replica.frame, entry, wire[0..len]),
+        );
+        try testing.expectEqual(cluster_transport.FrameClass.transport, cluster_transport.frameClass(op).?);
+        try testing.expectEqual(@as(u64, 1), replica.logic.logs[1].status.tail);
+        try testing.expectEqual(@as(u64, 0), replica.logic.logs[1].applied_head);
+        try testing.expectEqual(@as(u128, 0), replica.sets[0].state);
+    }
+}
+
+// ============================================================================
+// Phase 6: production wiring verification and focused regressions
+// ============================================================================
+
+fn expectRecordExactKeys(record: *const StartupLogRecord, keys: []const []const u8) !void {
+    const obj = record.parsed.value.object;
+    try std.testing.expectEqual(keys.len + 3, obj.count());
+    for ([_][]const u8{ "time", "level", "message" }) |base| {
+        try std.testing.expect(record.field(base) != null);
+    }
+    for (keys) |key| {
+        try std.testing.expect(record.field(key) != null);
+    }
+}
+
+test "phase 6 cold start versus durable prior restart across index threads and multiple indices" {
+    const testing = std.testing;
+
+    var src_tmp = std.testing.tmpDir(.{});
+    defer src_tmp.cleanup();
+    const src_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{src_tmp.sub_path[0..]});
+    defer testing.allocator.free(src_dir);
+    var source: SurvivorFixture = undefined;
+    try source.init(src_dir, 0, 0, 1);
+    defer source.deinit();
+    try seedSurvivorDirect(&source, 0, 1);
+    try testing.expectEqual(@as(u128, 1), source.sets[0].state);
+
+    var index_idx: u16 = 0;
+    while (index_idx < 2) : (index_idx += 1) {
+        var cold_tmp = std.testing.tmpDir(.{});
+        defer cold_tmp.cleanup();
+        const cold_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{cold_tmp.sub_path[0..]});
+        defer testing.allocator.free(cold_dir);
+        var cold: SurvivorFixture = undefined;
+        try cold.init(cold_dir, 0, index_idx, 2);
+        defer cold.deinit();
+        cold.ctrl.setClientAccepting(index_idx, false);
+        cold.ctrl.setPeerAccepting(index_idx, true);
+        const other: u16 = 1 - index_idx;
+        cold.ctrl.setClientAccepting(other, true);
+
+        file.beginIndexStartup(&cold.frame, .{});
+        try testing.expectEqual(@as(?consensus_driver.RestartPhase, .idle), cold.logic.restartPhase());
+        try testing.expect(!cold.frame.restart_armed);
+        file.syncClientReadiness(&cold.frame);
+        try testing.expect(cold.ctrl.acceptsClient(index_idx));
+        try testing.expect(cold.ctrl.acceptsClient(other));
+        try testing.expect(cold.ctrl.acceptsPeer(index_idx));
+        try testing.expectEqual(@as(u64, 1), cold.logic.logs[0].status.tail);
+
+        var durable_tmp = std.testing.tmpDir(.{});
+        defer durable_tmp.cleanup();
+        const durable_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{durable_tmp.sub_path[0..]});
+        defer testing.allocator.free(durable_dir);
+        var durable: SurvivorFixture = undefined;
+        try durable.init(durable_dir, 0, index_idx, 2);
+        defer durable.deinit();
+        try writeRecoveredStartupPairs(&durable, &source);
+        const outcome = try recoverStartupPairs(&durable);
+        try testing.expect(outcome.durable_prior_state);
+        try testing.expectEqual(@as(u128, 1), durable.sets[0].state);
+        try testing.expectEqual(@as(usize, 1), durable.sets[0].sessions.count());
+
+        durable.ctrl.setClientAccepting(index_idx, false);
+        durable.ctrl.setPeerAccepting(index_idx, true);
+        durable.ctrl.setClientAccepting(other, true);
+        file.beginIndexStartup(&durable.frame, outcome);
+        try testing.expect(durable.frame.restart_armed);
+        try testing.expectEqual(@as(?consensus_driver.RestartPhase, .isolating), durable.logic.restartPhase());
+        try testing.expectEqual(@as(u8, 0), durable.logic.restart.host);
+        try testing.expectEqual(@as(u32, 1), durable.logic.restart.epoch);
+        try testing.expectEqual(@as(u128, 1), durable.logic.restartIsolate(0).lost_host_state_id);
+
+        file.syncClientReadiness(&durable.frame);
+        try testing.expect(!durable.ctrl.acceptsClient(index_idx));
+        try testing.expect(durable.ctrl.acceptsClient(other));
+        try testing.expect(durable.ctrl.acceptsPeer(index_idx));
+        try testing.expectEqual(@as(u64, 1), durable.logic.logs[0].status.tail);
+    }
+}
+
+test "phase 6 fast restart preserves active sessions and preexisting replay queue entries" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: SurvivorFixture = undefined;
+    try f.init(dir, 0, 0, 1);
+    defer f.deinit();
+
+    // Active session 2 and a pre-existing queued session 1 whose blob and
+    // absolute retry_time must survive the fast restart byte-for-byte.
+    f.sets[0].state = 1;
+    _ = try f.ctrl.applyIndexOp(&f.sets[0], .{ .create = .{ .compensator = "marker", .payload = "a" } });
+    f.sets[0].state = 2;
+    _ = try f.ctrl.applyIndexOp(&f.sets[0], .{ .create = .{ .compensator = "marker", .payload = "b" } });
+    f.sets[0].state = 3;
+    _ = try f.ctrl.applyIndexOp(&f.sets[0], .{ .repeat = .{
+        .session_id = 1,
+        .retry_time = 0x33,
+        .attempted = false,
+    } });
+    try testing.expectEqual(@as(u32, 1), f.sets[0].order.len());
+    try testing.expectEqual(@as(usize, 1), f.sets[0].sessions.count());
+    try testing.expectEqual(@as(usize, 1), f.sets[0].replay_queue.count());
+    const pre_blob = try testing.allocator.dupe(u8, (try f.sets[0].replay_queue.peek()).?);
+    defer testing.allocator.free(pre_blob);
+
+    f.ctrl.setClientAccepting(0, false);
+    f.ctrl.setPeerAccepting(0, true);
+    file.beginIndexStartup(&f.frame, .{ .durable_prior_state = true });
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .isolating), f.logic.restartPhase());
+
+    const now = zigring.monotonicNs();
+    _ = try f.attachHealthy(2, now);
+    file.onWheelTick(&f.frame);
+    try testing.expect(f.logic.logs[0].status.tail > 1);
+    try completeOwnRestartChainPlan(&f);
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .finalizing), f.logic.restartPhase());
+    try testing.expectEqual(consensus_driver.RestartBranch.immediate_finalization, f.logic.restart_probe.branch);
+    try testing.expectEqual(@as(usize, 1), f.sets[0].replay_queue.count());
+
+    const delay_ns: u64 = @intCast(f.cfg.compensation_delay.value());
+    const capture_time: u64 = 2_000_000_000;
+    file.chainTickAt(&f.frame, capture_time);
+    try completeOwnRestartChainPlan(&f);
+    try testing.expectEqual(@as(u32, 0), f.sets[0].order.len());
+    try testing.expectEqual(@as(usize, 0), f.sets[0].sessions.count());
+    try testing.expectEqual(@as(usize, 2), f.sets[0].replay_queue.count());
+
+    file.chainTickAt(&f.frame, capture_time + 500);
+    try completeOwnRestartChainPlan(&f);
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .operational), f.logic.restartPhase());
+    try testing.expect(f.logic.restart_probe.finalized);
+    try testing.expect(f.logic.chainOf(0, 0).?.finished);
+    try testing.expectEqual(@as(u64, 1), f.logic.logs[0].status.tail);
+    try testing.expectEqual(@as(usize, 2), f.sets[0].replay_queue.count());
+    try testing.expectEqual(@as(u32, 0), f.sets[0].order.len());
+    try testing.expectEqual(@as(usize, 0), f.sets[0].sessions.count());
+
+    // Pre-existing blob byte-for-byte with original retry_time; captured
+    // active session due at plan time + compensation_delay, both exactly once.
+    const first = (try f.sets[0].replay_queue.pop()).?;
+    defer testing.allocator.free(first);
+    try testing.expectEqualSlices(u8, pre_blob, first);
+    try testing.expectEqual(@as(u64, 0x33), std.mem.readInt(u64, first[replay_queue.RETRY_TIME_OFF..][0..8], .little));
+    const first_sd = try consensus_driver.blobSession(&f.ctrl, first);
+    defer consensus_driver.freeSessionData(first_sd);
+    try testing.expectEqual(@as(u128, 1), first_sd.original_id);
+
+    const second = (try f.sets[0].replay_queue.pop()).?;
+    defer testing.allocator.free(second);
+    try testing.expectEqual(
+        capture_time +% delay_ns,
+        std.mem.readInt(u64, second[replay_queue.RETRY_TIME_OFF..][0..8], .little),
+    );
+    const second_sd = try consensus_driver.blobSession(&f.ctrl, second);
+    defer consensus_driver.freeSessionData(second_sd);
+    try testing.expectEqual(@as(u128, 2), second_sd.original_id);
+    try testing.expectEqual(@as(u32, 0), second_sd.retry_count);
+    try testing.expectEqual(@as(usize, 0), f.sets[0].replay_queue.count());
+
+    // Immediate finalization already happened with a non-empty own queue and
+    // no further chain command or duplicate capture is authored.
+    const tail_after = f.logic.logs[0].status.tail;
+    file.chainTickAt(&f.frame, capture_time + 1000);
+    try testing.expectEqual(tail_after, f.logic.logs[0].status.tail);
+    try testing.expect(f.logic.chainOf(0, 0).?.finished);
+}
+
+test "phase 6 wait for capture before and after rejection observation does not duplicate delivery" {
+    const testing = std.testing;
+
+    // (a) capture_finish after the own rejection observation: normal wait
+    // branch; captured active session and queued session move once, the closed
+    // session is absent, and operational delivery authors nothing.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+        defer testing.allocator.free(dir);
+        var f: SurvivorFixture = undefined;
+        try f.init(dir, 0, 0, 1);
+        defer f.deinit();
+
+        const terminal = try seedWaitOldEpochState(&f.ctrl, &f.sets[0]);
+        f.ctrl.setClientAccepting(0, false);
+        f.ctrl.setPeerAccepting(0, true);
+        f.logic.beginRestart(0);
+        var view = consensus_driver.SurvivorView{};
+        view.reachable.set(0);
+        view.reachable.set(1);
+        const own_seq = (try f.logic.onRestartTick(view, 1_000)).?;
+        const own_plan = own_seq.items[own_seq.len - 1];
+        f.logic.commitMutation(own_seq.slice(), 1, 0);
+        const reject_bits = [_]u8{0};
+        f.logic.onEnvelope(0, .{
+            .start_state_idx = own_plan.slice,
+            .no_of_decisions = 1,
+            .decisions = &reject_bits,
+        });
+        try testing.expectEqual(@as(?consensus_driver.RestartPhase, .awaiting_capture), f.logic.restartPhase());
+        try testing.expectEqual(consensus_driver.RestartBranch.await_capture_finish, f.logic.restart_probe.branch);
+
+        try f.apply(1, .{ .isolate = .{ .host_id = 0, .lost_host_state_id = terminal } }, 1);
+        f.logic.carrier = .{};
+        try f.apply(1, .{ .capture = .{
+            .lost_host_id = 0,
+            .host_id = 1,
+            .host_state_id = 1,
+            .n = 1,
+            .retry_time = 0x44,
+        } }, 3);
+        f.logic.carrier = .{};
+        try f.apply(1, .{ .capture_compensate = .{
+            .lost_host_id = 0,
+            .host_id = 1,
+            .host_state_id = 3,
+            .n = 1,
+        } }, 5);
+        f.logic.carrier = .{};
+        try f.apply(1, .{ .capture_finish = .{
+            .lost_host_id = 0,
+            .host_id = 1,
+            .host_state_id = 5,
+        } }, 7);
+        f.logic.carrier = .{};
+
+        try testing.expectEqual(@as(?consensus_driver.RestartPhase, .operational), f.logic.restartPhase());
+        try testing.expect(f.logic.restart_probe.finalized);
+        try testing.expectEqual(@as(usize, 0), f.sets[0].order.len());
+        try testing.expectEqual(@as(usize, 0), f.sets[0].sessions.count());
+        try testing.expectEqual(@as(usize, 0), f.sets[0].replay_queue.count());
+        try testing.expectEqual(@as(usize, 2), f.sets[1].replay_queue.count());
+        try testing.expectEqual(@as(u32, 1), state.epochOf(f.sets[0].state));
+        try testing.expectEqual(@as(u64, 1), f.logic.logs[0].status.tail);
+
+        file.compensationTick(&f.frame);
+        file.onWheelDue(&f.frame);
+        try testing.expectEqual(@as(u64, 1), f.logic.logs[0].status.tail);
+        try testing.expectEqual(@as(usize, 0), f.sets[0].sessions.count());
+        try testing.expectEqual(@as(usize, 0), f.sets[0].replay_queue.count());
+        try testing.expectEqual(@as(usize, 2), f.sets[1].replay_queue.count());
+    }
+
+    // (b) capture_finish before the own rejection observation: the host stays
+    // operational and the late rejection never regresses or reshapes state.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+        defer testing.allocator.free(dir);
+        var f: SurvivorFixture = undefined;
+        try f.init(dir, 0, 0, 1);
+        defer f.deinit();
+
+        f.sets[0].state = 5;
+        const terminal: u128 = 5;
+        f.logic.beginRestart(0);
+        var view = consensus_driver.SurvivorView{};
+        view.reachable.set(0);
+        view.reachable.set(1);
+        const own_seq = (try f.logic.onRestartTick(view, 1_000)).?;
+        const own_plan = own_seq.items[own_seq.len - 1];
+        f.logic.commitMutation(own_seq.slice(), 1, 0);
+
+        try f.apply(1, .{ .isolate = .{ .host_id = 0, .lost_host_state_id = terminal } }, 1);
+        f.logic.carrier = .{};
+        try testing.expectEqual(@as(?consensus_driver.RestartPhase, .awaiting_capture), f.logic.restartPhase());
+        try testing.expectEqual(consensus_driver.RestartBranch.await_capture_finish, f.logic.restart_probe.branch);
+        try f.apply(1, .{ .capture_finish = .{
+            .lost_host_id = 0,
+            .host_id = 1,
+            .host_state_id = 1,
+        } }, 3);
+        f.logic.carrier = .{};
+        try testing.expectEqual(@as(?consensus_driver.RestartPhase, .operational), f.logic.restartPhase());
+        try testing.expect(f.logic.restart_probe.finalized);
+        try testing.expectEqual(@as(u64, 1), f.logic.logs[0].status.tail);
+        try testing.expectEqual(@as(u32, 1), state.epochOf(f.sets[0].state));
+
+        // Late own rejection via full-slice decision and envelope paths.
+        f.logic.onDecision(0, 1, .{
+            .state_id = own_plan.slice,
+            .decision = .rejected_you_are_late,
+        });
+        const reject_bits = [_]u8{0};
+        f.logic.onEnvelope(0, .{
+            .start_state_idx = own_plan.slice,
+            .no_of_decisions = 1,
+            .decisions = &reject_bits,
+        });
+        f.logic.restartIsolateFailed();
+        f.logic.restartCaptureFinish(0);
+        try testing.expectEqual(@as(?consensus_driver.RestartPhase, .operational), f.logic.restartPhase());
+        try testing.expectEqual(consensus_driver.RestartBranch.await_capture_finish, f.logic.restart_probe.branch);
+        try testing.expectEqual(@as(u64, 1), f.logic.logs[0].status.tail);
+        try testing.expectEqual(@as(u32, 1), state.epochOf(f.sets[0].state));
+        try testing.expectEqual(@as(usize, 0), f.sets[0].order.len());
+        try testing.expectEqual(@as(usize, 0), f.sets[0].sessions.count());
+        try testing.expectEqual(@as(usize, 0), f.sets[0].replay_queue.count());
+    }
+}
+
+test "phase 6 crash after own self-isolate apply resumes without second epoch or isolate" {
+    const testing = std.testing;
+
+    var src_tmp = std.testing.tmpDir(.{});
+    defer src_tmp.cleanup();
+    const src_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{src_tmp.sub_path[0..]});
+    defer testing.allocator.free(src_dir);
+    var source: SurvivorFixture = undefined;
+    try source.init(src_dir, 1, 0, 1);
+    defer source.deinit();
+
+    try seedSurvivorDirect(&source, 1, 2);
+    try source.apply(1, .{ .isolate = .{ .host_id = 1, .lost_host_state_id = 2 } }, 3);
+    source.logic.carrier = .{};
+    try testing.expect(source.logic.isSelfAuthoredChain(1, 0));
+    try testing.expect(!source.logic.chainOf(1, 0).?.finished);
+    try testing.expectEqual(@as(u32, 1), state.epochOf(source.sets[1].state));
+    try testing.expectEqual(@as(u128, 2), source.sets[1].terminal);
+    try testing.expectEqual(@as(u32, 2), source.sets[1].order.len());
+
+    var tgt_tmp = std.testing.tmpDir(.{});
+    defer tgt_tmp.cleanup();
+    const tgt_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tgt_tmp.sub_path[0..]});
+    defer testing.allocator.free(tgt_dir);
+    var target: SurvivorFixture = undefined;
+    try target.init(tgt_dir, 1, 0, 1);
+    defer target.deinit();
+    try writeRecoveredStartupPairs(&target, &source);
+    const outcome = try recoverStartupPairs(&target);
+    try testing.expect(outcome.durable_prior_state);
+
+    target.ctrl.setClientAccepting(0, false);
+    target.ctrl.setPeerAccepting(0, true);
+    var capture = try StartupLogCapture.begin();
+    defer capture.cancel();
+    file.beginIndexStartup(&target.frame, outcome);
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .finalizing), target.logic.restartPhase());
+    try testing.expectEqual(consensus_driver.RestartBranch.immediate_finalization, target.logic.restart_probe.branch);
+    try testing.expectEqual(@as(u32, 1), state.epochOf(target.sets[1].state));
+    try testing.expectEqual(@as(u128, 2), target.sets[1].terminal);
+    try testing.expectEqual(@as(u64, 1), target.logic.logs[1].status.tail);
+    try testing.expect(!target.logic.recoveryDone());
+
+    // The own chain resumes, but no second isolate is authored.
+    _ = try target.attachHealthy(0, zigring.monotonicNs());
+    file.onWheelTick(&target.frame);
+    try testing.expect(target.logic.logs[1].status.tail > 1);
+    switch (try latestOwnLogOp(&target)) {
+        .capture => {},
+        else => return error.ExpectedCapture,
+    }
+    try testing.expectEqual(@as(u32, 1), state.epochOf(target.sets[1].state));
+
+    try completeOwnRestartChainPlan(&target);
+    try testing.expectEqual(@as(u32, 0), target.sets[1].order.len());
+    try testing.expectEqual(@as(usize, 2), target.sets[1].replay_queue.count());
+    file.chainTickAt(&target.frame, 200);
+    try completeOwnRestartChainPlan(&target);
+
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .operational), target.logic.restartPhase());
+    try testing.expect(target.logic.restart_probe.finalized);
+    try testing.expect(target.logic.chainOf(1, 0).?.finished);
+    try testing.expectEqual(@as(u64, 1), target.logic.logs[1].status.tail);
+    try testing.expectEqual(@as(u32, 1), state.epochOf(target.sets[1].state));
+    try testing.expectEqual(@as(u128, 2), target.sets[1].terminal);
+
+    const text = try capture.finish();
+    defer testing.allocator.free(text);
+    const records = try parseStartupLogRecords(text);
+    defer freeStartupLogRecords(records);
+    var branches: usize = 0;
+    var completions: usize = 0;
+    for (records) |*record| {
+        const event = record.eventName() orelse continue;
+        if (!std.mem.eql(u8, event, "self_isolate")) continue;
+        if (record.field("branch") != null) branches += 1;
+        if (record.field("outcome") != null) completions += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), branches);
+    try testing.expectEqual(@as(usize, 1), completions);
+}
+
+test "phase 6 crash during waiting resumes and finalizes without second epoch or isolate" {
+    const testing = std.testing;
+
+    var src_tmp = std.testing.tmpDir(.{});
+    defer src_tmp.cleanup();
+    const src_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{src_tmp.sub_path[0..]});
+    defer testing.allocator.free(src_dir);
+    var source: SurvivorFixture = undefined;
+    try source.init(src_dir, 0, 0, 1);
+    defer source.deinit();
+
+    const terminal = try seedWaitOldEpochState(&source.ctrl, &source.sets[0]);
+    try source.apply(1, .{ .isolate = .{ .host_id = 0, .lost_host_state_id = terminal } }, 1);
+    source.logic.carrier = .{};
+    try testing.expectEqual(@as(u32, 1), state.epochOf(source.sets[0].state));
+    try testing.expect(!source.logic.chainOf(0, 0).?.finished);
+
+    var tgt_tmp = std.testing.tmpDir(.{});
+    defer tgt_tmp.cleanup();
+    const tgt_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tgt_tmp.sub_path[0..]});
+    defer testing.allocator.free(tgt_dir);
+    var target: SurvivorFixture = undefined;
+    try target.init(tgt_dir, 0, 0, 1);
+    defer target.deinit();
+    try writeRecoveredStartupPairs(&target, &source);
+    const outcome = try recoverStartupPairs(&target);
+    try testing.expect(outcome.durable_prior_state);
+
+    target.ctrl.setClientAccepting(0, false);
+    target.ctrl.setPeerAccepting(0, true);
+    file.beginIndexStartup(&target.frame, outcome);
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .awaiting_capture), target.logic.restartPhase());
+    try testing.expectEqual(consensus_driver.RestartBranch.await_capture_finish, target.logic.restart_probe.branch);
+    try testing.expectEqual(@as(u32, 1), state.epochOf(target.sets[0].state));
+    try testing.expectEqual(@as(u64, 1), target.logic.logs[0].status.tail);
+    try testing.expect(!target.ctrl.acceptsClient(0));
+
+    // The own isolate probe stays silent after crash during waiting.
+    file.onWheelTick(&target.frame);
+    try testing.expectEqual(@as(u64, 1), target.logic.logs[0].status.tail);
+    try testing.expectEqual(@as(u32, 1), state.epochOf(target.sets[0].state));
+
+    // Peer capture, compensate and finish end the wait and open readiness; no
+    // second epoch or isolate is authored and the old epoch sessions do not
+    // reappear for delivery.
+    try target.apply(1, .{ .capture = .{
+        .lost_host_id = 0,
+        .host_id = 1,
+        .host_state_id = 1,
+        .n = 1,
+        .retry_time = 0x44,
+    } }, 3);
+    target.logic.carrier = .{};
+    try target.apply(1, .{ .capture_compensate = .{
+        .lost_host_id = 0,
+        .host_id = 1,
+        .host_state_id = 3,
+        .n = 1,
+    } }, 5);
+    target.logic.carrier = .{};
+    try target.apply(1, .{ .capture_finish = .{
+        .lost_host_id = 0,
+        .host_id = 1,
+        .host_state_id = 5,
+    } }, 7);
+    target.logic.carrier = .{};
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .operational), target.logic.restartPhase());
+    try testing.expect(target.logic.restart_probe.finalized);
+    try testing.expect(target.logic.chainOf(0, 0).?.finished);
+    try testing.expectEqual(@as(u32, 1), state.epochOf(target.sets[0].state));
+    try testing.expectEqual(@as(u64, 1), target.logic.logs[0].status.tail);
+    file.syncClientReadiness(&target.frame);
+    try testing.expect(target.ctrl.acceptsClient(0));
+    try testing.expectEqual(@as(usize, 0), target.sets[0].order.len());
+    try testing.expectEqual(@as(usize, 0), target.sets[0].sessions.count());
+    try testing.expectEqual(@as(usize, 0), target.sets[0].replay_queue.count());
+    try testing.expectEqual(@as(usize, 2), target.sets[1].replay_queue.count());
+}
+
+test "phase 6 lower-numbered peer dials restarted host while client handshakes are refused" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    // The restarted host is host 1; its lower-numbered peer host 0 is the only
+    // dialer, so the inbound peer gate is the sole path to quorum.
+    var f: SurvivorFixture = undefined;
+    try f.init(dir, 1, 0, 1);
+    defer f.deinit();
+    f.sets[1].state = 2;
+    f.ctrl.setClientAccepting(0, false);
+    f.ctrl.setPeerAccepting(0, true);
+    file.beginIndexStartup(&f.frame, .{ .durable_prior_state = true });
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .isolating), f.logic.restartPhase());
+    try testing.expect(!f.ctrl.acceptsClient(0));
+    try testing.expect(f.ctrl.acceptsPeer(0));
+
+    const pair = try socketPair();
+    defer _ = std.os.linux.close(pair[1]);
+    file.onPeerLink(&f.frame, .{
+        .fd = pair[0],
+        .host_idx = 0,
+        .index_idx = 0,
+        .version = cluster_transport.VERSION,
+        .ring_ops_exponent = f.ctrl.cfg.ring_ops_exponent,
+        .source_ok = true,
+    });
+    const entry = f.ctrl.link_tables[0].get(0) orelse return error.MissingLinkEntry;
+    var buf: [cluster_transport.REPLY_LEN]u8 = undefined;
+    const got = try std.posix.read(pair[1], &buf);
+    try testing.expectEqual(@as(usize, cluster_transport.REPLY_LEN), got);
+    try testing.expectEqual(cluster_transport.Verdict.ok, (try cluster_transport.decodeReply(&buf)).verdict);
+    const cqe = file.cqeBefore(&f.ctrl.rings[1].ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
+        return error.GreetingCqeTimeout;
+    file.stepCQE(&f.frame, cqe);
+    try testing.expectEqual(cluster_transport.LinkState.up, entry.state);
+    try testing.expect(!f.ctrl.acceptsClient(0));
+
+    // The accepted lower-peer link forms quorum and lets the restarted host
+    // plan its own self-isolate without any client acceptance.
+    const tail_before = f.logic.logs[1].status.tail;
+    file.onWheelTick(&f.frame);
+    try testing.expectEqual(tail_before + 1, f.logic.logs[1].status.tail);
+    switch (try latestOwnLogOp(&f)) {
+        .isolate => |record| {
+            try testing.expectEqual(@as(u8, 1), record.host_id);
+            try testing.expectEqual(@as(u128, 2), record.lost_host_state_id);
+        },
+        else => return error.ExpectedIsolate,
+    }
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .isolating), f.logic.restartPhase());
+    try testing.expect(!f.ctrl.acceptsClient(0));
+    try testing.expect(f.ctrl.acceptsPeer(0));
+    file.cancelKeepalive(&f.frame, entry);
+    f.ctrl.closeSocket(&entry.fd);
+}
+
+test "phase 6 structured restart lifecycle event contract" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: SurvivorFixture = undefined;
+    try f.init(dir, 0, 0, 1);
+    defer f.deinit();
+    try seedSurvivorDirect(&f, 0, 1);
+    f.ctrl.setClientAccepting(0, false);
+    f.ctrl.setPeerAccepting(0, true);
+
+    var capture = try StartupLogCapture.begin();
+    defer capture.cancel();
+    file.beginIndexStartup(&f.frame, .{ .durable_prior_state = true });
+    _ = try f.attachHealthy(2, zigring.monotonicNs());
+    file.onWheelTick(&f.frame);
+    try completeOwnRestartChainPlan(&f);
+    file.chainTickAt(&f.frame, 1_000_000);
+    try completeOwnRestartChainPlan(&f);
+    file.chainTickAt(&f.frame, 1_000_500);
+    try completeOwnRestartChainPlan(&f);
+
+    const text = try capture.finish();
+    defer testing.allocator.free(text);
+    const records = try parseStartupLogRecords(text);
+    defer freeStartupLogRecords(records);
+
+    const startup_expected = [_][]const u8{
+        "event", "ring_idx", "index_idx", "host_id", "state", "epoch",
+        "durable_prior_state", "restart_phase",
+    };
+    const branch_expected = [_][]const u8{
+        "event", "ring_idx", "index_idx", "lost_host_id", "epoch",
+        "cutoff", "point_host", "point_slice", "branch",
+    };
+    const complete_expected = [_][]const u8{
+        "event", "ring_idx", "index_idx", "lost_host_id", "epoch",
+        "outcome", "restart_phase",
+    };
+    var startups: usize = 0;
+    var branches: usize = 0;
+    var completions: usize = 0;
+    var startup_idx: ?usize = null;
+    var branch_idx: ?usize = null;
+    var completion_idx: ?usize = null;
+    for (records, 0..) |*record, idx| {
+        const event = record.eventName() orelse continue;
+        if (std.mem.eql(u8, event, "startup_recovery")) {
+            try expectRecordExactKeys(record, &startup_expected);
+            try expectStartupRecoveryRecord(record, 1, 0, 0, "1", 0, true, "isolating");
+            startups += 1;
+            startup_idx = idx;
+        } else if (std.mem.eql(u8, event, "self_isolate")) {
+            if (record.field("branch") != null) {
+                try expectRecordExactKeys(record, &branch_expected);
+                try testing.expectEqualStrings("restart_self_isolate", record.text("message") orelse return error.MissingMessage);
+                try testing.expectEqual(@as(u64, 0), record.number("lost_host_id") orelse return error.MissingLostHost);
+                try testing.expectEqualStrings("immediate_finalization", record.text("branch") orelse return error.MissingBranch);
+                branches += 1;
+                branch_idx = idx;
+            } else if (record.field("outcome") != null) {
+                try expectRecordExactKeys(record, &complete_expected);
+                try testing.expectEqualStrings("restart_self_isolate", record.text("message") orelse return error.MissingMessage);
+                try testing.expectEqualStrings("applied", record.text("outcome") orelse return error.MissingOutcome);
+                try testing.expectEqualStrings("operational", record.text("restart_phase") orelse return error.MissingPhase);
+                completions += 1;
+                completion_idx = idx;
+            }
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), startups);
+    try testing.expectEqual(@as(usize, 1), branches);
+    try testing.expectEqual(@as(usize, 1), completions);
+    const s_i = startup_idx orelse return error.MissingStartup;
+    const b_i = branch_idx orelse return error.MissingBranch;
+    const c_i = completion_idx orelse return error.MissingCompletion;
+    try testing.expect(s_i < b_i);
+    try testing.expect(b_i < c_i);
 }

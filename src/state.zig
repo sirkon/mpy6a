@@ -626,6 +626,29 @@ pub const Log = struct {
         return self.status.at(pos);
     }
 
+    /// Locates the live log position whose record carries `slice`. Normally
+    /// the low 64 bits of a state id are the position, but a self-authored
+    /// restart chain continues on the old-epoch log positions with new-epoch
+    /// slices until finalization resets the log. Matching the full slice keeps
+    /// decisions and envelopes routed to the right position without changing
+    /// the wire or on-disk formats.
+    pub fn positionOfSlice(self: *const Log, slice: u128) ?u64 {
+        const low = sliceOf(slice);
+        if (low >= self.status.head and low < self.status.tail) {
+            if (low >= self.ring.head and low < self.ring.tail) {
+                if (self.ring.atConst(low).slice == slice) return low;
+            } else if (self.ring.retainedAt(low)) |retained| {
+                if (retained.slice == slice) return low;
+            }
+        }
+        var pos = @max(self.ring.head, self.status.head);
+        while (pos < self.status.tail) : (pos += 1) {
+            const retained = self.ring.retainedAt(pos) orelse continue;
+            if (retained.slice == slice) return pos;
+        }
+        return null;
+    }
+
     /// The contiguous resolved prefix at the status ring's head. `none` ends
     /// the prefix, so an undecided position never enters an envelope.
     pub fn envelopeCount(self: *const Log) u16 {

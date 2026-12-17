@@ -539,6 +539,66 @@ pub const Restart = struct {
     epoch: u32 = 0,
 };
 
+/// The branch a restarted host selected for its own `self_isolate`. `undecided`
+/// means the branch decision has not been made yet; the selected value is
+/// matched by the `branch` field of the `self_isolate` structured log event.
+pub const RestartBranch = enum {
+    undecided,
+    immediate_finalization,
+    await_capture_finish,
+};
+
+/// How a planned own `self_isolate` record failed. Explicit rejections (or a
+/// record applied without opening a chain) select the wait-for-capture branch;
+/// the other values are transient and retry the same proposal with bounded
+/// pacing without changing the branch.
+pub const RestartIsolateReject = enum {
+    none,
+    explicit,
+    no_quorum,
+    backpressured,
+    link_loss,
+    timeout,
+};
+
+/// Per-index runtime probe state for the restarted own host. Runtime-only:
+/// never persisted in a snapshot or sent on the wire, and reset by
+/// `beginRestart`.
+pub const RestartProbe = struct {
+    /// The own `isolate` record this thread planned through `onMutation`,
+    /// while it is in flight or until superseded by the applied own chain.
+    planned_isolate_host: ?u8 = null,
+    planned_isolate_position: ?u64 = null,
+    planned_isolate_slice: ?u128 = null,
+    /// Whether the planned own isolate was handed to the commit path.
+    planned_isolate_committed: bool = false,
+
+    /// Deterministic wheel-pass pacing and bounded retry backoff metadata for
+    /// the own isolate outcome reconciliation. Pacing counts passes, never
+    /// wall-clock reads, so tests and production use the same rule.
+    attempt_pass: u64 = 0,
+    retry_last_pass: u64 = 0,
+    retry_backoff_ticks: u32 = 0,
+    backpressured: bool = false,
+    last_retry_tick: u64 = 0,
+    isolate_reject: RestartIsolateReject = .none,
+    /// Deduplication key for restart retry/recovery operational events.
+    op_log_dedup_key: u64 = 0,
+
+    /// Branch selection state, made once. `branch_logged` records whether the
+    /// once-only branch selection event was emitted.
+    branch: RestartBranch = .undecided,
+    branch_logged: bool = false,
+
+    /// Set once finalization reached `.operational`, so finalization paths
+    /// overlapping on a recovered or duplicate finish stay idempotent.
+    finalized: bool = false,
+
+    pub fn reset(self: *RestartProbe) void {
+        self.* = .{};
+    }
+};
+
 /// The elected role a survivor holds for one `(lost_host, epoch)` target.
 pub const SurvivorRole = enum { observer, initiator, capturer, adopter };
 
@@ -858,6 +918,77 @@ pub const LifecycleEmitter = struct {
         };
         logging.writeStructured(&self.logger.logger, "isolation_operational", &fields);
     }
+
+    /// Emits the one-per-index `startup_recovery` structured record after
+    /// snapshot/WAL recovery and `beginRestart`. Diagnostic only: client
+    /// readiness is gated on the restart phase, not on this event.
+    pub fn startupRecovery(
+        self: LifecycleEmitter,
+        host_id: u8,
+        state_id: u128,
+        epoch: u32,
+        durable_prior_state: bool,
+        phase: RestartPhase,
+    ) void {
+        var state_buf: [39]u8 = undefined;
+        const fields = [_]logging.Field{
+            .{ .name = "event", .value = .{ .string = "startup_recovery" } },
+            .{ .name = "ring_idx", .value = .{ .uint = self.ring_idx } },
+            .{ .name = "index_idx", .value = .{ .uint = self.index_idx } },
+            .{ .name = "host_id", .value = .{ .uint = host_id } },
+            .{ .name = "state", .value = .{ .string = u128Text(&state_buf, state_id) } },
+            .{ .name = "epoch", .value = .{ .uint = epoch } },
+            .{ .name = "durable_prior_state", .value = .{ .boolean = durable_prior_state } },
+            .{ .name = "restart_phase", .value = .{ .string = @tagName(phase) } },
+        };
+        logging.writeStructured(&self.logger.logger, "startup_recovery", &fields);
+    }
+
+    /// Emits the once-only self-isolate branch selection record. The message
+    /// is `restart_self_isolate`, the event is `self_isolate`, and `branch` is
+    /// `immediate_finalization` or `await_capture_finish`.
+    pub fn selfIsolateBranch(
+        self: LifecycleEmitter,
+        lost_host_id: u8,
+        epoch: u32,
+        cutoff: u128,
+        point: Point,
+        branch: RestartBranch,
+    ) void {
+        var cutoff_buf: [39]u8 = undefined;
+        var slice_buf: [39]u8 = undefined;
+        const fields = [_]logging.Field{
+            .{ .name = "event", .value = .{ .string = "self_isolate" } },
+            .{ .name = "ring_idx", .value = .{ .uint = self.ring_idx } },
+            .{ .name = "index_idx", .value = .{ .uint = self.index_idx } },
+            .{ .name = "lost_host_id", .value = .{ .uint = lost_host_id } },
+            .{ .name = "epoch", .value = .{ .uint = epoch } },
+            .{ .name = "cutoff", .value = .{ .string = u128Text(&cutoff_buf, cutoff) } },
+            .{ .name = "point_host", .value = .{ .uint = point.point_host } },
+            .{ .name = "point_slice", .value = .{ .string = u128Text(&slice_buf, point.point_slice) } },
+            .{ .name = "branch", .value = .{ .string = @tagName(branch) } },
+        };
+        logging.writeStructured(&self.logger.logger, "restart_self_isolate", &fields);
+    }
+
+    /// Emits the completion follow-up when self-isolate finalization reaches
+    /// `.operational`.
+    pub fn selfIsolateCompleted(
+        self: LifecycleEmitter,
+        lost_host_id: u8,
+        epoch: u32,
+    ) void {
+        const fields = [_]logging.Field{
+            .{ .name = "event", .value = .{ .string = "self_isolate" } },
+            .{ .name = "ring_idx", .value = .{ .uint = self.ring_idx } },
+            .{ .name = "index_idx", .value = .{ .uint = self.index_idx } },
+            .{ .name = "lost_host_id", .value = .{ .uint = lost_host_id } },
+            .{ .name = "epoch", .value = .{ .uint = epoch } },
+            .{ .name = "outcome", .value = .{ .string = "applied" } },
+            .{ .name = "restart_phase", .value = .{ .string = "operational" } },
+        };
+        logging.writeStructured(&self.logger.logger, "restart_self_isolate", &fields);
+    }
 };
 
 /// The index logic of one index thread: its `F` logs and their data sets.
@@ -868,6 +999,12 @@ pub const IndexLogic = struct {
     index_idx: u16,
     logs: []state.Log,
     restart: Restart = .{},
+    /// Per-index runtime probe state for the restarted own host. Runtime-only.
+    restart_probe: RestartProbe = .{},
+    /// Host whose log replica awaits the post-`capture_finish` epoch reset
+    /// until the finish decision carrier is written. Runtime-only; never
+    /// persisted and never sent on the wire.
+    pending_epoch_reset: ?u8 = null,
     /// Survivor-side isolation runtime state for this index thread.
     /// Runtime-only: nothing here is serialized or sent on the wire.
     isolation: IsolationRuntime = .{},
@@ -1209,7 +1346,7 @@ pub const IndexLogic = struct {
         key ^= @as(u64, epoch) *% 0xbf58_476d_1ce4_e5b9;
         key ^= old_bits *% 0x94d0_49bb_1331_11eb;
         key ^= new_bits *% 0x2545_f491_4f6c_dd1d;
-        key ^= @as(u64, @intFromEnum(role)) *% 0x9e37_79b9_7f4a_7c15;
+        key ^= @as(u64, @backingInt(role)) *% 0x9e37_79b9_7f4a_7c15;
         return if (key == 0) 1 else key;
     }
 
@@ -1222,6 +1359,12 @@ pub const IndexLogic = struct {
         retry_backpressured_chain,
         retry_stale_chain,
         retry_rejected_chain,
+        restart_retry_no_quorum,
+        restart_retry_backpressured,
+        restart_retry_link_loss,
+        restart_retry_timeout,
+        restart_retry_explicit,
+        restart_recovery,
         abandonment_competing,
         terminal_failure_isolate,
         terminal_failure_chain,
@@ -1236,7 +1379,7 @@ pub const IndexLogic = struct {
     fn operationalDedupKey(lost_host: u8, epoch: u32, tag: OpKeyKind) u64 {
         var key: u64 = @as(u64, lost_host) *% 0x9e37_79b9_7f4a_7c15;
         key ^= @as(u64, epoch) *% 0xbf58_476d_1ce4_e5b9;
-        key ^= @as(u64, @intFromEnum(tag)) *% 0x94d0_49bb_1331_11eb;
+        key ^= @as(u64, @backingInt(tag)) *% 0x94d0_49bb_1331_11eb;
         key ^= 0x517c_c1b7_2722_0a95;
         return if (key == 0) 1 else key;
     }
@@ -1589,6 +1732,9 @@ pub const IndexLogic = struct {
         const own = self.ownHost();
         if (self.logs.len == 0 or self.states.len == 0) return null;
         if (own >= self.logs.len or own >= self.states.len) return null;
+        // Survivor scheduling is background work: no new survivor target or
+        // isolate is planned while the own restart is non-operational.
+        if (self.restartBackgroundSuppressed()) return null;
         if (self.recovery_pending) return null;
 
         self.isolation.survivor_pass +%= 1;
@@ -1846,6 +1992,9 @@ pub const IndexLogic = struct {
         const own = self.ownHost();
         if (self.logs.len == 0 or self.states.len == 0) return false;
         if (own >= self.logs.len or own >= self.states.len) return false;
+        // Step 5 startup gate: survivor recovery for other lost hosts does
+        // not run while the own restart branch is non-operational.
+        if (self.restartBackgroundSuppressed()) return false;
         if (!self.recovery_pending) return true;
 
         const quorum_ok = self.reachableCount(view) >= self.quorum();
@@ -1938,8 +2087,41 @@ pub const IndexLogic = struct {
         return self.targetAdoptedByOwn(lost_host, epoch);
     }
 
+    /// Whether the restarted own host's self-authored chain may still be
+    /// driven while the recovery gate is closed and background work is
+    /// suppressed. This is the one chain exception during a non-operational
+    /// restart: the own chain resolves the fast-restart branch through its
+    /// `capture` and `capture_finish` commands.
+    fn ownRestartChainDrivable(
+        self: *const IndexLogic,
+        lost_host: u8,
+        epoch: u32,
+    ) bool {
+        return lost_host == self.restart.host and
+            (self.restart.phase == .finalizing or self.restart.phase == .awaiting_finalize) and
+            self.isSelfAuthoredChain(lost_host, epoch);
+    }
+
+    /// Whether this index thread's own self-authored restart chain is live
+    /// and still needs chain planning during the non-operational restart.
+    pub fn restartOwnChainDrivable(self: *IndexLogic) bool {
+        if (self.restart.phase != .finalizing and self.restart.phase != .awaiting_finalize) return false;
+        const host = self.restart.host;
+        if (host >= self.logs.len or host >= self.states.len) return false;
+        const epoch = self.restartIsolatedEpoch() orelse return false;
+        const ownership = self.chainOwnership(host, epoch) orelse return false;
+        if (!ownership.isSelfAuthored() or ownership.chain.finished) return false;
+        return self.drivesChainEligible(host, epoch, ownership.chain);
+    }
+
     fn drivesChain(self: *const IndexLogic, lost_host: u8, epoch: u32, chain: *const state.ChainState) bool {
-        if (self.recovery_pending) return false;
+        const own_restart_chain = self.ownRestartChainDrivable(lost_host, epoch);
+        // Background chain ticking is suppressed while the own restart is not
+        // idle/operational. Only the own self-authored restart chain remains
+        // drivable so the fast branch can finalize; every survivor chain for
+        // another host stays untouched until `.operational`.
+        if (self.restartBackgroundSuppressed() and !own_restart_chain) return false;
+        if (self.recovery_pending and !own_restart_chain) return false;
         return self.drivesChainEligible(lost_host, epoch, chain);
     }
 
@@ -2092,9 +2274,10 @@ pub const IndexLogic = struct {
         const lost = drive.lost_host;
         const st = self.states[lost];
 
+        const self_authored = self.isSelfAuthoredChain(lost, drive.epoch);
         const kind: ChainCommand.Kind = if (st.order.len() != 0)
             .capture
-        else if (st.replay_queue.count() != 0)
+        else if (!self_authored and st.replay_queue.count() != 0)
             .capture_compensate
         else
             .capture_finish;
@@ -2372,6 +2555,18 @@ pub const IndexLogic = struct {
             }
             if (plan.kind == .base) log.base_seq = plan.slice;
 
+            if (self.restart.phase == .isolating and
+                self.restart_probe.planned_isolate_host == plan.host and
+                self.restart_probe.planned_isolate_position == plan.position and
+                self.restart_probe.planned_isolate_slice == plan.slice and
+                plan.kind == .isolate)
+            {
+                self.restart_probe.planned_isolate_committed = true;
+                if (pushed.slot.status == .rejected) {
+                    self.restart_probe.isolate_reject = .no_quorum;
+                }
+            }
+
             // The carrier's envelope now has a durable home: its verdicts
             // leave the status ring.
             if (self.carrier.position == plan.position and self.carrier.count != 0) {
@@ -2395,10 +2590,12 @@ pub const IndexLogic = struct {
     }
 
     pub fn expireInflight(self: *IndexLogic, tick: u64) u16 {
-        const log = &self.logs[self.ownHost()];
+        const own = self.ownHost();
+        const log = &self.logs[own];
         const limit = self.ctrl.cfg.inflight_timeout_ticks;
         var pos = @max(log.ring.head, log.status.head);
         var rejected: u16 = 0;
+        var restart_rejected = false;
         while (pos < log.status.tail) : (pos += 1) {
             const slot = log.statusAt(pos);
             if (tick -% slot.placed_tick <= limit) break;
@@ -2406,8 +2603,16 @@ pub const IndexLogic = struct {
             slot.decide(.rejected);
             log.counters.rejected_by_timeout += 1;
             log.noteDecided(pos);
+            if (own == self.restart.host and self.restart.phase == .isolating and
+                self.restart_probe.planned_isolate_host == own and
+                self.restart_probe.planned_isolate_position == pos)
+            {
+                self.restart_probe.isolate_reject = .timeout;
+                restart_rejected = true;
+            }
             rejected += 1;
         }
+        if (restart_rejected) self.reconcileRestart(0);
         return rejected;
     }
 
@@ -2498,11 +2703,24 @@ pub const IndexLogic = struct {
 
         // A decided or pending record of the isolated host above the terminal
         // slice would be cut off by this isolation, so it cannot be confirmed.
+        // The candidate isolation record itself may live on the isolated
+        // host's own log (self-isolation): its slice is necessarily above the
+        // cutoff it proposes, so matching same-terminal isolation records are
+        // excluded from the cut-off check.
         const host_log = &self.logs[isolated];
         var pos = host_log.status.head;
         while (pos < host_log.status.tail) : (pos += 1) {
             if (host_log.status.atConst(pos).status == .rejected) continue;
             const entry = host_log.ring.retainedAt(pos) orelse continue;
+            if (entry.kind == .isolate) {
+                var r = binary.Reader.init(entry.body);
+                const decoded = decodeLogBody(&r, &.{}) catch null;
+                if (decoded) |d| switch (d.op) {
+                    .isolate => |candidate| if (candidate.host_id == isolated and
+                        candidate.lost_host_state_id == s_final) continue,
+                    else => {},
+                };
+            }
             if (entry.slice > s_final and state.epochOf(entry.slice) == epoch) {
                 return .rejected_you_are_late;
             }
@@ -2543,15 +2761,60 @@ pub const IndexLogic = struct {
         return .confirmed;
     }
 
+    /// The capture chain of `lost_host`'s isolated epoch together with the log
+    /// that holds it. The chain map lives in exactly one log's replica: the
+    /// log whose author applied the opening `isolate`, so `author` is both the
+    /// owning log host and the opening isolate author. Runtime-only; no
+    /// persisted field records ownership.
+    pub const ChainOwnership = struct {
+        chain: *state.ChainState,
+        /// The log host whose replica holds the chain (the opening isolate
+        /// author).
+        author: u8,
+        lost_host: u8,
+        epoch: u32,
+
+        /// The self-authored predicate: the chain's opening isolate author is
+        /// the lost host itself, so the chain lives on the lost host's own log.
+        pub fn isSelfAuthored(self: ChainOwnership) bool {
+            return self.author == self.lost_host;
+        }
+    };
+
+    /// Locates `lost_host`'s chain for `epoch` and the log that holds it. The
+    /// owning log is the opening isolate author; deriving the predicate from
+    /// this ownership adds no persisted field.
+    pub fn chainOwnership(self: *IndexLogic, lost_host: u8, epoch: u32) ?ChainOwnership {
+        const key = state.ChainKey{ .lost_host = lost_host, .epoch = epoch };
+        for (self.logs, 0..) |*log, host| {
+            if (log.chains.getPtr(key)) |chain| {
+                return .{
+                    .chain = chain,
+                    .author = @intCast(host),
+                    .lost_host = lost_host,
+                    .epoch = epoch,
+                };
+            }
+        }
+        return null;
+    }
+
+    /// Whether the chain for `(lost_host, epoch)` is self-authored: its
+    /// opening isolate author equals `lost_host`. False when no chain exists.
+    pub fn isSelfAuthoredChain(self: *const IndexLogic, lost_host: u8, epoch: u32) bool {
+        const key = state.ChainKey{ .lost_host = lost_host, .epoch = epoch };
+        for (self.logs, 0..) |*log, host| {
+            if (log.chains.get(key) != null) return @as(u8, @intCast(host)) == lost_host;
+        }
+        return false;
+    }
+
     /// The capture chain of `lost_host`'s isolated epoch, if its initial
     /// isolation was applied locally. Only the author of that isolation keeps
     /// the history, so the map lives in exactly one log's replica.
     pub fn chainOf(self: *IndexLogic, lost_host: u8, epoch: u32) ?*state.ChainState {
-        const key = state.ChainKey{ .lost_host = lost_host, .epoch = epoch };
-        for (self.logs) |*log| {
-            if (log.chains.getPtr(key)) |chain| return chain;
-        }
-        return null;
+        const ownership = self.chainOwnership(lost_host, epoch) orelse return null;
+        return ownership.chain;
     }
 
     /// Whether `(host, slice)` is a point at the chain's current position:
@@ -2595,14 +2858,16 @@ pub const IndexLogic = struct {
         const st = self.states[cmd.lost_host];
         if (st.terminal == 0) return .rejected_you_are_late;
         const epoch = state.epochOf(st.terminal);
-        const chain = self.chainOf(cmd.lost_host, epoch) orelse return .rejected_you_are_late;
+        const ownership = self.chainOwnership(cmd.lost_host, epoch) orelse return .rejected_you_are_late;
+        const chain = ownership.chain;
 
         if (!currentPoint(chain, cmd.host_id, cmd.host_state_id)) {
             return .rejected_you_are_late;
         }
 
         if (cmd.kind == .capture_finish) {
-            if (st.order.len() != 0 or st.replay_queue.count() != 0) {
+            if (st.order.len() != 0) return .rejected_you_are_late;
+            if (!ownership.isSelfAuthored() and st.replay_queue.count() != 0) {
                 return .rejected_you_are_late;
             }
             return .confirmed;
@@ -2661,6 +2926,9 @@ pub const IndexLogic = struct {
         head: DueHead,
         conn: WheelConn,
     ) PlanError!?PlanSeq {
+        // Outbound compensation planning is suppressed during a non-operational
+        // own restart; the queued head stays untouched until `.operational`.
+        if (self.restartBackgroundSuppressed()) return null;
         const original_id = head.session_id;
 
         if (head.compensator_id == 0) {
@@ -2733,11 +3001,7 @@ pub const IndexLogic = struct {
         decision: cluster_transport.DecisionPayload,
     ) void {
         const log = &self.logs[host];
-        const pos = state.sliceOf(decision.state_id);
-        if (pos < log.status.head or pos >= log.status.tail) return;
-
-        const entry = log.entry(pos);
-        if (entry.slice != decision.state_id) return;
+        const pos = log.positionOfSlice(decision.state_id) orelse return;
 
         const slot = log.statusAt(pos);
         const before = slot.status;
@@ -2746,11 +3010,24 @@ pub const IndexLogic = struct {
             .rejected_update_yourself => return,
             else => slot.decide(.rejected),
         }
+        if (decision.decision != .confirmed and
+            host == self.restart.host and
+            self.restart.phase == .isolating and
+            self.restart_probe.planned_isolate_host == host and
+            self.restart_probe.planned_isolate_position == pos)
+        {
+            self.restart_probe.isolate_reject = .explicit;
+        }
         if (before == .none and slot.status != .none) {
             if (slot.status == .rejected and decision.decision != .confirmed) {
                 log.counters.rejected_by_explicit_vote += 1;
             }
             log.noteDecided(pos);
+        }
+        if (host == self.restart.host and self.restart.phase == .isolating and
+            self.restart_probe.planned_isolate_position == pos)
+        {
+            self.reconcileRestart(0);
         }
     }
 
@@ -2770,11 +3047,21 @@ pub const IndexLogic = struct {
 
         const slot = log.statusAt(position);
         const before = slot.status;
+        const is_restart_probe = host == self.restart.host and
+            self.restart.phase == .isolating and
+            self.restart_probe.planned_isolate_host == host and
+            self.restart_probe.planned_isolate_position == position;
+        if (is_restart_probe and slot.status == .none and
+            self.restart_probe.isolate_reject == .none)
+        {
+            self.restart_probe.isolate_reject = .link_loss;
+        }
         slot.loseTask(voter, self.quorum());
         if (before == .none and slot.status == .rejected) {
             log.counters.rejected_by_delivery_loss += 1;
             log.noteDecided(position);
         }
+        if (is_restart_probe) self.reconcileRestart(0);
     }
 
     /// The owner's carrier bits: bit 1 commits the position, bit 0 rejects
@@ -2788,23 +3075,39 @@ pub const IndexLogic = struct {
         const log = &self.logs[host];
         var i: usize = 0;
         const count: usize = envelope.no_of_decisions;
+        var touched = false;
         while (i < count) : (i += 1) {
             const slice = envelope.start_state_idx + i;
-            const pos = state.sliceOf(slice);
-            // A replica may already have covered a prefix of the envelope's
-            // range after applying it independently; skip those positions
-            // instead of aborting the rest of the bitmap.
-            if (pos < log.status.head) continue;
-            if (pos >= log.status.tail) return;
-
-            const entry = log.entry(pos);
-            if (entry.slice != slice) return;
+            const pos = log.positionOfSlice(slice) orelse {
+                // A replica may already have covered a prefix of the
+                // envelope's range after applying it independently; skip
+                // those positions instead of aborting the rest of the bitmap.
+                if (state.sliceOf(slice) < log.status.head) continue;
+                return;
+            };
 
             const bit = (envelope.decisions[i / 8] >> @intCast(i % 8)) & 1;
             const slot = log.statusAt(pos);
             const before = slot.status;
+            if (bit == 0 and host == self.restart.host and self.restart.phase == .isolating and
+                self.restart_probe.planned_isolate_host == host and
+                self.restart_probe.planned_isolate_position == pos)
+            {
+                self.restart_probe.isolate_reject = .explicit;
+                touched = true;
+            }
             slot.decide(if (bit == 1) .committed else .rejected);
-            if (before == .none and slot.status != .none) log.noteDecided(pos);
+            if (before == .none and slot.status != .none) {
+                log.noteDecided(pos);
+                if (host == self.restart.host and
+                    self.restart_probe.planned_isolate_position == pos)
+                {
+                    touched = true;
+                }
+            }
+        }
+        if (touched and host == self.restart.host and self.restart.phase == .isolating) {
+            self.reconcileRestart(0);
         }
     }
 
@@ -2814,16 +3117,63 @@ pub const IndexLogic = struct {
     /// carrier, which is enough because `Nop` changes no state.
     pub fn onBatchEnd(self: *IndexLogic, host: u8) ApplyError!?Plan {
         try self.advanceApply(host);
+        if (self.restart.phase != .idle and self.restart.phase != .operational and
+            host == self.restart.host)
+        {
+            self.reconcileRestart(0);
+        }
+        // Direct/non-carrier callers reset the epoch immediately. The index
+        // thread's own carrier path uses `onBatchEndDeferred` so a
+        // self-authored `capture_finish` can still write the decision carrier
+        // before the fresh epoch resets the log positions.
+        self.flushPendingEpochReset(host);
         if (self.isDev()) return null;
         return try self.buildCarrier(host);
+    }
+
+    /// The index thread's carrier-building batch end. A pending epoch reset is
+    /// left to `flushPendingEpochReset` so the finish decision carrier can be
+    /// committed and published first; every other caller flushes immediately
+    /// through `onBatchEnd` or `applyBatch`.
+    pub fn onBatchEndDeferred(self: *IndexLogic, host: u8) ApplyError!?Plan {
+        try self.advanceApply(host);
+        if (self.restart.phase != .idle and self.restart.phase != .operational and
+            host == self.restart.host)
+        {
+            self.reconcileRestart(0);
+        }
+        if (self.isDev()) return null;
+        return try self.buildCarrier(host);
+    }
+
+    /// Applies a pending post-finalization log reset. Safe to call repeatedly:
+    /// a log without a pending reset is untouched.
+    pub fn flushPendingEpochReset(self: *IndexLogic, host: u8) void {
+        const pending = self.pending_epoch_reset orelse return;
+        if (pending != host) return;
+        self.pending_epoch_reset = null;
+        self.resetLogForEpoch(host);
     }
 
     /// The applying half of `onBatchEnd` alone. A replica of a foreign log
     /// applies the records its author decided but writes no carrier: the
     /// carrier of a log belongs to its author, and a second author on the same
     /// log would fork it.
+    ///
+    /// This is also how replicated peer `isolate`, `capture`,
+    /// `capture_compensate` and `capture_finish` records reach a restarted host
+    /// in `.awaiting_capture`. The delivery of those records over
+    /// `OP_DELIVER_LOG`, and durable consensus WAL persistence plus
+    /// `IndexLogic.recover(tails)` startup wiring, remain the named
+    /// `replica-catch-up` prerequisite; no second catch-up path is added here.
     pub fn applyBatch(self: *IndexLogic, host: u8) ApplyError!void {
         try self.advanceApply(host);
+        if (self.restart.phase != .idle and self.restart.phase != .operational and
+            host == self.restart.host)
+        {
+            self.reconcileRestart(0);
+        }
+        self.flushPendingEpochReset(host);
     }
 
     pub fn counters(self: *const IndexLogic, host: u8) state.Counters {
@@ -2885,7 +3235,16 @@ pub const IndexLogic = struct {
                     else => return error.CorruptInput,
                 };
                 if (record.host_id >= self.states.len) return error.CorruptInput;
-                if (self.states[record.host_id].state < record.lost_host_state_id) {
+                // A self-authored isolation on the isolated host's own log
+                // reaches apply only after every earlier record on that log
+                // applied; its cutoff may include trailing non-mutating
+                // records (Nop carriers) above the last stateful slice, so the
+                // data set's `state` need not equal the cutoff. An isolation on
+                // any other author's log still waits for the target data set to
+                // reach the cutoff before its epoch rises.
+                if (record.host_id != host and
+                    self.states[record.host_id].state < record.lost_host_state_id)
+                {
                     log.pending = next;
                     break;
                 }
@@ -2907,6 +3266,11 @@ pub const IndexLogic = struct {
             }
 
             try self.applyPosition(host, next, status);
+            // A self-authored `capture_finish` may defer its epoch reset until
+            // the finish decision carrier is published; when a reset did clear
+            // this log inside `applyPosition`, the ring and cursors are already
+            // fresh and there is no slot to pop here.
+            if (log.status.tail == 1) break;
             log.applied_head = next;
             _ = log.ring.popFront();
             if (log.pending == next) log.pending = null;
@@ -2978,7 +3342,7 @@ pub const IndexLogic = struct {
                 // not emit a second record.
                 const authored = self.takeLifecycleCommitted(host, slice);
                 const emit_step = !(authored and status == .committed);
-                try self.applyChainCommandInternal(host, slice, record, status == .committed, emit_step);
+                try self.applyChainCommandInternal(host, slice, record, status == .committed, emit_step, true);
             },
             .compensate => {
                 if (status != .committed) return;
@@ -3063,7 +3427,12 @@ pub const IndexLogic = struct {
         }
 
         const st = self.states[target];
-        if (state.epochOf(st.state) != epoch) return;
+        if (state.epochOf(st.state) != epoch) {
+            if (self.restart.host == target and self.restart.phase != .idle) {
+                self.reconcileRestart(0);
+            }
+            return;
+        }
 
         const chain_key = state.ChainKey{ .lost_host = target, .epoch = epoch };
         const chain = try self.logs[author].chains.getOrPut(chain_key);
@@ -3079,6 +3448,9 @@ pub const IndexLogic = struct {
 
         st.terminal = s_final;
         st.state = state.atEpochStart(st.state, epoch + 1);
+        if (self.restart.host == target and self.restart.phase != .idle) {
+            self.reconcileRestart(0);
+        }
     }
 
     /// Whether a chain record can apply now. Every record needs its chain (the
@@ -3096,11 +3468,14 @@ pub const IndexLogic = struct {
 
         const st = self.states[cmd.lost_host];
         if (st.terminal == 0) return false;
-        const chain = self.chainOf(cmd.lost_host, state.epochOf(st.terminal)) orelse return false;
+        const ownership = self.chainOwnership(cmd.lost_host, state.epochOf(st.terminal)) orelse return false;
+        const chain = ownership.chain;
         if (!committed) return true;
         if (!currentPoint(chain, cmd.host_id, cmd.host_state_id)) return false;
-        if (cmd.kind == .capture_finish and
-            (st.order.len() != 0 or st.replay_queue.count() != 0)) return false;
+        if (cmd.kind == .capture_finish) {
+            if (st.order.len() != 0) return false;
+            if (!ownership.isSelfAuthored() and st.replay_queue.count() != 0) return false;
+        }
         return true;
     }
 
@@ -3117,7 +3492,7 @@ pub const IndexLogic = struct {
         cmd: ChainCommand,
         committed: bool,
     ) ApplyError!void {
-        return self.applyChainCommandInternal(author, slice, cmd, committed, true);
+        return self.applyChainCommandInternal(author, slice, cmd, committed, true, false);
     }
 
     fn applyChainCommandInternal(
@@ -3127,9 +3502,10 @@ pub const IndexLogic = struct {
         cmd: ChainCommand,
         committed: bool,
         emit_step: bool,
+        from_batch: bool,
     ) ApplyError!void {
         const phase = self.lifecyclePhase(author);
-        const transitioned = self.applyChainCommandBody(author, slice, cmd, committed) catch |err| {
+        const transitioned = self.applyChainCommandBody(author, slice, cmd, committed, from_batch) catch |err| {
             if (emit_step) self.emitChainLifecycle(cmd, phase, .err);
             return err;
         };
@@ -3149,6 +3525,7 @@ pub const IndexLogic = struct {
         slice: u128,
         cmd: ChainCommand,
         committed: bool,
+        from_batch: bool,
     ) ApplyError!bool {
         const lost_host = cmd.lost_host;
         if (lost_host >= self.states.len or cmd.host_id >= self.logs.len) {
@@ -3157,8 +3534,10 @@ pub const IndexLogic = struct {
 
         const st = self.states[lost_host];
         if (st.terminal == 0) return error.CorruptInput;
-        const chain = self.chainOf(lost_host, state.epochOf(st.terminal)) orelse
+        const ownership = self.chainOwnership(lost_host, state.epochOf(st.terminal)) orelse
             return error.CorruptInput;
+        const chain = ownership.chain;
+        const self_authored = ownership.isSelfAuthored();
         const is_current = currentPoint(chain, cmd.host_id, cmd.host_state_id);
 
         if (!committed) {
@@ -3172,10 +3551,9 @@ pub const IndexLogic = struct {
         if (!is_current) return error.CorruptInput;
 
         if (cmd.kind == .capture_finish) {
-            if (!chain.finished and
-                (st.order.len() != 0 or st.replay_queue.count() != 0))
-            {
-                return error.CorruptInput;
+            if (!chain.finished) {
+                if (st.order.len() != 0) return error.CorruptInput;
+                if (!self_authored and st.replay_queue.count() != 0) return error.CorruptInput;
             }
             const was_finished = chain.finished;
             try chain.members.append(self.ctrl.allocator, slice);
@@ -3183,7 +3561,30 @@ pub const IndexLogic = struct {
             chain.last_host = author;
             chain.last_state = slice;
             chain.parked.clearRetainingCapacity();
-            self.restartCaptureFinish(lost_host);
+            if (self_authored) {
+                if (lost_host == self.ownHost()) {
+                    if (from_batch) {
+                        self.restartFinalizedDeferred();
+                    } else {
+                        self.restartFinalized();
+                    }
+                } else if (!was_finished) {
+                    // A replica of a self-authored chain shares the epoch
+                    // boundary of the log it mirrors. Reset its positions when
+                    // the finish first applies, after the finish decision
+                    // carrier can still be written on the author side.
+                    if (from_batch) {
+                        self.pending_epoch_reset = lost_host;
+                    } else {
+                        self.resetLogForEpoch(lost_host);
+                    }
+                }
+            } else {
+                // The peer chain's finish arrives through normal replicated
+                // application (`applyBatch`/`onBatchEnd` feeds this wait branch)
+                // and ends the restart wait; no separate catch-up path exists.
+                self.restartCaptureFinish(lost_host);
+            }
             self.collectChains();
             return !was_finished;
         }
@@ -3196,15 +3597,19 @@ pub const IndexLogic = struct {
         switch (cmd.kind) {
             .capture => try self.ctrl.enqueueCapturedSessions(
                 st,
-                self.states[author],
+                if (self_authored) st else self.states[author],
                 cmd.n,
                 cmd.retry_time,
             ),
-            .capture_compensate => try self.ctrl.moveQueue(
-                st,
-                self.states[author],
-                cmd.n,
-            ),
+            .capture_compensate => {
+                if (!self_authored) {
+                    try self.ctrl.moveQueue(
+                        st,
+                        self.states[author],
+                        cmd.n,
+                    );
+                }
+            },
             .capture_finish => unreachable,
         }
 
@@ -3289,7 +3694,15 @@ pub const IndexLogic = struct {
         const head_slice = head.slice;
 
         const position = log.status.tail;
-        const floor = self.previousSlice(host);
+        // The carrier continues the same live log, including right after the
+        // restarted host's epoch rose on its self-isolation: its own log still
+        // holds the old-epoch positions until finalization resets it, so the
+        // carrier must chain from the last retained slice rather than from the
+        // new epoch's zero slice.
+        const floor = if (log.ring.retainedAt(log.status.tail - 1)) |previous|
+            previous.slice
+        else
+            self.previousSlice(host);
         const slice = try std.math.add(u128, floor, 1);
 
         const buffer = try self.ctrl.allocOpBuffer(self.consensus);
@@ -3540,61 +3953,483 @@ pub const IndexLogic = struct {
         }
     }
 
-    /// The restarted host computes its expected epoch and starts with
-    /// self-isolation. Every branch below ends with user operations accepted
-    /// again only after the chain has finished.
+    /// The durable self-isolation epoch. `Restart.epoch` is the expected next
+    /// epoch (`epochOf(state) + 1`); the recovered registry is never used to
+    /// shift that epoch or the cutoff.
     pub fn beginRestart(self: *IndexLogic, host: u8) void {
         std.debug.assert(host < self.states.len);
-        var epoch = state.epochOf(self.states[host].state);
-        var it = self.logs[host].registry.iterator();
-        while (it.next()) |bucket| {
-            if (bucket.key.host == host and bucket.val.epoch >= epoch) {
-                epoch = bucket.val.epoch + 1;
+        const durable_epoch = state.epochOf(self.states[host].state);
+        const expected_epoch = durable_epoch +% 1;
+        self.restart = .{ .phase = .isolating, .host = host, .epoch = expected_epoch };
+        self.restart_probe.reset();
+        self.pending_epoch_reset = null;
+
+        // Startup crash recovery: if this host's own `self_isolate` already
+        // applied before the crash, its persisted self-authored chain, registry
+        // entry and terminal state are in the recovered snapshot. Resume that
+        // chain from its current applied point; never raise another epoch or
+        // author a second `self_isolate`, and leave `recovery_pending` to the
+        // designated Phase 4 startup step.
+        if (self.restartIsolatedEpoch()) |isolated_epoch| {
+            if (self.chainOwnership(host, isolated_epoch)) |ownership| {
+                if (ownership.isSelfAuthored()) {
+                    self.restart.phase = .finalizing;
+                    self.selectRestartBranch(.immediate_finalization, ownership);
+                    if (ownership.chain.finished) {
+                        self.completeRestartOperational(host, false);
+                    } else if (self.findChainDrive(host, isolated_epoch) == null) {
+                        self.isolation.chains.append(self.ctrl.allocator, .{
+                            .lost_host = host,
+                            .epoch = isolated_epoch,
+                            .recovered = true,
+                        }) catch {};
+                    }
+                }
             }
         }
-        self.restart = .{ .phase = .isolating, .host = host, .epoch = epoch };
     }
 
     pub fn restartPhase(self: *const IndexLogic) RestartPhase {
         return self.restart.phase;
     }
 
+    /// Whether background work is suppressed on this index thread. While the
+    /// own restart phase is neither `.idle` nor `.operational`, outbound
+    /// compensation, chain ticking, the session wheel and survivor scheduling
+    /// are suppressed; inbound peer apply and consensus voting stay active.
+    /// Runtime-only and per index thread.
+    pub fn restartBackgroundSuppressed(self: *const IndexLogic) bool {
+        return self.restart.phase != .idle and self.restart.phase != .operational;
+    }
+
+    /// Whether this index thread may accept new client connections: cold
+    /// start/dev mode (`.idle`) and `.operational` are ready; every restart
+    /// phase before `.operational` keeps the client gate closed.
+    pub fn clientReady(self: *const IndexLogic) bool {
+        return !self.restartBackgroundSuppressed();
+    }
+
     /// The first command the restarted host plans: it isolates the epoch its
-    /// state is still in at its own current slice. The caller feeds it to
-    /// `onMutation`; `error.Backpressured` takes the failing branch.
+    /// state is still in at its own recovered current slice. The cutoff is
+    /// always `states[host].state`, never a registry-shifted value.
     pub fn restartIsolate(self: *const IndexLogic, host: u8) Isolate {
         return .{ .host_id = host, .lost_host_state_id = self.states[host].state };
     }
 
+    /// The old epoch of an isolation already applied to the restarted host's
+    /// state, or null while the durable epoch has not risen.
+    fn restartIsolatedEpoch(self: *const IndexLogic) ?u32 {
+        const host = self.restart.host;
+        if (host >= self.states.len) return null;
+        const st = self.states[host];
+        if (st.terminal == 0) return null;
+        const terminal_epoch = state.epochOf(st.terminal);
+        if (state.epochOf(st.state) <= terminal_epoch) return null;
+        return terminal_epoch;
+    }
+
+    /// The own self-isolate cutoff: the recovered durable state before an
+    /// applied isolation, or the persisted terminal slice after the rise.
+    fn restartCutoff(self: *const IndexLogic) u128 {
+        const host = self.restart.host;
+        if (host >= self.states.len) return 0;
+        const st = self.states[host];
+        if (st.terminal != 0 and state.epochOf(st.state) > state.epochOf(st.terminal)) {
+            return st.terminal;
+        }
+        return st.state;
+    }
+
+    /// The log whose registry holds the applied isolation for `(host, epoch)`,
+    /// or null when no replica carries it.
+    fn isolationAuthor(self: *const IndexLogic, host: u8, epoch: u32) ?u8 {
+        const key = state.IsolationKey{ .host = host, .epoch = epoch };
+        for (self.logs, 0..) |*log, i| {
+            if (log.registry.get(key) != null) return @intCast(i);
+        }
+        return null;
+    }
+
+    /// Selects the self-isolate branch once and emits the once-only branch
+    /// record. Later observations never change a selected branch.
+    fn selectRestartBranch(self: *IndexLogic, branch: RestartBranch, ownership: ?ChainOwnership) void {
+        if (branch == .undecided) return;
+        if (self.restart_probe.branch != .undecided) return;
+        self.restart_probe.branch = branch;
+        if (self.restart_probe.branch_logged) return;
+        self.restart_probe.branch_logged = true;
+        const emitter = self.lifecycle orelse return;
+        const host = self.restart.host;
+        var cutoff = self.restartCutoff();
+        var point_host = host;
+        var point_slice: u128 = self.restart_probe.planned_isolate_slice orelse 0;
+        if (ownership) |own| {
+            cutoff = own.chain.terminal;
+            point_host = own.author;
+            point_slice = if (own.chain.members.items.len != 0)
+                own.chain.members.items[0]
+            else
+                own.chain.last_state;
+        } else if (self.isolationAuthor(host, state.epochOf(cutoff))) |author| {
+            point_host = author;
+        }
+        emitter.selfIsolateBranch(
+            host,
+            self.restart.epoch,
+            cutoff,
+            .{ .point_host = point_host, .point_slice = point_slice },
+            branch,
+        );
+    }
+
+    fn clearRestartPlan(self: *IndexLogic) void {
+        self.restart_probe.planned_isolate_host = null;
+        self.restart_probe.planned_isolate_position = null;
+        self.restart_probe.planned_isolate_slice = null;
+        self.restart_probe.planned_isolate_committed = false;
+        self.restart_probe.isolate_reject = .none;
+    }
+
+    fn recordRestartRetry(
+        self: *IndexLogic,
+        now_ns: u64,
+        pass: u64,
+        tag: OpKeyKind,
+        detail: []const u8,
+        force: bool,
+    ) bool {
+        const effective_pass = if (pass == 0) 1 else pass;
+        if (!force and !retryPassDue(effective_pass, self.restart_probe.retry_last_pass, self.restart_probe.retry_backoff_ticks)) {
+            return false;
+        }
+        self.restart_probe.last_retry_tick = now_ns;
+        self.restart_probe.retry_last_pass = effective_pass;
+        self.restart_probe.retry_backoff_ticks = nextRetryBackoff(self.restart_probe.retry_backoff_ticks);
+        const key = operationalDedupKey(self.restart.host, self.restart.epoch, tag);
+        _ = self.emitOperationalOnce(
+            &self.restart_probe.op_log_dedup_key,
+            self.restart.host,
+            self.restart.epoch,
+            .retry,
+            detail,
+            key,
+        );
+        return true;
+    }
+
+    /// Reconciles the own self-isolate probe from the own-log status,
+    /// application, chain ownership and recovered registry. Explicit
+    /// rejections (and an applied record without a chain) select the
+    /// wait-for-capture branch; transient failures retire the in-flight plan
+    /// so the same proposal is retried with bounded pacing.
+    pub fn reconcileRestart(self: *IndexLogic, now_ns: u64) void {
+        if (self.restart.phase == .idle or self.restart.phase == .operational) return;
+        const host = self.restart.host;
+        if (host >= self.states.len or host >= self.logs.len) return;
+        const st = self.states[host];
+        const isolated_epoch = self.restartIsolatedEpoch();
+        const target_epoch = isolated_epoch orelse state.epochOf(st.state);
+
+        if (self.chainOwnership(host, target_epoch)) |ownership| {
+            if (ownership.isSelfAuthored()) {
+                self.selectRestartBranch(.immediate_finalization, ownership);
+                if (ownership.chain.finished) {
+                    self.restartFinalized();
+                    return;
+                }
+                if (self.restart.phase == .isolating) self.restartIsolateSucceeded();
+                return;
+            }
+            self.selectRestartBranch(.await_capture_finish, ownership);
+            if (ownership.chain.finished) {
+                self.restartCaptureFinish(host);
+                return;
+            }
+            self.restartIsolateFailed();
+            return;
+        }
+
+        if (isolated_epoch) |old_epoch| {
+            const author = self.isolationAuthor(host, old_epoch);
+            if (author != null and author.? == host) {
+                self.selectRestartBranch(.immediate_finalization, null);
+                if (self.restart.phase == .isolating) self.restartIsolateSucceeded();
+            } else {
+                self.selectRestartBranch(.await_capture_finish, null);
+                self.restartIsolateFailed();
+            }
+            return;
+        }
+
+        // A competing isolation already decided for the current epoch is
+        // authoritative even when only its registry entry is present.
+        if (self.isolationAuthor(host, target_epoch)) |author| {
+            if (author != host) {
+                self.selectRestartBranch(.await_capture_finish, null);
+                self.restartIsolateFailed();
+                return;
+            }
+        }
+
+        const planned_pos = self.restart_probe.planned_isolate_position orelse return;
+        const planned_host = self.restart_probe.planned_isolate_host orelse host;
+        if (planned_host != host) return;
+        const log = &self.logs[host];
+        const status: enum { in_flight, rejected, applied } = if (planned_pos >= log.status.head and planned_pos < log.status.tail)
+            switch (log.statusAt(planned_pos).status) {
+                .none => .in_flight,
+                .rejected => .rejected,
+                .committed => if (log.applied_head < planned_pos) .in_flight else .applied,
+            }
+        else if (planned_pos >= log.status.tail)
+            .in_flight
+        else if (log.applied_head >= planned_pos) .applied else .in_flight;
+
+        switch (status) {
+            .in_flight => {},
+            .applied => {
+                // Applied without opening a chain: the record was fenced out
+                // or refused, so the competing/wait branch is authoritative.
+                self.clearRestartPlan();
+                self.selectRestartBranch(.await_capture_finish, null);
+                self.restartIsolateFailed();
+            },
+            .rejected => {
+                const reject = self.restart_probe.isolate_reject;
+                const transient = switch (reject) {
+                    .no_quorum, .backpressured, .link_loss, .timeout => true,
+                    else => false,
+                };
+                if (!transient) {
+                    self.clearRestartPlan();
+                    self.selectRestartBranch(.await_capture_finish, null);
+                    self.restartIsolateFailed();
+                } else {
+                    self.clearRestartPlan();
+                    self.restart_probe.backpressured = reject == .backpressured;
+                    const tag: OpKeyKind = switch (reject) {
+                        .no_quorum => .restart_retry_no_quorum,
+                        .backpressured => .restart_retry_backpressured,
+                        .link_loss => .restart_retry_link_loss,
+                        .timeout => .restart_retry_timeout,
+                        else => .restart_retry_explicit,
+                    };
+                    _ = self.recordRestartRetry(
+                        now_ns,
+                        self.restart_probe.attempt_pass,
+                        tag,
+                        "self-isolate transient failure; retry paced",
+                        false,
+                    );
+                }
+            },
+        }
+    }
+
+    /// One wheel pass of the own restart state machine. The caller supplies
+    /// the link view and `now_ns`; pacing counts passes, never wall-clock
+    /// reads. At most one own `isolate` is planned and it is only authored
+    /// while the phase is `.isolating`, quorum is visible and any transient
+    /// backoff has elapsed. The returned plan is committed through the normal
+    /// commit/publish path.
+    pub fn onRestartTick(
+        self: *IndexLogic,
+        view: SurvivorView,
+        now_ns: u64,
+    ) PlanError!?PlanSeq {
+        if (self.restart.phase == .idle or self.restart.phase == .operational) return null;
+        const host = self.restart.host;
+        if (self.logs.len == 0 or self.states.len == 0) return null;
+        if (host >= self.logs.len or host >= self.states.len) return null;
+        self.restart_probe.attempt_pass +%= 1;
+        if (self.restart_probe.attempt_pass == 0) self.restart_probe.attempt_pass = 1;
+        const pass = self.restart_probe.attempt_pass;
+
+        self.reconcileRestart(now_ns);
+        if (self.restart.phase != .isolating) return null;
+
+        if (self.restart_probe.planned_isolate_position) |pos| {
+            const log = &self.logs[host];
+            if (pos >= log.status.head and pos < log.status.tail and
+                log.statusAt(pos).status == .none)
+            {
+                _ = self.recordRestartRetry(
+                    now_ns,
+                    pass,
+                    .retry_undecided_isolate,
+                    "self-isolate undecided; retry paced",
+                    false,
+                );
+            }
+            return null;
+        }
+
+        if (self.reachableCount(view) < self.quorum()) {
+            _ = self.recordRestartRetry(
+                now_ns,
+                pass,
+                .restart_retry_no_quorum,
+                "self-isolate waiting for quorum; retry paced",
+                false,
+            );
+            return null;
+        }
+
+        const log = &self.logs[host];
+        if (self.restart_probe.backpressured and !log.canAccept() and
+            !retryPassDue(pass, self.restart_probe.retry_last_pass, self.restart_probe.retry_backoff_ticks))
+        {
+            return null;
+        }
+        if (!self.restart_probe.backpressured and
+            self.restart_probe.retry_last_pass != 0 and
+            !retryPassDue(pass, self.restart_probe.retry_last_pass, self.restart_probe.retry_backoff_ticks))
+        {
+            return null;
+        }
+
+        const proposal = self.restartIsolate(host);
+        const seq = self.onMutation(host, .{ .isolate = proposal }) catch |err| {
+            self.restart_probe.last_retry_tick = now_ns;
+            if (err == error.Backpressured) {
+                self.restart_probe.backpressured = true;
+                self.restart_probe.isolate_reject = .backpressured;
+                _ = self.recordRestartRetry(
+                    now_ns,
+                    pass,
+                    .restart_retry_backpressured,
+                    "self-isolate plan backpressured; retry paced",
+                    true,
+                );
+                return err;
+            }
+            return err;
+        };
+        const last = seq.items[seq.len - 1];
+        const had_retry = self.restart_probe.retry_backoff_ticks != 0 or
+            self.restart_probe.retry_last_pass != 0 or
+            self.restart_probe.backpressured or
+            self.restart_probe.op_log_dedup_key != 0 or
+            self.restart_probe.isolate_reject != .none;
+        if (had_retry) {
+            const key = operationalDedupKey(host, self.restart.epoch, .restart_recovery);
+            _ = self.emitOperationalOnce(
+                &self.restart_probe.op_log_dedup_key,
+                host,
+                self.restart.epoch,
+                .recovery,
+                "self-isolate planned after retries",
+                key,
+            );
+        }
+        self.restart_probe.op_log_dedup_key = 0;
+        self.restart_probe.retry_last_pass = 0;
+        self.restart_probe.retry_backoff_ticks = 0;
+        self.restart_probe.backpressured = false;
+        self.restart_probe.isolate_reject = .none;
+        self.restart_probe.planned_isolate_host = host;
+        self.restart_probe.planned_isolate_position = last.position;
+        self.restart_probe.planned_isolate_slice = last.slice;
+        self.restart_probe.planned_isolate_committed = false;
+        self.restart_probe.last_retry_tick = now_ns;
+        return seq;
+    }
+
     pub fn restartIsolateFailed(self: *IndexLogic) void {
-        if (self.restart.phase == .isolating) self.restart.phase = .awaiting_capture;
+        if (self.restart.phase != .isolating) return;
+        const ownership = if (self.restartIsolatedEpoch()) |old|
+            self.chainOwnership(self.restart.host, old)
+        else
+            null;
+        self.selectRestartBranch(.await_capture_finish, ownership);
+        self.restart.phase = .awaiting_capture;
     }
 
     pub fn restartIsolateSucceeded(self: *IndexLogic) void {
-        if (self.restart.phase == .isolating) self.restart.phase = .finalizing;
+        if (self.restart.phase != .isolating) return;
+        const ownership = if (self.restartIsolatedEpoch()) |old|
+            self.chainOwnership(self.restart.host, old)
+        else
+            null;
+        self.selectRestartBranch(.immediate_finalization, ownership);
+        self.restart.phase = .finalizing;
     }
 
     pub fn restartFinalizeFailed(self: *IndexLogic) void {
         if (self.restart.phase == .finalizing) self.restart.phase = .awaiting_finalize;
     }
 
-    /// The host finished its own chain: the log counts positions from one in
-    /// the new epoch again and user operations resume. The epoch itself rose
-    /// when the isolation was applied, not here.
-    pub fn restartFinalized(self: *IndexLogic) void {
-        if (self.restart.phase != .finalizing and self.restart.phase != .awaiting_finalize) return;
-        self.resetLogForEpoch(self.restart.host);
-        self.restart.phase = .operational;
+    fn completeRestartOperational(self: *IndexLogic, host: u8, defer_reset: bool) void {
+        if (self.restart.phase != .operational) {
+            if (defer_reset) {
+                self.pending_epoch_reset = host;
+            } else {
+                self.resetLogForEpoch(host);
+            }
+            self.restart.phase = .operational;
+        }
+        if (!self.restart_probe.finalized) {
+            self.restart_probe.finalized = true;
+            if (self.lifecycle) |emitter| {
+                emitter.selfIsolateCompleted(self.restart.host, self.restart.epoch);
+            }
+        }
     }
 
-    /// `CaptureFinish` with this host as the lost one ends either wait branch:
-    /// the previous epoch is fully parsed, so positions start from one.
+    /// The host finished its own chain: the log counts positions from one in
+    /// the new epoch again and user operations resume. The epoch itself rose
+    /// when the isolation was applied, not here. Overlapping calls (including
+    /// a recovered or duplicate finish) are idempotent.
+    pub fn restartFinalized(self: *IndexLogic) void {
+        if (self.restart.phase == .idle or self.restart.phase == .operational) return;
+        if (self.restart_probe.branch == .undecided) {
+            const ownership = if (self.restartIsolatedEpoch()) |old|
+                self.chainOwnership(self.restart.host, old)
+            else
+                null;
+            self.selectRestartBranch(.immediate_finalization, ownership);
+        }
+        self.completeRestartOperational(self.restart.host, false);
+    }
+
+    /// Live self-authored finish apply: marks the phase operational at once and
+    /// defers the own-log reset until `flushPendingEpochReset` after the finish
+    /// decision carrier has been committed and published.
+    fn restartFinalizedDeferred(self: *IndexLogic) void {
+        if (self.restart.phase == .idle or self.restart.phase == .operational) return;
+        if (self.restart_probe.branch == .undecided) {
+            const ownership = if (self.restartIsolatedEpoch()) |old|
+                self.chainOwnership(self.restart.host, old)
+            else
+                null;
+            self.selectRestartBranch(.immediate_finalization, ownership);
+        }
+        self.completeRestartOperational(self.restart.host, true);
+    }
+
+    /// `CaptureFinish` with this host as the lost one ends either wait branch
+    /// (or the ordering case where the peer finish arrives before the own
+    /// rejection is observed): the previous epoch is fully parsed, so positions
+    /// start from one. A selected branch is never changed and an operational
+    /// host never regresses into `.awaiting_capture`.
+    ///
+    /// The finish record is delivered by normal replicated peer application
+    /// (the same `applyBatch`/`onBatchEnd` path as every other consensus
+    /// record). Catch-up delivery over `OP_DELIVER_LOG` and durable consensus
+    /// WAL persistence with `IndexLogic.recover(tails)` startup wiring remain
+    /// the named `replica-catch-up` prerequisite and are not implemented here.
     pub fn restartCaptureFinish(self: *IndexLogic, lost_host: u8) void {
         if (lost_host != self.restart.host) return;
         switch (self.restart.phase) {
-            .awaiting_capture, .awaiting_finalize => {
-                self.resetLogForEpoch(self.restart.host);
-                self.restart.phase = .operational;
+            .isolating, .awaiting_capture, .awaiting_finalize => {
+                if (self.restart_probe.branch == .undecided) {
+                    const ownership = if (self.restartIsolatedEpoch()) |old|
+                        self.chainOwnership(self.restart.host, old)
+                    else
+                        null;
+                    self.selectRestartBranch(.await_capture_finish, ownership);
+                }
+                self.completeRestartOperational(self.restart.host, false);
             },
             else => {},
         }

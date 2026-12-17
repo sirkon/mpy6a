@@ -673,6 +673,56 @@ test "the epoch rises exactly once" {
     try testing.expect(record.decided);
 }
 
+test "chain ownership derives the self-authored predicate from the holding log" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    // A survivor-authored chain lives on the survivor's log.
+    const survivor_key = state.ChainKey{ .lost_host = 0, .epoch = 0 };
+    const survivor = try fixture.logic.logs[1].chains.getOrPut(survivor_key);
+    survivor.value_ptr.* = .{ .terminal = 4, .last_host = 1, .last_state = 1 };
+    try testing.expect(!fixture.logic.isSelfAuthoredChain(0, 0));
+    const survivor_owner = fixture.logic.chainOwnership(0, 0).?;
+    try testing.expectEqual(@as(u8, 1), survivor_owner.author);
+    try testing.expect(!survivor_owner.isSelfAuthored());
+
+    // A self-authored chain lives on the lost host's own log.
+    const own_key = state.ChainKey{ .lost_host = 1, .epoch = 0 };
+    const own = try fixture.logic.logs[1].chains.getOrPut(own_key);
+    own.value_ptr.* = .{ .terminal = 4, .last_host = 1, .last_state = 1 };
+    try testing.expect(fixture.logic.isSelfAuthoredChain(1, 0));
+    const own_owner = fixture.logic.chainOwnership(1, 0).?;
+    try testing.expectEqual(@as(u8, 1), own_owner.author);
+    try testing.expect(own_owner.isSelfAuthored());
+    try testing.expect(fixture.logic.chainOwnership(2, 0) == null);
+    try testing.expect(!fixture.logic.isSelfAuthoredChain(2, 0));
+}
+
+test "restart probe state resets on beginRestart" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    fixture.logic.restart_probe.planned_isolate_host = 0;
+    fixture.logic.restart_probe.planned_isolate_position = 3;
+    fixture.logic.restart_probe.planned_isolate_slice = 7;
+    fixture.logic.restart_probe.planned_isolate_committed = true;
+    fixture.logic.restart_probe.attempt_pass = 4;
+    fixture.logic.restart_probe.branch = .immediate_finalization;
+    fixture.logic.restart_probe.branch_logged = true;
+    fixture.logic.restart_probe.finalized = true;
+
+    fixture.logic.beginRestart(0);
+    try testing.expectEqual(file.RestartBranch.undecided, fixture.logic.restart_probe.branch);
+    try testing.expectEqual(@as(?u64, null), fixture.logic.restart_probe.planned_isolate_position);
+    try testing.expectEqual(@as(?u128, null), fixture.logic.restart_probe.planned_isolate_slice);
+    try testing.expect(!fixture.logic.restart_probe.planned_isolate_committed);
+    try testing.expectEqual(@as(u64, 0), fixture.logic.restart_probe.attempt_pass);
+    try testing.expect(!fixture.logic.restart_probe.branch_logged);
+    try testing.expect(!fixture.logic.restart_probe.finalized);
+}
+
 test "host restart passes through all four branches" {
     var fixture: file.ClusterFixture = undefined;
     try fixture.init();
@@ -3550,6 +3600,42 @@ fn applyChainPlanStepped(fixture: anytype, seq: *const file.PlanSeq) !void {
     coverTestStatus(&fixture.logic, plan.host);
 }
 
+/// Applies a self-authored chain plan through the direct test apply path. A
+/// self-authored chain lives on the restarted host's own log whose positions
+/// still belong to the old epoch until finalization, so the test path applies
+/// the decoded command at its stamped slice instead of driving position-indexed
+/// decision votes.
+fn applyPlannedSelfChain(fixture: anytype, seq: *const file.PlanSeq) !void {
+    for (seq.slice()) |plan| {
+        if (plan.kind == .base) {
+            fixture.ctrl.freeOpBuffer(&fixture.consensus, plan.body);
+            continue;
+        }
+        const op = try planLogOp(plan);
+        defer fixture.ctrl.freeOpBuffer(&fixture.consensus, plan.body);
+        try fixture.apply(plan.host, op, plan.slice);
+    }
+}
+
+/// Applies a planned own restart/chain record through the normal decision and
+/// application path. A self-authored chain continues on the old log positions
+/// with new-epoch slices, so the full state id routes the decision rather than
+/// the low-bit position.
+fn completeOwnRestartPlan(fixture: anytype, seq: *const file.PlanSeq, voter: u8) !void {
+    const plan = seq.items[seq.len - 1];
+    fixture.logic.commitMutation(seq.slice(), 2, 0);
+    if (fixture.logic.logs[plan.host].statusAt(plan.position).status == .none) {
+        fixture.logic.onDecision(plan.host, voter, .{
+            .state_id = plan.slice,
+            .decision = .confirmed,
+        });
+    }
+    const nop = try fixture.logic.onMutation(plan.host, .nop);
+    fixture.logic.commitMutation(nop.slice(), 0, 0);
+    try fixture.logic.applyBatch(plan.host);
+    coverTestStatus(&fixture.logic, plan.host);
+}
+
 fn planLogOp(plan: file.Plan) !file.LogOp {
     var r = binary.Reader.init(plan.body);
     const decoded = try file.decodeLogBody(&r, &.{});
@@ -4671,4 +4757,1510 @@ test "recover path restores an unfinished chain behind the recovery gate" {
         },
         else => return error.ExpectedCapture,
     }
+}
+
+/// Queues one active session of `host` with an absolute due time through the
+/// existing repeat enqueue path, returning the slice the record consumed.
+fn queueOnHost(fixture: *file.ClusterFixture, host: u8, id: u128, due: u64) !u128 {
+    const slice = fixture.sets[host].state + 1;
+    try fixture.apply(host, .{ .repeat = .{
+        .session_id = id,
+        .retry_time = due,
+        .attempted = false,
+    } }, slice);
+    return slice;
+}
+
+/// Applies a self-authored isolation on `own`'s own log at the current
+/// terminal slice. The chain lives in `own`'s log, so ownership derives the
+/// self-authored predicate without any persisted field.
+fn selfAuthoredIsolate(fixture: *file.ClusterFixture, own: u8, terminal: u128) !u128 {
+    const isolate_slice = terminal + 100;
+    try fixture.apply(own, .{ .isolate = .{
+        .host_id = own,
+        .lost_host_state_id = terminal,
+    } }, isolate_slice);
+    try testing.expect(fixture.logic.isSelfAuthoredChain(own, state.epochOf(terminal)));
+    fixture.logic.carrier = .{};
+    return isolate_slice;
+}
+
+test "self-authored planner captures order then finishes and never compensates" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try file.seedSessions(&fixture, 0, 3);
+    // One session is already queued before the own isolation; its blob must
+    // survive every self-authored chain step byte for byte.
+    const due_pre: u64 = 0x33;
+    _ = try queueOnHost(&fixture, 0, 3, due_pre);
+    try testing.expectEqual(@as(u32, 2), fixture.sets[0].order.len());
+    try testing.expectEqual(@as(usize, 1), fixture.sets[0].replay_queue.count());
+    const pre_blob = (try fixture.sets[0].replay_queue.peek()).?;
+    const pre_bytes = try testing.allocator.dupe(u8, pre_blob);
+    defer testing.allocator.free(pre_bytes);
+
+    const terminal = fixture.sets[0].state;
+    const isolate_slice = try selfAuthoredIsolate(&fixture, 0, terminal);
+    const chain = fixture.logic.chainOf(0, 0).?;
+    try testing.expectEqual(isolate_slice, chain.last_state);
+    try testing.expect(!chain.finished);
+
+    const delay_ns: u64 = @intCast(fixture.cfg.compensation_delay.value());
+    const now: u64 = 1_234_567_890;
+    const seq1 = (try fixture.logic.onChainTick(now)).?;
+    const plan1 = seq1.items[seq1.len - 1];
+    const op1 = try planLogOp(plan1);
+    switch (op1) {
+        .capture => |capture| {
+            try testing.expectEqual(@as(u8, 0), capture.lost_host_id);
+            try testing.expectEqual(@as(u8, 0), capture.host_id);
+            try testing.expectEqual(@as(u128, isolate_slice), capture.host_state_id);
+            try testing.expectEqual(@as(u32, 2), capture.n);
+            try testing.expectEqual(now +% delay_ns, capture.retry_time);
+        },
+        else => return error.ExpectedCapture,
+    }
+    try applyPlannedSelfChain(&fixture, &seq1);
+
+    try testing.expectEqual(@as(u32, 0), fixture.sets[0].order.len());
+    try testing.expectEqual(@as(usize, 3), fixture.sets[0].replay_queue.count());
+    const kept = (try fixture.sets[0].replay_queue.peek()).?;
+    try testing.expectEqualSlices(u8, pre_bytes, kept);
+    try testing.expectEqual(due_pre, std.mem.readInt(u64, kept[replay_queue.RETRY_TIME_OFF..][0..8], .little));
+
+    // The own order list is empty while the own replay queue still holds the
+    // pre-existing blob and the two just-captured blobs: the planner must
+    // choose finish, never compensate.
+    const seq2 = (try fixture.logic.onChainTick(now + 500)).?;
+    const plan2 = seq2.items[seq2.len - 1];
+    const op2 = try planLogOp(plan2);
+    switch (op2) {
+        .capture_finish => |finish| {
+            try testing.expectEqual(@as(u8, 0), finish.lost_host_id);
+            try testing.expectEqual(@as(u8, 0), finish.host_id);
+            try testing.expectEqual(plan1.slice, finish.host_state_id);
+        },
+        else => return error.ExpectedCaptureFinish,
+    }
+    try applyPlannedSelfChain(&fixture, &seq2);
+    try testing.expect(fixture.logic.chainOf(0, 0).?.finished);
+
+    // Drain the queue: the pre-existing blob is unchanged and due first; the
+    // captured blobs carry the stamped plan due time in order.
+    const first = (try fixture.sets[0].replay_queue.pop()).?;
+    defer testing.allocator.free(first);
+    try testing.expectEqualSlices(u8, pre_bytes, first);
+    try testing.expectEqual(due_pre, std.mem.readInt(u64, first[replay_queue.RETRY_TIME_OFF..][0..8], .little));
+
+    var want: u128 = 1;
+    while (want <= 2) : (want += 1) {
+        const blob = (try fixture.sets[0].replay_queue.pop()).?;
+        defer testing.allocator.free(blob);
+        try testing.expectEqual(
+            now +% delay_ns,
+            std.mem.readInt(u64, blob[replay_queue.RETRY_TIME_OFF..][0..8], .little),
+        );
+        const sd = try file.blobSession(&fixture.ctrl, blob);
+        defer file.freeSessionData(sd);
+        try testing.expectEqual(want, sd.original_id);
+    }
+}
+
+test "survivor planner keeps capture, compensate, finish order" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try file.seedSessions(&fixture, 1, 2);
+    const queued = try file.queueBeforeIsolation(&fixture, 2, 0x33);
+    try file.isolate(&fixture, 0, 1, queued);
+    fixture.logic.carrier = .{};
+    try testing.expect(!fixture.logic.isSelfAuthoredChain(1, 0));
+
+    const seq1 = (try fixture.logic.onChainTick(100)).?;
+    const plan1 = seq1.items[seq1.len - 1];
+    switch (try planLogOp(plan1)) {
+        .capture => |record| {
+            try testing.expectEqual(@as(u8, 1), record.lost_host_id);
+            try testing.expectEqual(@as(u8, 0), record.host_id);
+            try testing.expectEqual(@as(u32, 1), record.n);
+        },
+        else => return error.ExpectedCapture,
+    }
+    try applyChainPlanStepped(&fixture, &seq1);
+
+    const seq2 = (try fixture.logic.onChainTick(200)).?;
+    const plan2 = seq2.items[seq2.len - 1];
+    switch (try planLogOp(plan2)) {
+        .capture_compensate => |record| {
+            try testing.expectEqual(@as(u8, 1), record.lost_host_id);
+            try testing.expectEqual(@as(u8, 0), record.host_id);
+            try testing.expectEqual(plan1.slice, record.host_state_id);
+            try testing.expectEqual(@as(u32, 1), record.n);
+        },
+        else => return error.ExpectedCaptureCompensate,
+    }
+    try applyChainPlanStepped(&fixture, &seq2);
+
+    const seq3 = (try fixture.logic.onChainTick(300)).?;
+    const plan3 = seq3.items[seq3.len - 1];
+    switch (try planLogOp(plan3)) {
+        .capture_finish => |record| {
+            try testing.expectEqual(@as(u8, 1), record.lost_host_id);
+            try testing.expectEqual(@as(u8, 0), record.host_id);
+            try testing.expectEqual(plan2.slice, record.host_state_id);
+        },
+        else => return error.ExpectedCaptureFinish,
+    }
+    try applyChainPlanStepped(&fixture, &seq3);
+    try testing.expect(fixture.logic.chainOf(1, 0).?.finished);
+}
+
+test "self-authored capture_finish admitted with non-empty own queue and rejected on survivor chain" {
+    // Self-authored chain: empty order list, non-empty own replay queue.
+    var own_fixture: file.ClusterFixture = undefined;
+    try own_fixture.init();
+    defer own_fixture.deinit();
+
+    try file.seedSessions(&own_fixture, 0, 1);
+    _ = try selfAuthoredIsolate(&own_fixture, 0, own_fixture.sets[0].state);
+    const own_capture = (try own_fixture.logic.onChainTick(1_000)).?;
+    const own_capture_slice = own_capture.items[own_capture.len - 1].slice;
+    try applyPlannedSelfChain(&own_fixture, &own_capture);
+    try testing.expectEqual(@as(u32, 0), own_fixture.sets[0].order.len());
+    try testing.expectEqual(@as(usize, 1), own_fixture.sets[0].replay_queue.count());
+
+    const own_finish = file.ChainCommand{
+        .kind = .capture_finish,
+        .lost_host = 0,
+        .host_id = 0,
+        .host_state_id = own_capture_slice,
+        .n = 0,
+    };
+    try file.expectVerdict(.confirmed, own_fixture.logic.voteCapture(2, 1, own_finish));
+    const own_finish_slice = own_fixture.sets[0].state + 5;
+    try own_fixture.logic.applyChainCommand(0, own_finish_slice, own_finish, true);
+    try testing.expect(own_fixture.logic.chainOf(0, 0).?.finished);
+    try testing.expectEqual(@as(usize, 1), own_fixture.sets[0].replay_queue.count());
+
+    // Survivor-driven chain with the same empty order and non-empty queue
+    // still rejects finish.
+    var survivor_fixture: file.ClusterFixture = undefined;
+    try survivor_fixture.init();
+    defer survivor_fixture.deinit();
+
+    try file.seedSessions(&survivor_fixture, 1, 1);
+    const queued = try file.queueBeforeIsolation(&survivor_fixture, 1, 0x33);
+    try file.isolate(&survivor_fixture, 0, 1, queued);
+    try testing.expect(!survivor_fixture.logic.isSelfAuthoredChain(1, 0));
+    try testing.expectEqual(@as(u32, 0), survivor_fixture.sets[1].order.len());
+    try testing.expectEqual(@as(usize, 1), survivor_fixture.sets[1].replay_queue.count());
+
+    const survivor_chain = survivor_fixture.logic.chainOf(1, 0).?;
+    const survivor_finish = file.ChainCommand{
+        .kind = .capture_finish,
+        .lost_host = 1,
+        .host_id = 0,
+        .host_state_id = survivor_chain.last_state,
+        .n = 0,
+    };
+    try file.expectVerdict(.rejected_you_are_late, survivor_fixture.logic.voteCapture(2, 1, survivor_finish));
+    try testing.expectError(
+        error.CorruptInput,
+        survivor_fixture.logic.applyChainCommand(0, 5, survivor_finish, true),
+    );
+}
+
+test "self-authored capture_finish requires an empty order list" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try file.seedSessions(&fixture, 0, 1);
+    const terminal = fixture.sets[0].state;
+    const isolate_slice = try selfAuthoredIsolate(&fixture, 0, terminal);
+    try testing.expectEqual(@as(u32, 1), fixture.sets[0].order.len());
+    try testing.expectEqual(@as(usize, 0), fixture.sets[0].replay_queue.count());
+
+    const finish = file.ChainCommand{
+        .kind = .capture_finish,
+        .lost_host = 0,
+        .host_id = 0,
+        .host_state_id = isolate_slice,
+        .n = 0,
+    };
+    try file.expectVerdict(.rejected_you_are_late, fixture.logic.voteCapture(2, 1, finish));
+    try testing.expectError(error.CorruptInput, fixture.logic.applyChainCommand(0, 102, finish, true));
+
+    // The apply admission gate refuses a committed finish while the order
+    // list is non-empty even with an empty replay queue.
+    const finish_slice = fixture.sets[0].state + 10;
+    const applied_before = fixture.logic.logs[0].applied_head;
+    try fixture.place(0, .{ .capture_finish = .{
+        .lost_host_id = 0,
+        .host_id = 0,
+        .host_state_id = isolate_slice,
+    } }, finish_slice, .committed);
+    try fixture.place(0, .nop, finish_slice + 1, .committed);
+    try fixture.logic.applyBatch(0);
+    try testing.expectEqual(applied_before, fixture.logic.logs[0].applied_head);
+    try testing.expect(!fixture.logic.chainOf(0, 0).?.finished);
+    try testing.expectEqual(@as(u32, 1), fixture.sets[0].order.len());
+}
+
+test "self-authored chain finalizes once with non-empty replay queue and no session loss" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try file.seedSessions(&fixture, 0, 4);
+    fixture.logic.beginRestart(0);
+    try testing.expectEqual(file.RestartPhase.isolating, fixture.logic.restartPhase());
+    const terminal = fixture.sets[0].state;
+    const isolate_slice = try selfAuthoredIsolate(&fixture, 0, terminal);
+    try testing.expectEqual(@as(u8, 0), fixture.logic.chainOf(0, 0).?.last_host);
+    try testing.expectEqual(isolate_slice, fixture.logic.chainOf(0, 0).?.last_state);
+    fixture.logic.restartIsolateSucceeded();
+    try testing.expectEqual(file.RestartPhase.finalizing, fixture.logic.restartPhase());
+
+    const delay_ns: u64 = @intCast(fixture.cfg.compensation_delay.value());
+    const now: u64 = 2_000_000_000;
+    const capture_seq = (try fixture.logic.onChainTick(now)).?;
+    const capture_plan = capture_seq.items[capture_seq.len - 1];
+    switch (try planLogOp(capture_plan)) {
+        .capture => |record| {
+            try testing.expectEqual(@as(u32, 4), record.n);
+            try testing.expectEqual(now +% delay_ns, record.retry_time);
+        },
+        else => return error.ExpectedCapture,
+    }
+    try applyPlannedSelfChain(&fixture, &capture_seq);
+    try testing.expectEqual(@as(u32, 0), fixture.sets[0].order.len());
+    try testing.expectEqual(@as(usize, 0), fixture.sets[0].sessions.count());
+    try testing.expectEqual(@as(usize, 4), fixture.sets[0].replay_queue.count());
+
+    const finish_seq = (try fixture.logic.onChainTick(now + 500)).?;
+    const finish_plan = finish_seq.items[finish_seq.len - 1];
+    switch (try planLogOp(finish_plan)) {
+        .capture_finish => |record| {
+            try testing.expectEqual(capture_plan.slice, record.host_state_id);
+        },
+        else => return error.ExpectedCaptureFinish,
+    }
+    try applyPlannedSelfChain(&fixture, &finish_seq);
+
+    // Finalization ran once through apply, reset the own log for the new
+    // epoch, and entered operational.
+    try testing.expectEqual(file.RestartPhase.operational, fixture.logic.restartPhase());
+    try testing.expectEqual(@as(u64, 1), fixture.logic.logs[0].status.tail);
+    try testing.expectEqual(@as(u64, 0), fixture.logic.logs[0].applied_head);
+    const chain = fixture.logic.chainOf(0, 0).?;
+    try testing.expect(chain.finished);
+    try testing.expectEqual(@as(u32, 4), chain.position);
+    try testing.expectEqual(@as(u32, 0), fixture.sets[0].order.len());
+    try testing.expectEqual(@as(usize, 0), fixture.sets[0].sessions.count());
+    try testing.expectEqual(@as(usize, 4), fixture.sets[0].replay_queue.count());
+
+    // All four old-epoch sessions are in the own queue exactly once, due at
+    // now + compensation_delay, with retry_count untouched.
+    var seen: [5]bool = @splat(false);
+    var popped: usize = 0;
+    while (popped < 4) : (popped += 1) {
+        const blob = (try fixture.sets[0].replay_queue.pop()).?;
+        defer testing.allocator.free(blob);
+        try testing.expectEqual(
+            now +% delay_ns,
+            std.mem.readInt(u64, blob[replay_queue.RETRY_TIME_OFF..][0..8], .little),
+        );
+        const sd = try file.blobSession(&fixture.ctrl, blob);
+        defer file.freeSessionData(sd);
+        try testing.expectEqual(@as(u32, 0), sd.retry_count);
+        try testing.expect(sd.original_id >= 1 and sd.original_id <= 4);
+        try testing.expect(!seen[@intCast(sd.original_id)]);
+        seen[@intCast(sd.original_id)] = true;
+    }
+    try testing.expect(seen[1] and seen[2] and seen[3] and seen[4]);
+    try testing.expectEqual(@as(usize, 0), fixture.sets[0].replay_queue.count());
+
+    // User operations are admitted again, and an already-operational host
+    // does not reset the fresh log on a repeated finalization call.
+    const admission = try fixture.logic.admit(0, .{
+        .create = .{ .compensator = "marker", .payload = "fresh" },
+    });
+    try testing.expect(admission == .ok);
+    const fresh = try fixture.logic.onMutation(0, .nop);
+    fixture.logic.commitMutation(fresh.slice(), 0, 0);
+    try testing.expectEqual(@as(u64, 2), fixture.logic.logs[0].status.tail);
+    fixture.logic.restartFinalized();
+    try testing.expectEqual(file.RestartPhase.operational, fixture.logic.restartPhase());
+    try testing.expectEqual(@as(u64, 2), fixture.logic.logs[0].status.tail);
+}
+
+test "survivor finish ends wait branches without self-authored finalization" {
+    // Phase finalizing: a survivor chain finish must not act as the own
+    // fast-restart finalization.
+    var finalizing: file.ClusterFixture = undefined;
+    try finalizing.initAsHost(1024, 1);
+    defer finalizing.deinit();
+
+    try finalizing.apply(1, .{ .create = .{ .compensator = "marker", .payload = "x" } }, 1);
+    const closed_id = finalizing.sets[1].state;
+    try finalizing.apply(1, .{ .close = .{ .session_id = closed_id } }, 2);
+    const terminal = finalizing.sets[1].state;
+    try finalizing.apply(0, .{ .isolate = .{
+        .host_id = 1,
+        .lost_host_state_id = terminal,
+    } }, 1);
+    try testing.expect(!finalizing.logic.isSelfAuthoredChain(1, 0));
+    finalizing.logic.beginRestart(1);
+    finalizing.logic.restartIsolateSucceeded();
+    try testing.expectEqual(file.RestartPhase.finalizing, finalizing.logic.restartPhase());
+    const own_tail_before = finalizing.logic.logs[1].status.tail;
+    finalizing.logic.carrier = .{};
+    try finalizing.apply(0, .{ .capture_finish = .{
+        .lost_host_id = 1,
+        .host_id = 0,
+        .host_state_id = 1,
+    } }, 3);
+    try testing.expect(finalizing.logic.chainOf(1, 0).?.finished);
+    try testing.expectEqual(file.RestartPhase.finalizing, finalizing.logic.restartPhase());
+    try testing.expectEqual(own_tail_before, finalizing.logic.logs[1].status.tail);
+
+    // Phase awaiting_capture: the same survivor finish ends the wait branch
+    // through restartCaptureFinish and resets the lost host's own log.
+    var waiting: file.ClusterFixture = undefined;
+    try waiting.initAsHost(1024, 1);
+    defer waiting.deinit();
+
+    try waiting.apply(1, .{ .create = .{ .compensator = "marker", .payload = "x" } }, 1);
+    const waiting_id = waiting.sets[1].state;
+    try waiting.apply(1, .{ .close = .{ .session_id = waiting_id } }, 2);
+    const waiting_terminal = waiting.sets[1].state;
+    try waiting.apply(0, .{ .isolate = .{
+        .host_id = 1,
+        .lost_host_state_id = waiting_terminal,
+    } }, 1);
+    try testing.expect(!waiting.logic.isSelfAuthoredChain(1, 0));
+    waiting.logic.beginRestart(1);
+    waiting.logic.restartIsolateFailed();
+    try testing.expectEqual(file.RestartPhase.awaiting_capture, waiting.logic.restartPhase());
+    const survivor_tail_before = waiting.logic.logs[0].status.tail;
+    waiting.logic.carrier = .{};
+    try waiting.apply(0, .{ .capture_finish = .{
+        .lost_host_id = 1,
+        .host_id = 0,
+        .host_state_id = 1,
+    } }, 3);
+    try testing.expect(waiting.logic.chainOf(1, 0).?.finished);
+    try testing.expectEqual(file.RestartPhase.operational, waiting.logic.restartPhase());
+    try testing.expectEqual(@as(u64, 1), waiting.logic.logs[1].status.tail);
+    try testing.expect(waiting.logic.logs[0].status.tail > survivor_tail_before);
+}
+
+test "restart epoch expectation is durable state plus one and cutoff is not shifted" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try file.seedSessions(&fixture, 0, 2);
+    const durable = fixture.sets[0].state;
+    try testing.expectEqual(@as(u32, 0), state.epochOf(durable));
+
+    // A higher prior registry entry must not shift the expected epoch.
+    const higher = try fixture.logic.logs[0].registry.getOrPut(.{ .host = 0, .epoch = 5 });
+    higher.value_ptr.* = .{ .host = 0, .epoch = 5, .slice = 99, .decided = true };
+
+    fixture.logic.beginRestart(0);
+    try testing.expectEqual(@as(u32, 1), fixture.logic.restart.epoch);
+    try testing.expectEqual(durable, fixture.logic.restartIsolate(0).lost_host_state_id);
+
+    // A recovered durable epoch itself plus one is the expectation.
+    fixture.sets[0].state = state.atEpochStart(durable, 2);
+    fixture.logic.beginRestart(0);
+    try testing.expectEqual(@as(u32, 3), fixture.logic.restart.epoch);
+    try testing.expectEqual(fixture.sets[0].state, fixture.logic.restartIsolate(0).lost_host_state_id);
+}
+
+test "own isolate applies then self-authored chain finalizes through the normal decision path" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try file.seedSessions(&fixture, 0, 2);
+    const durable = fixture.sets[0].state;
+    const view = makeView(&.{ 0, 1 }, &.{});
+    fixture.logic.beginRestart(0);
+
+    const isolate_seq = (try fixture.logic.onRestartTick(view, 1_000)).?;
+    const isolate_plan = isolate_seq.items[isolate_seq.len - 1];
+    const isolate = try isolatePlan(isolate_plan);
+    try testing.expectEqual(@as(u8, 0), isolate.host_id);
+    try testing.expectEqual(durable, isolate.lost_host_state_id);
+    try testing.expectEqual(@as(?u64, isolate_plan.position), fixture.logic.restart_probe.planned_isolate_position);
+    try testing.expect(!fixture.logic.restart_probe.planned_isolate_committed);
+
+    try completeOwnRestartPlan(&fixture, &isolate_seq, 1);
+    try testing.expect(fixture.logic.restart_probe.planned_isolate_committed);
+    try testing.expectEqual(file.RestartPhase.finalizing, fixture.logic.restartPhase());
+    try testing.expectEqual(file.RestartBranch.immediate_finalization, fixture.logic.restart_probe.branch);
+    try testing.expectEqual(@as(u32, 1), state.epochOf(fixture.sets[0].state));
+    try testing.expectEqual(durable, fixture.sets[0].terminal);
+    const chain = fixture.logic.chainOf(0, 0) orelse return error.MissingOwnChain;
+    try testing.expect(fixture.logic.isSelfAuthoredChain(0, 0));
+    try testing.expectEqual(@as(u8, 0), chain.last_host);
+    try testing.expectEqual(isolate_plan.slice, chain.last_state);
+    try testing.expectEqual(@as(u32, 0), chain.position);
+
+    const capture_seq = (try fixture.logic.onChainTick(2_000_000_000)).?;
+    const capture_plan = capture_seq.items[capture_seq.len - 1];
+    switch (try planLogOp(capture_plan)) {
+        .capture => |record| {
+            try testing.expectEqual(@as(u8, 0), record.lost_host_id);
+            try testing.expectEqual(@as(u8, 0), record.host_id);
+            try testing.expectEqual(isolate_plan.slice, record.host_state_id);
+            try testing.expectEqual(@as(u32, 2), record.n);
+        },
+        else => return error.ExpectedCapture,
+    }
+    try completeOwnRestartPlan(&fixture, &capture_seq, 1);
+    try testing.expectEqual(@as(u32, 2), chain.position);
+    try testing.expectEqual(@as(u32, 0), fixture.sets[0].order.len());
+    try testing.expectEqual(@as(usize, 2), fixture.sets[0].replay_queue.count());
+
+    const finish_seq = (try fixture.logic.onChainTick(2_000_000_500)).?;
+    const finish_plan = finish_seq.items[finish_seq.len - 1];
+    switch (try planLogOp(finish_plan)) {
+        .capture_finish => |record| {
+            try testing.expectEqual(capture_plan.slice, record.host_state_id);
+        },
+        else => return error.ExpectedCaptureFinish,
+    }
+    try completeOwnRestartPlan(&fixture, &finish_seq, 1);
+
+    try testing.expectEqual(file.RestartPhase.operational, fixture.logic.restartPhase());
+    try testing.expect(fixture.logic.restart_probe.finalized);
+    try testing.expect(chain.finished);
+    try testing.expectEqual(@as(u64, 1), fixture.logic.logs[0].status.tail);
+    try testing.expectEqual(@as(u64, 0), fixture.logic.logs[0].applied_head);
+    try testing.expectEqual(@as(u32, 1), state.epochOf(fixture.sets[0].state));
+    try testing.expectEqual(durable, fixture.sets[0].terminal);
+    try testing.expectEqual(@as(usize, 2), fixture.sets[0].replay_queue.count());
+
+    const tail_before = fixture.logic.logs[0].status.tail;
+    try testing.expect((try fixture.logic.onRestartTick(view, 3_000)) == null);
+    try testing.expectEqual(tail_before, fixture.logic.logs[0].status.tail);
+}
+
+test "peer isolate wins own restart and enters awaiting_capture" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    fixture.sets[0].state = 2;
+    const view = makeView(&.{ 0, 1 }, &.{});
+    fixture.logic.beginRestart(0);
+
+    try fixture.apply(1, .{ .isolate = .{ .host_id = 0, .lost_host_state_id = 2 } }, 1);
+    try testing.expectEqual(file.RestartPhase.awaiting_capture, fixture.logic.restartPhase());
+    try testing.expectEqual(file.RestartBranch.await_capture_finish, fixture.logic.restart_probe.branch);
+    try testing.expect(!fixture.logic.isSelfAuthoredChain(0, 0));
+    try testing.expectEqual(@as(u8, 1), fixture.logic.chainOwnership(0, 0).?.author);
+    try testing.expectEqual(@as(u32, 1), state.epochOf(fixture.sets[0].state));
+    try testing.expectEqual(@as(u128, 2), fixture.sets[0].terminal);
+
+    const own_tail = fixture.logic.logs[0].status.tail;
+    try testing.expect((try fixture.logic.onRestartTick(view, 100)) == null);
+    try testing.expectEqual(own_tail, fixture.logic.logs[0].status.tail);
+
+    fixture.logic.carrier = .{};
+    try fixture.apply(1, .{ .capture_finish = .{
+        .lost_host_id = 0,
+        .host_id = 1,
+        .host_state_id = 1,
+    } }, 3);
+    try testing.expectEqual(file.RestartPhase.operational, fixture.logic.restartPhase());
+    try testing.expect(fixture.logic.restart_probe.finalized);
+    try testing.expectEqual(@as(u64, 1), fixture.logic.logs[0].status.tail);
+    try testing.expectEqual(@as(u32, 1), state.epochOf(fixture.sets[0].state));
+}
+
+test "own isolate rejected after quorum enters awaiting_capture" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    fixture.sets[0].state = 2;
+    const view = makeView(&.{ 0, 1 }, &.{});
+    fixture.logic.beginRestart(0);
+
+    const seq = (try fixture.logic.onRestartTick(view, 100)).?;
+    const plan = seq.items[seq.len - 1];
+    fixture.logic.commitMutation(seq.slice(), 2, 0);
+    try testing.expectEqual(state.OpStatus.none, fixture.logic.logs[0].statusAt(plan.position).status);
+
+    fixture.logic.onDecision(0, 1, .{
+        .state_id = plan.slice,
+        .decision = .rejected_you_are_late,
+    });
+    try testing.expectEqual(file.RestartPhase.awaiting_capture, fixture.logic.restartPhase());
+    try testing.expectEqual(file.RestartBranch.await_capture_finish, fixture.logic.restart_probe.branch);
+    try testing.expect(fixture.logic.chainOwnership(0, 0) == null);
+    try testing.expectEqual(@as(u64, 1), fixture.logic.logs[0].counters.rejected_by_explicit_vote);
+}
+
+test "restart isolate retries quorum loss with bounded pacing and no duplicate authoring" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    fixture.sets[0].state = 2;
+    fixture.logic.beginRestart(0);
+    const no_quorum = makeView(&.{0}, &.{});
+    const quorum = makeView(&.{ 0, 1 }, &.{});
+
+    try testing.expect((try fixture.logic.onRestartTick(no_quorum, 100)) == null);
+    try testing.expectEqual(@as(u64, 1), fixture.logic.restart_probe.attempt_pass);
+    try testing.expectEqual(@as(u64, 1), fixture.logic.restart_probe.retry_backoff_ticks);
+    try testing.expectEqual(@as(u64, 1), fixture.logic.restart_probe.retry_last_pass);
+    try testing.expectEqual(@as(u64, 1), fixture.logic.logs[0].status.tail);
+    try testing.expectEqual(file.RestartBranch.undecided, fixture.logic.restart_probe.branch);
+
+    try testing.expect((try fixture.logic.onRestartTick(no_quorum, 200)) == null);
+    try testing.expectEqual(@as(u64, 2), fixture.logic.restart_probe.retry_backoff_ticks);
+
+    // Backoff of two passes: quorum returning on the next pass still waits.
+    try testing.expect((try fixture.logic.onRestartTick(quorum, 300)) == null);
+    try testing.expectEqual(@as(u64, 1), fixture.logic.logs[0].status.tail);
+
+    const seq = (try fixture.logic.onRestartTick(quorum, 400)).?;
+    const plan = seq.items[seq.len - 1];
+    const isolate = try isolatePlan(plan);
+    try testing.expectEqual(@as(u8, 0), isolate.host_id);
+    try testing.expectEqual(@as(u128, 2), isolate.lost_host_state_id);
+    try testing.expectEqual(@as(u64, 1), fixture.logic.logs[0].status.tail);
+    try testing.expectEqual(file.RestartPhase.isolating, fixture.logic.restartPhase());
+    try testing.expectEqual(file.RestartBranch.undecided, fixture.logic.restart_probe.branch);
+
+    // Still planned/in-flight: another tick authors no duplicate record.
+    try testing.expect((try fixture.logic.onRestartTick(quorum, 500)) == null);
+    try testing.expectEqual(@as(u64, 1), fixture.logic.logs[0].status.tail);
+}
+
+test "backpressured restart isolate retries without branch change or duplicate authoring" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    fixture.sets[0].state = 2;
+    var slice: u128 = 1;
+    while (fixture.logic.logs[0].canAccept()) : (slice += 1) {
+        try fixture.place(0, .nop, slice, .committed);
+    }
+    try testing.expect(!fixture.logic.logs[0].canAccept());
+    const filled_tail = fixture.logic.logs[0].status.tail;
+    fixture.logic.beginRestart(0);
+    const view = makeView(&.{ 0, 1 }, &.{});
+
+    try testing.expectError(error.Backpressured, fixture.logic.onRestartTick(view, 100));
+    try testing.expect(fixture.logic.restart_probe.backpressured);
+    try testing.expectEqual(file.RestartPhase.isolating, fixture.logic.restartPhase());
+    try testing.expectEqual(file.RestartBranch.undecided, fixture.logic.restart_probe.branch);
+    try testing.expectEqual(filled_tail, fixture.logic.logs[0].status.tail);
+    try testing.expectEqual(@as(?u64, null), fixture.logic.restart_probe.planned_isolate_position);
+
+    try fixture.logic.applyBatch(0);
+    coverTestStatus(&fixture.logic, 0);
+    try testing.expect(fixture.logic.logs[0].canAccept());
+
+    const seq = (try fixture.logic.onRestartTick(view, 200)).?;
+    const plan = seq.items[seq.len - 1];
+    const isolate = try isolatePlan(plan);
+    try testing.expectEqual(@as(u8, 0), isolate.host_id);
+    try testing.expectEqual(@as(u128, 2), isolate.lost_host_state_id);
+    try testing.expectEqual(filled_tail, plan.position);
+    try testing.expect(!fixture.logic.restart_probe.backpressured);
+    try testing.expectEqual(file.RestartPhase.isolating, fixture.logic.restartPhase());
+    try testing.expectEqual(file.RestartBranch.undecided, fixture.logic.restart_probe.branch);
+
+    const tail_before = fixture.logic.logs[0].status.tail;
+    try testing.expect((try fixture.logic.onRestartTick(view, 300)) == null);
+    try testing.expectEqual(tail_before, fixture.logic.logs[0].status.tail);
+}
+
+test "link loss on restart isolate retries the same proposal with bounded pacing" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    fixture.sets[0].state = 2;
+    const view = makeView(&.{ 0, 1 }, &.{});
+    fixture.logic.beginRestart(0);
+    const seq = (try fixture.logic.onRestartTick(view, 100)).?;
+    const plan = seq.items[seq.len - 1];
+    fixture.logic.commitMutation(seq.slice(), 2, 0);
+
+    fixture.logic.onLostTask(0, plan.position, 1);
+    try testing.expectEqual(file.RestartPhase.isolating, fixture.logic.restartPhase());
+    fixture.logic.onLostTask(0, plan.position, 2);
+
+    try testing.expectEqual(file.RestartPhase.isolating, fixture.logic.restartPhase());
+    try testing.expectEqual(file.RestartBranch.undecided, fixture.logic.restart_probe.branch);
+    try testing.expectEqual(@as(?u64, null), fixture.logic.restart_probe.planned_isolate_position);
+    try testing.expectEqual(@as(u64, 1), fixture.logic.restart_probe.retry_backoff_ticks);
+    try testing.expectEqual(@as(u64, 1), fixture.logic.logs[0].counters.rejected_by_delivery_loss);
+
+    const retried = (try fixture.logic.onRestartTick(view, 200)).?;
+    const retry_plan = retried.items[retried.len - 1];
+    const isolate = try isolatePlan(retry_plan);
+    try testing.expectEqual(@as(u8, 0), isolate.host_id);
+    try testing.expectEqual(@as(u128, 2), isolate.lost_host_state_id);
+    try testing.expectEqual(plan.position + 1, retry_plan.position);
+    try testing.expectEqual(file.RestartPhase.isolating, fixture.logic.restartPhase());
+    try testing.expectEqual(file.RestartBranch.undecided, fixture.logic.restart_probe.branch);
+}
+
+test "inflight timeout on restart isolate retries without changing branch" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    fixture.sets[0].state = 2;
+    const view = makeView(&.{ 0, 1 }, &.{});
+    fixture.logic.beginRestart(0);
+    const seq = (try fixture.logic.onRestartTick(view, 100)).?;
+    const plan = seq.items[seq.len - 1];
+    fixture.logic.commitMutation(seq.slice(), 2, 5);
+
+    const rejected = fixture.logic.expireInflight(5 + fixture.ctrl.cfg.inflight_timeout_ticks + 1);
+    try testing.expect(rejected >= 1);
+    try testing.expectEqual(file.RestartPhase.isolating, fixture.logic.restartPhase());
+    try testing.expectEqual(file.RestartBranch.undecided, fixture.logic.restart_probe.branch);
+    try testing.expectEqual(@as(?u64, null), fixture.logic.restart_probe.planned_isolate_position);
+    try testing.expectEqual(@as(u64, 1), fixture.logic.restart_probe.retry_backoff_ticks);
+    try testing.expectEqual(@as(u64, 1), fixture.logic.logs[0].counters.rejected_by_timeout);
+
+    const retried = (try fixture.logic.onRestartTick(view, 200)).?;
+    const retry_plan = retried.items[retried.len - 1];
+    const isolate = try isolatePlan(retry_plan);
+    try testing.expectEqual(@as(u8, 0), isolate.host_id);
+    try testing.expectEqual(@as(u128, 2), isolate.lost_host_state_id);
+    try testing.expectEqual(plan.position + 1, retry_plan.position);
+    try testing.expectEqual(file.RestartPhase.isolating, fixture.logic.restartPhase());
+    try testing.expectEqual(file.RestartBranch.undecided, fixture.logic.restart_probe.branch);
+}
+
+test "voteIsolate retains same-terminal duplicate allowance" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    fixture.sets[0].state = 2;
+    try fixture.place(1, .{ .isolate = .{ .host_id = 0, .lost_host_state_id = 2 } }, 1, .none);
+    try fixture.place(2, .{ .isolate = .{ .host_id = 0, .lost_host_state_id = 2 } }, 1, .none);
+    try file.expectVerdict(.confirmed, fixture.logic.voteIsolate(0, 2));
+}
+
+test "duplicate own isolate opens no second chain and raises no second epoch" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    fixture.sets[0].state = 2;
+    const view = makeView(&.{ 0, 1 }, &.{});
+    fixture.logic.beginRestart(0);
+    const seq = (try fixture.logic.onRestartTick(view, 100)).?;
+    try completeOwnRestartPlan(&fixture, &seq, 1);
+    try testing.expectEqual(file.RestartPhase.finalizing, fixture.logic.restartPhase());
+    try testing.expectEqual(@as(u32, 1), state.epochOf(fixture.sets[0].state));
+    try testing.expectEqual(@as(usize, 1), fixture.logic.logs[0].chains.count());
+    const chain = fixture.logic.chainOf(0, 0).?;
+    const members_before = chain.members.items.len;
+
+    // A duplicate own isolate at the same terminal slice passes the apply
+    // fence (slice <= terminal) but must not open another chain or epoch.
+    try fixture.apply(0, .{ .isolate = .{ .host_id = 0, .lost_host_state_id = 2 } }, 2);
+    try testing.expectEqual(@as(u32, 1), state.epochOf(fixture.sets[0].state));
+    try testing.expectEqual(@as(u128, 2), fixture.sets[0].terminal);
+    try testing.expectEqual(@as(usize, 1), fixture.logic.logs[0].chains.count());
+    try testing.expect(fixture.logic.logs[0].chains.get(.{ .lost_host = 0, .epoch = 1 }) == null);
+    try testing.expectEqual(members_before, fixture.logic.chainOf(0, 0).?.members.items.len);
+    try testing.expectEqual(file.RestartPhase.finalizing, fixture.logic.restartPhase());
+}
+
+test "same-terminal duplicate chain authored by another host enters wait branch without own chain" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    fixture.sets[0].state = 2;
+    fixture.logic.beginRestart(0);
+
+    // Competing peer isolation wins the epoch and owns the chain.
+    try fixture.apply(1, .{ .isolate = .{ .host_id = 0, .lost_host_state_id = 2 } }, 1);
+    try testing.expectEqual(file.RestartPhase.awaiting_capture, fixture.logic.restartPhase());
+    try testing.expectEqual(@as(u8, 1), fixture.logic.chainOwnership(0, 0).?.author);
+    fixture.logic.carrier = .{};
+
+    // Same-terminal duplicate on the restarted host's own log is authoritative
+    // through the existing chain: no duplicate own chain is opened or driven.
+    try fixture.apply(0, .{ .isolate = .{ .host_id = 0, .lost_host_state_id = 2 } }, 2);
+    try testing.expectEqual(@as(u32, 1), state.epochOf(fixture.sets[0].state));
+    try testing.expectEqual(@as(u128, 2), fixture.sets[0].terminal);
+    try testing.expectEqual(@as(usize, 0), fixture.logic.logs[0].chains.count());
+    try testing.expectEqual(@as(usize, 1), fixture.logic.logs[1].chains.count());
+    try testing.expect(!fixture.logic.isSelfAuthoredChain(0, 0));
+    try testing.expectEqual(file.RestartPhase.awaiting_capture, fixture.logic.restartPhase());
+    try testing.expectEqual(file.RestartBranch.await_capture_finish, fixture.logic.restart_probe.branch);
+    try testing.expect((try fixture.logic.onChainTick(100)) == null);
+}
+
+test "peer capture_finish before own rejection observation stays operational and never regresses" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.initAsHost(1024, 0);
+    defer fixture.deinit();
+
+    fixture.sets[0].state = 2;
+    try fixture.apply(1, .{ .isolate = .{ .host_id = 0, .lost_host_state_id = 2 } }, 1);
+    fixture.logic.carrier = .{};
+    try testing.expectEqual(@as(u8, 1), fixture.logic.chainOwnership(0, 0).?.author);
+
+    // Starting from the recovered peer isolation, the own rejection has not
+    // been observed yet.
+    fixture.logic.beginRestart(0);
+    try testing.expectEqual(file.RestartPhase.isolating, fixture.logic.restartPhase());
+    try testing.expectEqual(file.RestartBranch.undecided, fixture.logic.restart_probe.branch);
+
+    try fixture.apply(1, .{ .capture_finish = .{
+        .lost_host_id = 0,
+        .host_id = 1,
+        .host_state_id = 1,
+    } }, 3);
+    try testing.expectEqual(file.RestartPhase.operational, fixture.logic.restartPhase());
+    try testing.expect(fixture.logic.restart_probe.finalized);
+    try testing.expectEqual(file.RestartBranch.await_capture_finish, fixture.logic.restart_probe.branch);
+    try testing.expectEqual(@as(u64, 1), fixture.logic.logs[0].status.tail);
+
+    // The late rejection observation cannot regress to awaiting_capture.
+    fixture.logic.restartIsolateFailed();
+    try testing.expectEqual(file.RestartPhase.operational, fixture.logic.restartPhase());
+    fixture.logic.reconcileRestart(0);
+    try testing.expectEqual(file.RestartPhase.operational, fixture.logic.restartPhase());
+    fixture.logic.restartCaptureFinish(0);
+    try testing.expectEqual(file.RestartPhase.operational, fixture.logic.restartPhase());
+    try testing.expectEqual(file.RestartBranch.await_capture_finish, fixture.logic.restart_probe.branch);
+    try testing.expectEqual(@as(u64, 1), fixture.logic.logs[0].status.tail);
+}
+
+test "restored finished own chain finalizes idempotently and emits no duplicate finish event" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.initAsHost(1024, 0);
+    defer fixture.deinit();
+
+    const new_epoch_start = state.atEpochStart(@as(u128, 3), 1);
+    fixture.sets[0].state = new_epoch_start;
+    fixture.sets[0].terminal = 2;
+    const finish_slice = new_epoch_start + 2;
+    const chain = try fixture.logic.logs[0].chains.getOrPut(.{ .lost_host = 0, .epoch = 0 });
+    chain.value_ptr.* = .{
+        .terminal = 2,
+        .position = 1,
+        .last_host = 0,
+        .last_state = finish_slice,
+        .finished = true,
+    };
+    try chain.value_ptr.members.append(testing.allocator, 1);
+    try chain.value_ptr.members.append(testing.allocator, finish_slice);
+
+    var capture = try LifecycleCapture.begin();
+    defer capture.cancel();
+
+    fixture.logic.beginRestart(0);
+    try testing.expectEqual(file.RestartPhase.operational, fixture.logic.restartPhase());
+    try testing.expect(fixture.logic.restart_probe.finalized);
+    try testing.expectEqual(file.RestartBranch.immediate_finalization, fixture.logic.restart_probe.branch);
+    try testing.expectEqual(@as(u32, 1), state.epochOf(fixture.sets[0].state));
+    try testing.expectEqual(@as(u128, 2), fixture.sets[0].terminal);
+    try testing.expectEqual(@as(u64, 1), fixture.logic.logs[0].status.tail);
+    try testing.expectEqual(@as(usize, 2), fixture.logic.chainOf(0, 0).?.members.items.len);
+
+    fixture.logic.restartFinalized();
+    fixture.logic.reconcileRestart(0);
+    fixture.logic.restartCaptureFinish(0);
+    try testing.expectEqual(file.RestartPhase.operational, fixture.logic.restartPhase());
+    try testing.expectEqual(@as(u64, 1), fixture.logic.logs[0].status.tail);
+    try testing.expect((try fixture.logic.onChainTick(100)) == null);
+    try testing.expectEqual(@as(u64, 1), fixture.logic.logs[0].status.tail);
+
+    const text = try capture.finish();
+    defer testing.allocator.free(text);
+    const events = try parseCapturedEvents(text);
+    defer freeCapturedEvents(events);
+    var isolation_finishes: usize = 0;
+    var capture_finishes: usize = 0;
+    for (events) |*event| {
+        const name = event.eventName() orelse continue;
+        if (std.mem.eql(u8, name, "isolation_finish")) isolation_finishes += 1;
+        if (std.mem.eql(u8, name, "isolation_capture_finish")) capture_finishes += 1;
+    }
+    try testing.expectEqual(@as(usize, 0), isolation_finishes);
+    try testing.expectEqual(@as(usize, 0), capture_finishes);
+}
+
+test "restart lifecycle emitter writes exact startup recovery and self isolate branch fields" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const emitter = fixture.logic.lifecycle orelse return error.MissingLifecycleEmitter;
+    var capture = try LifecycleCapture.begin();
+    defer capture.cancel();
+
+    emitter.startupRecovery(1, 12345678901234567890, 7, true, .isolating);
+    emitter.selfIsolateBranch(
+        1,
+        7,
+        12345678901234567891,
+        .{ .point_host = 2, .point_slice = 340282366920938463463374607431768211455 },
+        .immediate_finalization,
+    );
+    emitter.selfIsolateCompleted(1, 7);
+
+    const text = try capture.finish();
+    defer testing.allocator.free(text);
+    const events = try parseCapturedEvents(text);
+    defer freeCapturedEvents(events);
+    try testing.expectEqual(@as(usize, 3), events.len);
+
+    // startup_recovery: every required field, JSON boolean durable flag.
+    try testing.expectEqualStrings("startup_recovery", events[0].eventName() orelse return error.MissingEvent);
+    try testing.expectEqualStrings("startup_recovery", events[0].text("message") orelse return error.MissingMessage);
+    try testing.expectEqual(@as(u64, 0), events[0].number("ring_idx") orelse return error.MissingRingIdx);
+    try testing.expectEqual(@as(u64, 0), events[0].number("index_idx") orelse return error.MissingIndexIdx);
+    try testing.expectEqual(@as(u64, 1), events[0].number("host_id") orelse return error.MissingHostId);
+    try testing.expectEqualStrings("12345678901234567890", events[0].text("state") orelse return error.MissingState);
+    try testing.expectEqual(@as(u64, 7), events[0].number("epoch") orelse return error.MissingEpoch);
+    try testing.expect(events[0].field("durable_prior_state").?.bool);
+    try testing.expectEqualStrings("isolating", events[0].text("restart_phase") orelse return error.MissingPhase);
+
+    // Branch selection: message restart_self_isolate, event self_isolate.
+    try testing.expectEqualStrings("self_isolate", events[1].eventName() orelse return error.MissingEvent);
+    try testing.expectEqualStrings("restart_self_isolate", events[1].text("message") orelse return error.MissingMessage);
+    try testing.expectEqual(@as(u64, 0), events[1].number("ring_idx") orelse return error.MissingRingIdx);
+    try testing.expectEqual(@as(u64, 0), events[1].number("index_idx") orelse return error.MissingIndexIdx);
+    try testing.expectEqual(@as(u64, 1), events[1].number("lost_host_id") orelse return error.MissingLostHost);
+    try testing.expectEqual(@as(u64, 7), events[1].number("epoch") orelse return error.MissingEpoch);
+    try testing.expectEqualStrings("12345678901234567891", events[1].text("cutoff") orelse return error.MissingCutoff);
+    try testing.expectEqual(@as(u64, 2), events[1].number("point_host") orelse return error.MissingPointHost);
+    try testing.expectEqualStrings(
+        "340282366920938463463374607431768211455",
+        events[1].text("point_slice") orelse return error.MissingPointSlice,
+    );
+    try testing.expectEqualStrings("immediate_finalization", events[1].text("branch") orelse return error.MissingBranch);
+
+    // Completion follow-up: same event, outcome applied, operational phase.
+    try testing.expectEqualStrings("self_isolate", events[2].eventName() orelse return error.MissingEvent);
+    try testing.expectEqualStrings("restart_self_isolate", events[2].text("message") orelse return error.MissingMessage);
+    try testing.expectEqual(@as(u64, 1), events[2].number("lost_host_id") orelse return error.MissingLostHost);
+    try testing.expectEqual(@as(u64, 7), events[2].number("epoch") orelse return error.MissingEpoch);
+    try testing.expectEqualStrings("applied", events[2].text("outcome") orelse return error.MissingOutcome);
+    try testing.expectEqualStrings("operational", events[2].text("restart_phase") orelse return error.MissingPhase);
+}
+
+test "own restart emits immediate_finalization branch event once and completion follow-up" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try file.seedSessions(&fixture, 0, 1);
+    const terminal = fixture.sets[0].state;
+    fixture.logic.beginRestart(0);
+    const view = makeView(&.{ 0, 1 }, &.{});
+
+    var capture = try LifecycleCapture.begin();
+    defer capture.cancel();
+
+    const isolate_seq = (try fixture.logic.onRestartTick(view, 1_000)).?;
+    const isolate_plan = isolate_seq.items[isolate_seq.len - 1];
+    const isolate = try isolatePlan(isolate_plan);
+    try testing.expectEqual(terminal, isolate.lost_host_state_id);
+    try completeOwnRestartPlan(&fixture, &isolate_seq, 1);
+
+    try testing.expectEqual(file.RestartPhase.finalizing, fixture.logic.restartPhase());
+    try testing.expectEqual(file.RestartBranch.immediate_finalization, fixture.logic.restart_probe.branch);
+
+    const capture_seq = (try fixture.logic.onChainTick(2_000_000_000)).?;
+    try completeOwnRestartPlan(&fixture, &capture_seq, 1);
+    const finish_seq = (try fixture.logic.onChainTick(2_000_000_500)).?;
+    try completeOwnRestartPlan(&fixture, &finish_seq, 1);
+    try testing.expectEqual(file.RestartPhase.operational, fixture.logic.restartPhase());
+
+    const text = try capture.finish();
+    defer testing.allocator.free(text);
+    const events = try parseCapturedEvents(text);
+    defer freeCapturedEvents(events);
+
+    var branches: usize = 0;
+    var completions: usize = 0;
+    for (events) |*event| {
+        const name = event.eventName() orelse continue;
+        if (!std.mem.eql(u8, name, "self_isolate")) continue;
+        if (event.field("branch") != null) {
+            branches += 1;
+            try testing.expectEqualStrings("restart_self_isolate", event.text("message") orelse return error.MissingMessage);
+            try testing.expectEqual(@as(u64, 0), event.number("lost_host_id") orelse return error.MissingLostHost);
+            try testing.expectEqual(@as(u64, 1), event.number("epoch") orelse return error.MissingEpoch);
+            const cutoff_buf = try std.fmt.allocPrint(testing.allocator, "{d}", .{terminal});
+            defer testing.allocator.free(cutoff_buf);
+            try testing.expectEqualStrings(cutoff_buf, event.text("cutoff") orelse return error.MissingCutoff);
+            try testing.expectEqual(@as(u64, 0), event.number("point_host") orelse return error.MissingPointHost);
+            const slice_buf = try std.fmt.allocPrint(testing.allocator, "{d}", .{isolate_plan.slice});
+            defer testing.allocator.free(slice_buf);
+            try testing.expectEqualStrings(slice_buf, event.text("point_slice") orelse return error.MissingPointSlice);
+            try testing.expectEqualStrings("immediate_finalization", event.text("branch") orelse return error.MissingBranch);
+        } else if (event.field("outcome") != null) {
+            completions += 1;
+            try testing.expectEqualStrings("applied", event.text("outcome") orelse return error.MissingOutcome);
+            try testing.expectEqualStrings("operational", event.text("restart_phase") orelse return error.MissingPhase);
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), branches);
+    try testing.expectEqual(@as(usize, 1), completions);
+}
+
+test "peer isolation emits await_capture_finish branch event once and completion follow-up" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    fixture.sets[0].state = 2;
+    fixture.logic.beginRestart(0);
+
+    var capture = try LifecycleCapture.begin();
+    defer capture.cancel();
+
+    try fixture.apply(1, .{ .isolate = .{ .host_id = 0, .lost_host_state_id = 2 } }, 1);
+    try testing.expectEqual(file.RestartPhase.awaiting_capture, fixture.logic.restartPhase());
+    try testing.expectEqual(file.RestartBranch.await_capture_finish, fixture.logic.restart_probe.branch);
+    fixture.logic.carrier = .{};
+
+    try fixture.apply(1, .{ .capture_finish = .{
+        .lost_host_id = 0,
+        .host_id = 1,
+        .host_state_id = 1,
+    } }, 3);
+    try testing.expectEqual(file.RestartPhase.operational, fixture.logic.restartPhase());
+    try testing.expect(fixture.logic.restart_probe.finalized);
+
+    // Later reconciliations never emit a second branch or completion record.
+    fixture.logic.reconcileRestart(0);
+    fixture.logic.restartFinalized();
+    fixture.logic.restartCaptureFinish(0);
+
+    const text = try capture.finish();
+    defer testing.allocator.free(text);
+    const events = try parseCapturedEvents(text);
+    defer freeCapturedEvents(events);
+
+    var branches: usize = 0;
+    var completions: usize = 0;
+    for (events) |*event| {
+        const name = event.eventName() orelse continue;
+        if (!std.mem.eql(u8, name, "self_isolate")) continue;
+        if (event.field("branch") != null) {
+            branches += 1;
+            try testing.expectEqualStrings("restart_self_isolate", event.text("message") orelse return error.MissingMessage);
+            try testing.expectEqual(@as(u64, 0), event.number("lost_host_id") orelse return error.MissingLostHost);
+            try testing.expectEqual(@as(u64, 1), event.number("epoch") orelse return error.MissingEpoch);
+            try testing.expectEqualStrings("2", event.text("cutoff") orelse return error.MissingCutoff);
+            try testing.expectEqual(@as(u64, 1), event.number("point_host") orelse return error.MissingPointHost);
+            try testing.expectEqualStrings("1", event.text("point_slice") orelse return error.MissingPointSlice);
+            try testing.expectEqualStrings("await_capture_finish", event.text("branch") orelse return error.MissingBranch);
+        } else if (event.field("outcome") != null) {
+            completions += 1;
+            try testing.expectEqualStrings("applied", event.text("outcome") orelse return error.MissingOutcome);
+            try testing.expectEqualStrings("operational", event.text("restart_phase") orelse return error.MissingPhase);
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), branches);
+    try testing.expectEqual(@as(usize, 1), completions);
+}
+
+// ============================================================================
+// Phase 5: wait-for-capture replicated application and replication boundary
+// ============================================================================
+
+/// Seeds host `host`'s old epoch with three created sessions, one closed
+/// session, and one session already queued for replay: active session 3,
+/// queued session 2 with its absolute retry time, closed session 1, terminal
+/// state 5. Shared by the wait-branch replicated apply fixtures.
+fn seedWaitOldEpoch(fixture: *file.ClusterFixture, host: u8) !u128 {
+    const st = &fixture.sets[host];
+    st.state = 1;
+    _ = try fixture.ctrl.applyIndexOp(st, .{ .create = .{ .compensator = "marker", .payload = "a" } });
+    st.state = 2;
+    _ = try fixture.ctrl.applyIndexOp(st, .{ .create = .{ .compensator = "marker", .payload = "b" } });
+    st.state = 3;
+    _ = try fixture.ctrl.applyIndexOp(st, .{ .create = .{ .compensator = "marker", .payload = "c" } });
+    st.state = 4;
+    _ = try fixture.ctrl.applyIndexOp(st, .{ .close = .{ .session_id = 1 } });
+    st.state = 5;
+    _ = try fixture.ctrl.applyIndexOp(st, .{ .repeat = .{
+        .session_id = 2,
+        .retry_time = 0x33,
+        .attempted = false,
+    } });
+    return 5;
+}
+
+test "replicated peer isolate capture compensate and finish end awaiting capture and open readiness" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.initAsHost(1024, 0);
+    defer fixture.deinit();
+
+    const terminal = try seedWaitOldEpoch(&fixture, 0);
+    try testing.expectEqual(@as(usize, 1), fixture.sets[0].order.len());
+    try testing.expectEqual(@as(usize, 1), fixture.sets[0].replay_queue.count());
+    try testing.expect(fixture.sets[0].sessions.get(1) == null);
+
+    fixture.logic.beginRestart(0);
+    try fixture.apply(1, .{ .isolate = .{ .host_id = 0, .lost_host_state_id = terminal } }, 1);
+    fixture.logic.carrier = .{};
+    try testing.expectEqual(file.RestartPhase.awaiting_capture, fixture.logic.restartPhase());
+    try testing.expectEqual(file.RestartBranch.await_capture_finish, fixture.logic.restart_probe.branch);
+    try testing.expectEqual(@as(u8, 1), fixture.logic.chainOwnership(0, 0).?.author);
+    try testing.expect(!fixture.logic.isSelfAuthoredChain(0, 0));
+
+    // A peer capture moves only the active old-epoch session's order entry
+    // into the survivor's queue; the queued session stays where it was.
+    try fixture.apply(1, .{ .capture = .{
+        .lost_host_id = 0,
+        .host_id = 1,
+        .host_state_id = 1,
+        .n = 1,
+        .retry_time = 0x44,
+    } }, 3);
+    try testing.expectEqual(@as(usize, 0), fixture.sets[0].order.len());
+    try testing.expectEqual(@as(usize, 0), fixture.sets[0].sessions.count());
+    try testing.expectEqual(@as(usize, 1), fixture.sets[0].replay_queue.count());
+    try testing.expectEqual(@as(usize, 1), fixture.sets[1].replay_queue.count());
+    try testing.expectEqual(file.RestartPhase.awaiting_capture, fixture.logic.restartPhase());
+
+    const queued_blob = try testing.allocator.dupe(u8, (try fixture.sets[0].replay_queue.peek()).?);
+    defer testing.allocator.free(queued_blob);
+
+    // Peer capture_compensate moves the remaining queued blob byte-for-byte.
+    try fixture.apply(1, .{ .capture_compensate = .{
+        .lost_host_id = 0,
+        .host_id = 1,
+        .host_state_id = 3,
+        .n = 1,
+    } }, 5);
+    try testing.expectEqual(@as(usize, 0), fixture.sets[0].replay_queue.count());
+    try testing.expectEqual(@as(usize, 2), fixture.sets[1].replay_queue.count());
+    const handles = try fixture.sets[1].replay_queue.snapshotHandles();
+    defer testing.allocator.free(handles);
+    var moved_verbatim = false;
+    for (handles) |blob| {
+        if (std.mem.eql(u8, blob, queued_blob)) moved_verbatim = true;
+    }
+    try testing.expect(moved_verbatim);
+
+    // The peer finish ends the wait through restartCaptureFinish: operational,
+    // own log reset for the new epoch, no old-epoch delivery state left on the
+    // restarted host and only the one peer chain in existence.
+    try fixture.apply(1, .{ .capture_finish = .{
+        .lost_host_id = 0,
+        .host_id = 1,
+        .host_state_id = 5,
+    } }, 7);
+    try testing.expectEqual(file.RestartPhase.operational, fixture.logic.restartPhase());
+    try testing.expect(fixture.logic.restart_probe.finalized);
+    try testing.expect(fixture.logic.chainOf(0, 0).?.finished);
+    try testing.expectEqual(@as(u64, 1), fixture.logic.logs[0].status.tail);
+    try testing.expectEqual(@as(u64, 0), fixture.logic.logs[0].applied_head);
+    try testing.expectEqual(@as(u32, 1), state.epochOf(fixture.sets[0].state));
+    try testing.expectEqual(terminal, fixture.sets[0].terminal);
+    try testing.expectEqual(@as(usize, 0), fixture.sets[0].order.len());
+    try testing.expectEqual(@as(usize, 0), fixture.sets[0].replay_queue.count());
+    try testing.expectEqual(@as(usize, 0), fixture.sets[0].sessions.count());
+    try testing.expectEqual(@as(usize, 2), fixture.sets[1].replay_queue.count());
+    try testing.expectEqual(@as(usize, 1), fixture.logic.logs[1].chains.count());
+    try testing.expectEqual(@as(usize, 0), fixture.logic.logs[0].chains.count());
+
+    // Already captured/queued/closed old-epoch sessions are not delivered
+    // again: operational reconciliations and chain planning author nothing.
+    fixture.logic.reconcileRestart(0);
+    fixture.logic.restartFinalized();
+    fixture.logic.restartCaptureFinish(0);
+    try testing.expect((try fixture.logic.onChainTick(100)) == null);
+    try testing.expect((try fixture.logic.onRestartTick(makeView(&.{ 0, 1 }, &.{}), 200)) == null);
+    try testing.expectEqual(@as(u64, 1), fixture.logic.logs[0].status.tail);
+    try testing.expectEqual(@as(usize, 2), fixture.sets[1].replay_queue.count());
+}
+
+test "late own rejection decisions after peer capture_finish never regress operational" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.initAsHost(1024, 0);
+    defer fixture.deinit();
+
+    fixture.sets[0].state = 5;
+    fixture.logic.beginRestart(0);
+    const view = makeView(&.{ 0, 1 }, &.{});
+    const own_seq = (try fixture.logic.onRestartTick(view, 1_000)).?;
+    const own_plan = own_seq.items[own_seq.len - 1];
+    const own_isolate = try isolatePlan(own_plan);
+    try testing.expectEqual(@as(u8, 0), own_isolate.host_id);
+    try testing.expectEqual(@as(u128, 5), own_isolate.lost_host_state_id);
+    fixture.logic.commitMutation(own_seq.slice(), 1, 0);
+    try testing.expectEqual(state.OpStatus.none, fixture.logic.logs[0].statusAt(own_plan.position).status);
+
+    // The peer isolation and its capture_finish apply while this host is still
+    // waiting for its own isolate's verdict; the finish moves it operational.
+    try fixture.apply(1, .{ .isolate = .{ .host_id = 0, .lost_host_state_id = 5 } }, 1);
+    fixture.logic.carrier = .{};
+    try testing.expectEqual(file.RestartPhase.awaiting_capture, fixture.logic.restartPhase());
+    try fixture.apply(1, .{ .capture_finish = .{
+        .lost_host_id = 0,
+        .host_id = 1,
+        .host_state_id = 1,
+    } }, 3);
+    try testing.expectEqual(file.RestartPhase.operational, fixture.logic.restartPhase());
+    try testing.expect(fixture.logic.restart_probe.finalized);
+    try testing.expectEqual(file.RestartBranch.await_capture_finish, fixture.logic.restart_probe.branch);
+    try testing.expectEqual(@as(u64, 1), fixture.logic.logs[0].status.tail);
+
+    // The late rejection reaches both decision-routing paths with the planned
+    // full slice; neither transitions the operational host back into waiting.
+    fixture.logic.onDecision(0, 1, .{
+        .state_id = own_plan.slice,
+        .decision = .rejected_you_are_late,
+    });
+    try testing.expectEqual(file.RestartPhase.operational, fixture.logic.restartPhase());
+    const rejected_bits = [_]u8{0};
+    fixture.logic.onEnvelope(0, .{
+        .start_state_idx = own_plan.slice,
+        .no_of_decisions = 1,
+        .decisions = &rejected_bits,
+    });
+    try testing.expectEqual(file.RestartPhase.operational, fixture.logic.restartPhase());
+    fixture.logic.restartIsolateFailed();
+    fixture.logic.reconcileRestart(0);
+    fixture.logic.restartCaptureFinish(0);
+    try testing.expectEqual(file.RestartPhase.operational, fixture.logic.restartPhase());
+    try testing.expectEqual(file.RestartBranch.await_capture_finish, fixture.logic.restart_probe.branch);
+    try testing.expectEqual(@as(u64, 1), fixture.logic.logs[0].status.tail);
+}
+
+test "restart after peer isolation mid-chain waits and finalizes without duplicate own chain" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.initAsHost(1024, 0);
+    defer fixture.deinit();
+
+    const terminal = try seedWaitOldEpoch(&fixture, 0);
+    try fixture.apply(1, .{ .isolate = .{ .host_id = 0, .lost_host_state_id = terminal } }, 1);
+    fixture.logic.carrier = .{};
+    try fixture.apply(1, .{ .capture = .{
+        .lost_host_id = 0,
+        .host_id = 1,
+        .host_state_id = 1,
+        .n = 1,
+        .retry_time = 0x44,
+    } }, 3);
+    try testing.expect(fixture.logic.chainOwnership(0, 0) != null);
+    try testing.expect(!fixture.logic.chainOf(0, 0).?.finished);
+    try testing.expectEqual(@as(u32, 1), state.epochOf(fixture.sets[0].state));
+    try testing.expectEqual(@as(usize, 1), fixture.sets[0].replay_queue.count());
+
+    // Startup sees the recovered peer isolation and unfinished chain: it
+    // enters the wait branch and authors no own isolate or second chain.
+    fixture.logic.beginRestart(0);
+    fixture.logic.reconcileRestart(0);
+    try testing.expectEqual(file.RestartPhase.awaiting_capture, fixture.logic.restartPhase());
+    try testing.expectEqual(file.RestartBranch.await_capture_finish, fixture.logic.restart_probe.branch);
+    try testing.expectEqual(@as(u64, 1), fixture.logic.logs[0].status.tail);
+    try testing.expectEqual(@as(usize, 0), fixture.logic.logs[0].chains.count());
+    try testing.expectEqual(@as(usize, 1), fixture.logic.logs[1].chains.count());
+    const view = makeView(&.{ 0, 1 }, &.{});
+    try testing.expect((try fixture.logic.onRestartTick(view, 1_000)) == null);
+    try testing.expectEqual(@as(u64, 1), fixture.logic.logs[0].status.tail);
+
+    // The peer chain resumes from the captured point through compensate and
+    // finish; finish finalizes the restarted host without a duplicate isolate.
+    try fixture.apply(1, .{ .capture_compensate = .{
+        .lost_host_id = 0,
+        .host_id = 1,
+        .host_state_id = 3,
+        .n = 1,
+    } }, 5);
+    try fixture.apply(1, .{ .capture_finish = .{
+        .lost_host_id = 0,
+        .host_id = 1,
+        .host_state_id = 5,
+    } }, 7);
+    try testing.expectEqual(file.RestartPhase.operational, fixture.logic.restartPhase());
+    try testing.expect(fixture.logic.restart_probe.finalized);
+    try testing.expect(fixture.logic.chainOf(0, 0).?.finished);
+    try testing.expectEqual(@as(u64, 1), fixture.logic.logs[0].status.tail);
+    try testing.expectEqual(@as(usize, 0), fixture.logic.logs[0].chains.count());
+    try testing.expectEqual(@as(usize, 1), fixture.logic.logs[1].chains.count());
+    try testing.expectEqual(@as(usize, 2), fixture.sets[1].replay_queue.count());
+    try testing.expectEqual(@as(usize, 0), fixture.sets[0].order.len());
+    try testing.expectEqual(@as(usize, 0), fixture.sets[0].replay_queue.count());
+}
+
+test "restart after finished peer chain finalizes directly without redelivering sessions" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.initAsHost(1024, 0);
+    defer fixture.deinit();
+
+    const terminal = try seedWaitOldEpoch(&fixture, 0);
+    try fixture.apply(1, .{ .isolate = .{ .host_id = 0, .lost_host_state_id = terminal } }, 1);
+    fixture.logic.carrier = .{};
+    try fixture.apply(1, .{ .capture = .{
+        .lost_host_id = 0,
+        .host_id = 1,
+        .host_state_id = 1,
+        .n = 1,
+        .retry_time = 0x44,
+    } }, 3);
+    try fixture.apply(1, .{ .capture_compensate = .{
+        .lost_host_id = 0,
+        .host_id = 1,
+        .host_state_id = 3,
+        .n = 1,
+    } }, 5);
+    try fixture.apply(1, .{ .capture_finish = .{
+        .lost_host_id = 0,
+        .host_id = 1,
+        .host_state_id = 5,
+    } }, 7);
+    try testing.expect(fixture.logic.chainOf(0, 0).?.finished);
+    try testing.expectEqual(@as(usize, 2), fixture.sets[1].replay_queue.count());
+
+    fixture.logic.beginRestart(0);
+    fixture.logic.reconcileRestart(0);
+    try testing.expectEqual(file.RestartPhase.operational, fixture.logic.restartPhase());
+    try testing.expect(fixture.logic.restart_probe.finalized);
+    try testing.expectEqual(file.RestartBranch.await_capture_finish, fixture.logic.restart_probe.branch);
+    try testing.expectEqual(@as(u64, 1), fixture.logic.logs[0].status.tail);
+    try testing.expectEqual(@as(usize, 0), fixture.logic.logs[0].chains.count());
+    try testing.expectEqual(@as(usize, 1), fixture.logic.logs[1].chains.count());
+    try testing.expectEqual(@as(usize, 2), fixture.sets[1].replay_queue.count());
+    try testing.expectEqual(@as(usize, 0), fixture.sets[0].replay_queue.count());
+    try testing.expectEqual(@as(usize, 0), fixture.sets[0].order.len());
+
+    // Direct finalization performs no redelivery pass: no chain plan, no
+    // restart isolate and no session compensation record is authored.
+    try testing.expect((try fixture.logic.onChainTick(100)) == null);
+    try testing.expect((try fixture.logic.onRestartTick(makeView(&.{ 0, 1 }, &.{}), 200)) == null);
+    fixture.logic.reconcileRestart(0);
+    fixture.logic.restartFinalized();
+    fixture.logic.restartCaptureFinish(0);
+    try testing.expectEqual(@as(u64, 1), fixture.logic.logs[0].status.tail);
+    try testing.expectEqual(@as(usize, 2), fixture.sets[1].replay_queue.count());
+}
+
+test "duplicate same-terminal peer isolation and duplicate own isolate are idempotent" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.initAsHost(1024, 0);
+    defer fixture.deinit();
+
+    const terminal: u128 = 5;
+    fixture.sets[0].state = terminal;
+    fixture.logic.beginRestart(0);
+    try fixture.apply(1, .{ .isolate = .{ .host_id = 0, .lost_host_state_id = terminal } }, 1);
+    fixture.logic.carrier = .{};
+    try testing.expectEqual(file.RestartPhase.awaiting_capture, fixture.logic.restartPhase());
+    const chain_before = fixture.logic.chainOf(0, 0).?;
+    const members_before = chain_before.members.items.len;
+
+    // Another same-terminal isolation on the same author log and on another
+    // host's log applies idempotently: no second epoch, terminal or chain.
+    try fixture.apply(1, .{ .isolate = .{ .host_id = 0, .lost_host_state_id = terminal } }, 3);
+    try fixture.apply(2, .{ .isolate = .{ .host_id = 0, .lost_host_state_id = terminal } }, 1);
+    try testing.expectEqual(@as(u32, 1), state.epochOf(fixture.sets[0].state));
+    try testing.expectEqual(terminal, fixture.sets[0].terminal);
+    try testing.expectEqual(@as(usize, 1), fixture.logic.logs[1].chains.count());
+    try testing.expectEqual(@as(usize, 0), fixture.logic.logs[2].chains.count());
+    try testing.expectEqual(members_before, fixture.logic.chainOf(0, 0).?.members.items.len);
+    try testing.expectEqual(file.RestartPhase.awaiting_capture, fixture.logic.restartPhase());
+
+    // Finish the peer chain, then apply a duplicate own isolate record: the
+    // operational host keeps one epoch, one finished chain and no own chain.
+    try fixture.apply(1, .{ .capture_finish = .{
+        .lost_host_id = 0,
+        .host_id = 1,
+        .host_state_id = 1,
+    } }, 5);
+    try testing.expectEqual(file.RestartPhase.operational, fixture.logic.restartPhase());
+    try fixture.apply(0, .{ .isolate = .{ .host_id = 0, .lost_host_state_id = terminal } }, 1);
+    try testing.expectEqual(@as(u32, 1), state.epochOf(fixture.sets[0].state));
+    try testing.expectEqual(terminal, fixture.sets[0].terminal);
+    try testing.expectEqual(@as(usize, 0), fixture.logic.logs[0].chains.count());
+    try testing.expectEqual(@as(usize, 1), fixture.logic.logs[1].chains.count());
+    try testing.expect(fixture.logic.chainOf(0, 0).?.finished);
+    try testing.expectEqual(file.RestartPhase.operational, fixture.logic.restartPhase());
+}
+
+test "survivor chain for another lost host still drives bytes and lifecycle after own wait restart operational" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.initAsHost(1024, 0);
+    defer fixture.deinit();
+
+    // Own restart resolves through the wait branch to .operational.
+    fixture.sets[0].state = 1;
+    fixture.logic.beginRestart(0);
+    try fixture.apply(1, .{ .isolate = .{ .host_id = 0, .lost_host_state_id = 1 } }, 1);
+    fixture.logic.carrier = .{};
+    try testing.expectEqual(file.RestartPhase.awaiting_capture, fixture.logic.restartPhase());
+    try fixture.apply(1, .{ .capture_finish = .{
+        .lost_host_id = 0,
+        .host_id = 1,
+        .host_state_id = 1,
+    } }, 3);
+    try testing.expectEqual(file.RestartPhase.operational, fixture.logic.restartPhase());
+    try testing.expectEqual(@as(u64, 1), fixture.logic.logs[0].status.tail);
+    fixture.logic.carrier = .{};
+
+    // Another lost host (host 2) has an active session and a pre-existing queued
+    // blob. Its survivor chain is authored on this host's own log after the
+    // restarted host reached .operational.
+    const terminal = try seedWaitOldEpoch(&fixture, 2);
+    try testing.expectEqual(@as(usize, 1), fixture.sets[2].order.len());
+    try testing.expectEqual(@as(usize, 1), fixture.sets[2].replay_queue.count());
+    const queued_blob = try testing.allocator.dupe(u8, (try fixture.sets[2].replay_queue.peek()).?);
+    defer testing.allocator.free(queued_blob);
+
+    var capture = try LifecycleCapture.begin();
+    defer capture.cancel();
+
+    try fixture.apply(0, .{ .isolate = .{ .host_id = 2, .lost_host_state_id = terminal } }, 1);
+    try testing.expect(fixture.logic.chainOf(2, 0) != null);
+    try testing.expect(!fixture.logic.isSelfAuthoredChain(2, 0));
+    fixture.logic.carrier = .{};
+
+    const capture_seq = (try fixture.logic.onChainTick(100)).?;
+    try applyChainPlanStepped(&fixture, &capture_seq);
+    try testing.expectEqual(@as(usize, 0), fixture.sets[2].order.len());
+    try testing.expectEqual(@as(usize, 1), fixture.sets[0].replay_queue.count());
+
+    const compensate_seq = (try fixture.logic.onChainTick(200)).?;
+    try applyChainPlanStepped(&fixture, &compensate_seq);
+    try testing.expectEqual(@as(usize, 0), fixture.sets[2].replay_queue.count());
+    try testing.expectEqual(@as(usize, 2), fixture.sets[0].replay_queue.count());
+    const handles = try fixture.sets[0].replay_queue.snapshotHandles();
+    defer testing.allocator.free(handles);
+    var moved_verbatim = false;
+    for (handles) |blob| {
+        if (std.mem.eql(u8, blob, queued_blob)) moved_verbatim = true;
+    }
+    try testing.expect(moved_verbatim);
+
+    const finish_seq = (try fixture.logic.onChainTick(300)).?;
+    try applyChainPlanStepped(&fixture, &finish_seq);
+    try testing.expect(fixture.logic.chainOf(2, 0).?.finished);
+    try testing.expectEqual(file.RestartPhase.operational, fixture.logic.restartPhase());
+
+    const text = try capture.finish();
+    defer testing.allocator.free(text);
+    const events = try parseCapturedEvents(text);
+    defer freeCapturedEvents(events);
+    var capture_steps: usize = 0;
+    var compensate_steps: usize = 0;
+    var capture_finish_commits: usize = 0;
+    var capture_finish_applies: usize = 0;
+    var isolation_finishes: usize = 0;
+    for (events) |*event| {
+        const name = event.eventName() orelse continue;
+        if (std.mem.eql(u8, name, "isolation_capture_step")) {
+            const kind = event.text("kind") orelse return error.MissingKind;
+            if (std.mem.eql(u8, kind, "capture")) capture_steps += 1;
+            if (std.mem.eql(u8, kind, "capture_compensate")) compensate_steps += 1;
+        } else if (std.mem.eql(u8, name, "isolation_capture_finish")) {
+            const phase = event.text("phase") orelse return error.MissingPhase;
+            if (std.mem.eql(u8, phase, "apply")) {
+                try expectCommonLifecycle(event, "isolation_capture_finish", 2, 0, "apply", "applied");
+                capture_finish_applies += 1;
+            } else if (std.mem.eql(u8, phase, "commit")) {
+                try expectCommonLifecycle(event, "isolation_capture_finish", 2, 0, "commit", "applied");
+                capture_finish_commits += 1;
+            } else return error.UnexpectedPhase;
+        } else if (std.mem.eql(u8, name, "isolation_finish")) {
+            try expectCommonLifecycle(event, "isolation_finish", 2, 0, "apply", "applied");
+            isolation_finishes += 1;
+        }
+    }
+    try testing.expect(capture_steps > 0);
+    try testing.expect(compensate_steps > 0);
+    try testing.expectEqual(@as(usize, 1), capture_finish_commits);
+    // An authored chain command already emitted its commit record on this
+    // log; applying it does not emit a duplicate apply event.
+    try testing.expectEqual(@as(usize, 0), capture_finish_applies);
+    try testing.expectEqual(@as(usize, 1), isolation_finishes);
+}
+
+// ============================================================================
+// Phase 6: production hardening regressions
+// ============================================================================
+
+test "phase 6 self-isolation candidate on own log is voteable while later records still reject" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    fixture.sets[0].state = 1;
+    try fixture.place(0, .{ .isolate = .{ .host_id = 0, .lost_host_state_id = 1 } }, 2, .none);
+    try file.expectVerdict(.confirmed, fixture.logic.voteIsolate(0, 1));
+
+    // Any other pending record of the isolated host above the cutoff still
+    // blocks the isolation.
+    try fixture.place(0, .nop, 3, .none);
+    try file.expectVerdict(.rejected_you_are_late, fixture.logic.voteIsolate(0, 1));
+}
+
+test "phase 6 self-authored isolate applies on own log when cutoff includes trailing nops" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    fixture.sets[0].state = 1;
+    try fixture.place(0, .{ .isolate = .{ .host_id = 0, .lost_host_state_id = 3 } }, 4, .committed);
+    try fixture.place(0, .nop, 5, .committed);
+    try fixture.logic.applyBatch(0);
+
+    try testing.expectEqual(@as(u32, 1), state.epochOf(fixture.sets[0].state));
+    try testing.expectEqual(@as(u128, 3), fixture.sets[0].terminal);
+    const ownership = fixture.logic.chainOwnership(0, 0) orelse return error.MissingOwnChain;
+    try testing.expect(ownership.isSelfAuthored());
+    try testing.expectEqual(@as(u128, 4), ownership.chain.last_state);
+}
+
+test "phase 6 mirrored self-authored finish resets the replica log once" {
+    var peer: file.ClusterFixture = undefined;
+    try peer.initAsHost(1024, 1);
+    defer peer.deinit();
+
+    peer.sets[0].state = 2;
+    try peer.apply(0, .{ .isolate = .{ .host_id = 0, .lost_host_state_id = 2 } }, 1);
+    peer.logic.carrier = .{};
+    try testing.expect(peer.logic.isSelfAuthoredChain(0, 0));
+    try testing.expectEqual(@as(?u8, 0), peer.logic.chainOwnership(0, 0).?.author);
+    try testing.expectEqual(@as(usize, 1), peer.logic.logs[0].chains.count());
+
+    const finish_slice = state.atEpochStart(@as(u128, 1), 1) + 7;
+    try peer.apply(0, .{ .capture_finish = .{
+        .lost_host_id = 0,
+        .host_id = 0,
+        .host_state_id = 1,
+    } }, finish_slice);
+    peer.logic.carrier = .{};
+
+    try testing.expect(peer.logic.chainOf(0, 0).?.finished);
+    try testing.expectEqual(@as(usize, 1), peer.logic.logs[0].chains.count());
+    try testing.expectEqual(@as(u64, 1), peer.logic.logs[0].status.tail);
+    try testing.expectEqual(@as(u64, 0), peer.logic.logs[0].applied_head);
+    try testing.expectEqual(@as(u32, 1), state.epochOf(peer.sets[0].state));
+    try testing.expectEqual(@as(u128, 2), peer.sets[0].terminal);
 }

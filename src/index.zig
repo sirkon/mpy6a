@@ -66,6 +66,10 @@ pub const Frame = struct {
     links_closed: bool = false,
     /// The snapshot procedure's policy state.
     snap: snapshot.State = .{},
+    /// Set once the startup entry condition armed the per-index restart state
+    /// machine from durable prior state. Runtime-only; the wheel's restart
+    /// step runs only for an armed index thread.
+    restart_armed: bool = false,
 
     pub fn host(self: *Frame) snapshot.Host {
         return .{
@@ -175,29 +179,6 @@ pub fn run(ctrl: *resources.Controller, role: resources.Role, logger: *resources
     // complete and the recovery scan has resumed them.
     logic.beginRecovery();
 
-    // The cold per-pair startup sequence (§7.1): adoption rule, registry,
-    // snapshot, writer, bring-tail and replay. It runs before the service loop
-    // and before any open of a pair; a failed pair is a startup fatality. The
-    // snapshot's consensus sections land in this thread's log replicas.
-    for (0..ctrl.cfg.wal.hosts()) |host| {
-        snapshot.recoverPairInto(
-            ctrl,
-            ring,
-            log,
-            role.index.inbox_idx,
-            @intCast(host),
-            &data_sets[host],
-            consensus.logs,
-        ) catch |err| {
-            log.err("index recovery failed", .{
-                .ring_idx = role.index.ring_idx,
-                .host_idx = host,
-                .err = @errorName(err),
-            });
-            std.process.exit(1);
-        };
-    }
-
     const own_state = &data_sets[ctrl.cfg.host_index];
 
     var frame = Frame{
@@ -210,6 +191,40 @@ pub fn run(ctrl: *resources.Controller, role: resources.Role, logger: *resources
         .logs = consensus.logs,
         .logic = &logic,
     };
+
+    // The cold per-pair startup sequence (§7.1): adoption rule, registry,
+    // snapshot, writer, bring-tail and replay. It runs before the service loop
+    // and before any open of a pair; a failed pair is a startup fatality. The
+    // snapshot's consensus sections land in this thread's log replicas, and
+    // the aggregated outcome records durable prior state without persisting it.
+    var recovery_outcome: snapshot.RecoveryOutcome = .{};
+    for (0..ctrl.cfg.wal.hosts()) |host| {
+        snapshot.recoverPairIntoWithOutcome(
+            ctrl,
+            ring,
+            log,
+            role.index.inbox_idx,
+            @intCast(host),
+            &data_sets[host],
+            consensus.logs,
+            &recovery_outcome,
+        ) catch |err| {
+            log.err("index recovery failed", .{
+                .ring_idx = role.index.ring_idx,
+                .host_idx = host,
+                .err = @errorName(err),
+            });
+            std.process.exit(1);
+        };
+    }
+
+    // Startup order step 2: begin the restart state machine after recovery
+    // completes and before link readiness, then emit the one-per-index
+    // diagnostic startup record. The peer gate opens after recovery so inbound
+    // peer traffic stays available through every restart phase; the client
+    // gate stays closed until `.operational`.
+    beginIndexStartup(&frame, recovery_outcome);
+    ctrl.setPeerAccepting(role.index.inbox_idx, true);
     // The client side of the thread: its own connection pool and the ring's
     // fixed-file table. Both exist for the whole service loop, and the table is
     // dropped explicitly rather than left to the ring's asynchronous teardown.
@@ -230,14 +245,20 @@ pub fn run(ctrl: *resources.Controller, role: resources.Role, logger: *resources
     };
     defer ctrl.unregisterClientFiles(ring);
 
+    // Cold start and dev mode are immediately operational (`.idle`); a
+    // restarted index opens the client gate only once `restart.phase` reaches
+    // `.operational`, and only then clears the chain drive gate and resumes
+    // recovered survivor chains for other lost hosts.
+    syncClientReadiness(&frame);
     snapshot.armTicker(frame.host());
     armWheelTicker(&frame);
     armInflightTicker(&frame);
     dialPeers(&frame);
-    // Snapshot/WAL recovery and link setup are done: try the survivor
-    // recovery scan now. If quorum is not reachable yet, the 500 ms wheel
-    // sweep retries it after links become ready.
-    resumeSurvivorChains(&frame, zigring.monotonicNs());
+    // Snapshot/WAL recovery and link setup are done: for a cold/dev index the
+    // survivor recovery scan runs now; for a restarted index it stays gated
+    // until the own branch reaches `.operational`. If quorum is not reachable
+    // yet, the 500 ms wheel sweep retries it after links become ready.
+    settleOperationalStartup(&frame, zigring.monotonicNs());
     frame.ring.ring.streamedSQ(&frame.ring.sqstream);
 
     while (true) {
@@ -249,6 +270,10 @@ pub fn run(ctrl: *resources.Controller, role: resources.Role, logger: *resources
         // The CQ window is drained and published before anything below can
         // submit through the same ring.
         drainWindow(&frame);
+        // A record applied in this drain may have finalized the own restart;
+        // readiness, the chain drive gate and survivor recovery follow
+        // `.operational` without waiting for a wheel tick.
+        settleOperationalStartup(&frame, zigring.monotonicNs());
 
         // A frame the transport could not dispatch (a full send ring) is
         // retried here, once per pass, never inside the receive completion.
@@ -1261,10 +1286,118 @@ pub fn onRetryTimer(
     startDial(frame, entry.host_idx);
 }
 
+/// Whether restart background work is suppressed on this index thread.
+pub fn backgroundSuppressed(frame: *const Frame) bool {
+    const logic = frame.logic orelse return false;
+    return logic.restartBackgroundSuppressed();
+}
+
+/// Whether this index thread may accept new client connections. Cold start and
+/// dev mode (`.idle`) and `.operational` are ready; every non-operational
+/// restart phase refuses clients.
+pub fn clientReady(frame: *const Frame) bool {
+    const logic = frame.logic orelse return true;
+    return logic.clientReady();
+}
+
+/// Synchronizes the per-index client accept gate with the restart phase. The
+/// peer gate is independent and already open from WAL recovery; only the
+/// client gate follows `.operational` readiness.
+pub fn syncClientReadiness(frame: *Frame) void {
+    const ready = clientReady(frame);
+    if (frame.ctrl.acceptsClient(frame.index_idx) == ready) return;
+    frame.ctrl.setClientAccepting(frame.index_idx, ready);
+}
+
+/// Entry condition for the per-index restart state machine: clustered mode
+/// (not dev mode and not a single-host group) with durable prior state found
+/// by snapshot/WAL recovery. Cold start, dev mode and single-host groups never
+/// enter a restart phase.
+pub fn restartEntryCondition(ctrl: *const resources.Controller, outcome: snapshot.RecoveryOutcome) bool {
+    if (ctrl.cfg.cluster == null) return false;
+    if (ctrl.cfg.wal.hosts() <= 1) return false;
+    return outcome.durable_prior_state;
+}
+
+/// Startup order steps 2 and 8: called once after snapshot/WAL recovery for
+/// this index thread. Begins the restart state machine when the entry
+/// condition holds, then emits the one-per-index `startup_recovery` diagnostic
+/// record. The event is observability only; client readiness remains gated on
+/// `.operational` through `syncClientReadiness`.
+pub fn beginIndexStartup(frame: *Frame, outcome: snapshot.RecoveryOutcome) void {
+    const logic = frame.logic orelse return;
+    const own = ownHost(frame);
+    if (own >= logic.states.len) return;
+    const restart = restartEntryCondition(frame.ctrl, outcome);
+    if (restart) {
+        frame.restart_armed = true;
+        logic.beginRestart(own);
+    }
+    const state_id = logic.states[own].state;
+    if (logic.lifecycle) |emitter| {
+        emitter.startupRecovery(
+            own,
+            state_id,
+            state.epochOf(state_id),
+            outcome.durable_prior_state,
+            logic.restartPhase(),
+        );
+    }
+    // Reconcile a recovered peer-authored isolation or a recovered own
+    // chain's state before the link view can drive a new proposal. A fresh
+    // durable-prior restart with no recovered isolation stays `.isolating`.
+    if (restart) logic.reconcileRestart(0);
+}
+
+/// One wheel tick of the own restart probe. The link view is this index
+/// thread's own view (`reachableCount >= quorum`, the same rule as survivor
+/// scheduling); the planned own `isolate` is committed and published through
+/// the existing mutation path. Missing quorum, link loss, `Backpressured` and
+/// inflight timeouts are retried by the driver on later wheel ticks with
+/// bounded pacing and never change the selected branch.
+pub fn restartTick(frame: *Frame, now_ns: u64) void {
+    if (!frame.restart_armed) return;
+    const logic = frame.logic orelse return;
+    const own = ownHost(frame);
+    if (own >= logic.states.len) return;
+    const view = survivorView(frame);
+    const planned = logic.onRestartTick(view, now_ns) catch |err| {
+        switch (err) {
+            error.Backpressured => {},
+            else => frame.logger.logger.err("restart isolation planning failed", .{
+                .ring_idx = frame.ring_idx,
+                .index_idx = frame.index_idx,
+                .err = @errorName(err),
+            }),
+        }
+        syncClientReadiness(frame);
+        return;
+    } orelse {
+        syncClientReadiness(frame);
+        return;
+    };
+    commitPlans(frame, own, planned.slice());
+    syncClientReadiness(frame);
+}
+
+/// Startup order step 5 and post-finalization readiness: the client gate
+/// follows `.operational`, and once the own branch is operational/idle the
+/// chain drive gate is cleared through `resumeRecoveredChains` with the
+/// current link view, preserving the scan of finished/unfinished survivor
+/// chains for other lost hosts. No survivor duty runs while the own restart
+/// is non-operational because `resumeSurvivorChains` is suppressed until then.
+pub fn settleOperationalStartup(frame: *Frame, now_ns: u64) void {
+    syncClientReadiness(frame);
+    if (!clientReady(frame)) return;
+    resumeSurvivorChains(frame, now_ns);
+}
+
 /// Whether the front may still hand this index connections: the thread is
-/// serving, not draining and its accept gate is open.
+/// serving, not draining, the client readiness gate is open and the per-index
+/// client accept gate is open.
 fn clientGateOpen(frame: *const Frame) bool {
-    if (!frame.ctrl.accepts(frame.index_idx)) return false;
+    if (!clientReady(frame)) return false;
+    if (!frame.ctrl.acceptsClient(frame.index_idx)) return false;
     if (frame.snap.serve != .serving) return false;
     if (frame.soft_draining) return false;
     return !frame.links_closed;
@@ -1366,7 +1499,7 @@ pub fn onClientLink(frame: *Frame, link: cross_task.Payload.ClientLink) void {
         return;
     }
     if (!clientGateOpen(frame)) {
-        frame.logger.logger.warn("client link refused: the index takes no connections", .{
+        frame.logger.logger.warn("client link refused: not_accepting", .{
             .ring_idx = frame.ring_idx,
             .index_idx = frame.index_idx,
             .wal_serve = @tagName(frame.snap.serve),
@@ -1394,7 +1527,7 @@ pub fn onCompensationLink(frame: *Frame, link: cross_task.Payload.CompensationLi
         return;
     }
     if (!clientGateOpen(frame)) {
-        frame.logger.logger.warn("compensation link refused: the index takes no connections", .{
+        frame.logger.logger.warn("compensation link refused: not_accepting", .{
             .ring_idx = frame.ring_idx,
             .index_idx = frame.index_idx,
         });
@@ -1555,6 +1688,7 @@ pub fn drainClientConns(frame: *Frame) void {
 /// record leaves a pass, and a backpressured plan keeps the owner so the next
 /// pass finds the session again. No scan runs during teardown.
 fn repeatBrokenOwnerSessions(frame: *Frame) void {
+    if (backgroundSuppressed(frame)) return;
     if (frame.stopping or frame.links_closed) return;
     const pool = frame.pool orelse return;
     const logic = frame.logic orelse return;
@@ -2246,6 +2380,7 @@ fn deliveryStarted(frame: *Frame, session_id: u128) bool {
 /// next frame, or the record a broken one owes. At most one record leaves a
 /// pass, for the reason the ticker plans one: the log can be full.
 fn deliveryPump(frame: *Frame, now_ns: u64) void {
+    if (backgroundSuppressed(frame)) return;
     const pool = frame.pool orelse return;
 
     if (frame.logic) |logic| {
@@ -2519,6 +2654,7 @@ fn refreshSessionWheel(frame: *Frame, session_id: u128) void {
 /// either repeated into the queue, as abandoned, or put back for another round
 /// because it was active more recently than the shard's pulse timeout.
 pub fn tickSessionWheel(frame: *Frame, now_mono_ns: u64) void {
+    if (backgroundSuppressed(frame)) return;
     const wheel = frame.ring.wheel orelse return;
 
     var result = wheel.shift(frame.ring.wheel_scratch) catch |err| {
@@ -2849,7 +2985,7 @@ pub fn onPeerLink(frame: *Frame, link: cross_task.Payload.PeerLink) void {
         rejectLink(frame, table, link, &accepted, .unknown_index);
         return;
     }
-    if (!frame.ctrl.accepts(frame.index_idx)) {
+    if (!frame.ctrl.acceptsPeer(frame.index_idx)) {
         frame.logger.logger.warn("peer link refused: index not accepting", .{
             .ring_idx = frame.ring_idx,
             .host_idx = link.host_idx,
@@ -3582,8 +3718,12 @@ pub fn dispatchFrame(
             else => return .retry,
         },
         .consensus => return onConsensusFrame(frame, entry, bytes),
-        // Catch-up (log tails, snapshots) is its own work stream; until it
-        // lands, a transport frame waits at the delivery cursor.
+        // Catch-up (log tails, snapshots) over `OP_DELIVER_LOG` is its own work
+        // stream owned by the `replica-catch-up` prerequisite. The restart wait
+        // branch is fed by the normal replicated apply path above (`isolate`,
+        // `capture`, `capture_compensate`, `capture_finish`) rather than a
+        // restart-specific catch-up message, so transport frames stay at the
+        // delivery cursor here; no second catch-up path is added.
         .transport => return .retry,
     }
 }
@@ -3648,6 +3788,16 @@ fn onDecisionFrame(
 /// times the author computed are never recomputed from a local clock. The
 /// frame's op code names the kind; the body carries it as a tag and the
 /// envelope of a carrier, if any.
+///
+/// This same path feeds restart wait-for-capture: a restarted host in
+/// `.awaiting_capture` accepts and applies replicated peer `isolate`,
+/// `capture`, `capture_compensate` and `capture_finish` records here, and a
+/// peer `capture_finish` applied through `finishBatch` ends the wait to
+/// `.operational` and opens client readiness. Replicated delivery itself is
+/// supplied by `replica-catch-up` (`OP_DELIVER_LOG`), and durable consensus WAL
+/// persistence plus `IndexLogic.recover(tails)` startup wiring remain that
+/// named prerequisite; no catch-up or WAL persistence change is implemented
+/// here.
 fn onRecordFrame(
     frame: *Frame,
     entry: *cluster_transport.LinkEntry,
@@ -3662,7 +3812,32 @@ fn onRecordFrame(
     // hole means a record was missed, which only catch-up can repair. Remember
     // the observed high water mark so isolation cutoff readiness holds off
     // while the gap is outstanding.
-    const pos = state.sliceOf(view.state_id);
+    //
+    // A self-authored restart chain continues on the old-epoch log positions
+    // with new-epoch slices until finalization resets the log, so the full
+    // state id cannot be trusted as the low-bit position there. Exact slice
+    // matching catches duplicates, and a record whose dependency matches the
+    // current tail continues at the next position.
+    if (log.positionOfSlice(view.state_id) != null) return .consumed;
+    var pos = state.sliceOf(view.state_id);
+    var accepted_new_epoch = false;
+    if (pos != log.status.tail and log.status.tail > 1) {
+        if (log.ring.retainedAt(log.status.tail - 1)) |previous| {
+            const same_dependency = previous.slice == view.prev_state_id;
+            // The first self-authored chain record after the restarted host's
+            // epoch rose carries the new epoch's slice whose low bits count
+            // from one, while the mirrored log positions still run from the
+            // old epoch. Its dependency is the epoch-start slice; continue it
+            // at the mirrored log's next position until finalization resets
+            // the log.
+            const new_epoch_record = state.epochOf(view.state_id) > state.epochOf(previous.slice) and
+                state.sliceOf(view.prev_state_id) == 0;
+            if ((same_dependency or new_epoch_record) and view.state_id != previous.slice) {
+                pos = log.status.tail;
+                accepted_new_epoch = new_epoch_record and !same_dependency;
+            }
+        }
+    }
     if (pos < log.status.tail) return .consumed;
     if (pos != log.status.tail) {
         log.noteSeen(pos);
@@ -3680,7 +3855,7 @@ fn onRecordFrame(
     // The slice the author says this record depends on is the missing-record
     // detector: a mismatch means this replica's copy of the log diverged from
     // the author's, which no later envelope can repair.
-    if (pos > 1) {
+    if (pos > 1 and !accepted_new_epoch) {
         if (log.ring.retainedAt(pos - 1)) |previous| {
             if (previous.slice != view.prev_state_id) {
                 frame.logger.logger.warn("consensus record dependency mismatch", .{
@@ -3837,7 +4012,7 @@ pub fn finishBatch(frame: *Frame, host: u8) void {
             var pos = before + 1;
             while (pos <= log.applied_head) : (pos += 1) {
                 const kind: u8 = if (log.ring.retainedAt(pos)) |applied|
-                    @intFromEnum(applied.kind)
+                    @backingInt(applied.kind)
                 else
                     0;
                 frame.logger.logger.debug("consensus replica applied", .{
@@ -3853,12 +4028,13 @@ pub fn finishBatch(frame: *Frame, host: u8) void {
             log.cover(@intCast(log.applied_head - log.status.head + 1));
         }
         answerReady(frame);
+        syncClientReadiness(frame);
         return;
     }
 
     const before = log.applied_head;
     ensureSuccessor(frame, host);
-    const carrier = logic.onBatchEnd(host) catch |err| {
+    const carrier = logic.onBatchEndDeferred(host) catch |err| {
         frame.logger.logger.err("consensus batch could not apply", .{
             .ring_idx = frame.ring_idx,
             .host_idx = host,
@@ -3871,9 +4047,14 @@ pub fn finishBatch(frame: *Frame, host: u8) void {
         const plans = [_]consensus_driver.Plan{plan};
         commitPlans(frame, host, &plans);
     }
+    // A self-authored `capture_finish` keeps the old positions only until its
+    // decision carrier above is published; the fresh epoch then resets the
+    // log so the next record starts at position one again.
+    logic.flushPendingEpochReset(host);
     // A decision that applied this thread's own record is what frees the
     // client's answer; `recordClientOp` answers the dev path itself.
     answerReady(frame);
+    syncClientReadiness(frame);
 }
 
 /// The depth-one queue applies a mutating record only once the verdict of its
@@ -4352,9 +4533,12 @@ pub fn onWheelTick(frame: *Frame) void {
     const now = zigring.monotonicNs();
     sweepClientConns(frame, now);
     sweepLinkSilence(frame, now);
+    // Own restart resolution uses the same link view as survivor scheduling.
+    restartTick(frame, now);
     tickSessionWheel(frame, now);
     compensationTick(frame);
     chainTick(frame);
+    settleOperationalStartup(frame, now);
 }
 
 /// The per-index link-silence sweep: marks each entry owned by this thread's
@@ -4381,6 +4565,9 @@ pub fn sweepLinkSilence(frame: *Frame, now_ns: u64) void {
 /// `run` after the recovery loop and link setup, and retried from the wheel
 /// sweep until the scan completes.
 pub fn resumeSurvivorChains(frame: *Frame, now_ns: u64) void {
+    // Step 5 gate: no survivor recovery scheduling before the own restart
+    // branch reaches `.operational` (or a cold/dev index is immediately ready).
+    if (backgroundSuppressed(frame)) return;
     const logic = frame.logic orelse return;
     if (logic.recoveryDone()) return;
     const view = survivorView(frame);
@@ -4418,7 +4605,10 @@ fn survivorView(frame: *Frame) consensus_driver.SurvivorView {
 /// quorum, elected-initiator status and local replica readiness before
 /// planning an `isolate`; the planned record is committed and published here
 /// on the existing consensus path.
-fn survivorTick(frame: *Frame, now_ns: u64) void {
+pub fn survivorTick(frame: *Frame, now_ns: u64) void {
+    // Step 5 gate: the thread does not act as survivor initiator/capturer for
+    // other lost hosts until its own restart branch reaches `.operational`.
+    if (backgroundSuppressed(frame)) return;
     const logic = frame.logic orelse return;
     const own = ownHost(frame);
     if (own >= logic.states.len) return;
@@ -4455,6 +4645,7 @@ pub fn onInflightTick(frame: *Frame) void {
 pub fn onWheelDue(frame: *Frame) void {
     compensationTick(frame);
     chainTick(frame);
+    syncClientReadiness(frame);
 }
 
 /// One capture-chain planning pass, with the author's clock supplied by the
@@ -4463,6 +4654,10 @@ pub fn onWheelDue(frame: *Frame) void {
 /// committed and published on the existing consensus path.
 pub fn chainTickAt(frame: *Frame, now_realtime_ns: u64) void {
     const logic = frame.logic orelse return;
+    // Chain ticking is suppressed during a non-operational own restart,
+    // except the restarted host's own self-authored chain while it finalizes
+    // (and the driver's drive filter keeps every survivor chain out).
+    if (backgroundSuppressed(frame) and !logic.restartOwnChainDrivable()) return;
     const own = ownHost(frame);
     if (own >= logic.states.len) return;
 
@@ -4479,11 +4674,12 @@ pub fn chainTickAt(frame: *Frame, now_realtime_ns: u64) void {
     } orelse return;
     commitPlans(frame, own, planned.slice());
     answerReady(frame);
+    syncClientReadiness(frame);
 }
 
 /// The production chain pass: reads the realtime clock once, matching the
 /// absolute due times stored in the replay queue.
-fn chainTick(frame: *Frame) void {
+pub fn chainTick(frame: *Frame) void {
     chainTickAt(frame, resources.nowRealtimeNs());
 }
 
@@ -4493,7 +4689,8 @@ fn chainTick(frame: *Frame) void {
 ///
 /// The record's buffers belong to the controller's op-buffer pool, and
 /// `commitMutation` takes them: a plan the driver returns is always committed.
-fn compensationTick(frame: *Frame) void {
+pub fn compensationTick(frame: *Frame) void {
+    if (backgroundSuppressed(frame)) return;
     const logic = frame.logic orelse return;
     const host = wheelHost(frame);
 
@@ -5010,9 +5207,11 @@ pub const LinkFixture = struct {
         self.logger = try self.ctrl.getLogger(1);
         for (&self.sets) |*st| try self.ctrl.initIndexState(st);
         self.frame = testFrame(&self.ctrl, 1, self.logger, &self.sets);
-        // `runThread` opens the gate before `INITIALIZED`; a fixture that
-        // accepts links has to open it the same way.
-        self.ctrl.setAccepting(self.frame.index_idx, true);
+        // `index.run` opens the peer gate after WAL recovery; a fixture that
+        // accepts links has to open it the same way. The client gate is a
+        // separate per-index flag.
+        self.ctrl.setPeerAccepting(self.frame.index_idx, true);
+        self.ctrl.setClientAccepting(self.frame.index_idx, true);
     }
 
     pub fn deinit(self: *LinkFixture) void {
@@ -5120,7 +5319,8 @@ pub const ReplicaFixture = struct {
         self.frame.logic = &self.logic;
         try self.ctrl.initClientPool(self.frame.index_idx);
         self.frame.pool = self.ctrl.clientPool(self.frame.index_idx);
-        self.ctrl.setAccepting(self.frame.index_idx, true);
+        self.ctrl.setClientAccepting(self.frame.index_idx, true);
+        self.ctrl.setPeerAccepting(self.frame.index_idx, true);
     }
 
     pub fn deinit(self: *ReplicaFixture) void {

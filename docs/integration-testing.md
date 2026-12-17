@@ -12,11 +12,14 @@ yet still exist in the suite and call `t.Skip` with a reason naming the missing 
 source reference. A skip is never silent, and a scenario counts as green only when it actually
 ran and passed.
 
-The survivor-side `isolation_window_ms` isolation initiator and the
-`isolate` / `capture` / `capture_compensate` / `capture_finish` orchestration are wired and
-active. The remaining out-of-scope production mechanisms are `beginRestart` / `restartIsolate`
-startup wiring (owned by the restart-self-isolation design) and `OP_DELIVER_LOG` catch-up for a
-lagging replica (owned by the replica catch-up design).
+The survivor-side `isolation_window_ms` isolation initiator, the
+`isolate` / `capture` / `capture_compensate` / `capture_finish` orchestration, and the
+restart-self-isolation per-index startup wiring (recovery, `beginRestart`, quorum-gated
+`self_isolate`, split peer/client gates, and structured `startup_recovery` / `self_isolate`
+lifecycle events) are wired and active. The remaining out-of-scope production prerequisite is
+`OP_DELIVER_LOG` catch-up paired with durable consensus WAL record recovery through
+`IndexLogic.recover(tails)` for a lagging or restarted replica (owned by the replica catch-up
+design).
 
 ## 2. Shard topology and process control
 
@@ -101,8 +104,9 @@ only public package is `mpy6a` at the module root.
    synchronized on the stable survivor lifecycle logs and protocol effects.
 6. **Kill and restart the whole shard.** A session is active, all three processes are `SIGKILL`ed,
    and the shard is restarted with the same state and paths. A compensation delivery is expected
-   with the same `OriginalID()` and payload. Skipped until restart-self-isolation startup wiring
-   (`beginRestart` / `restartIsolate`) is wired.
+   with the same `OriginalID()` and payload. Restart-self-isolation startup wiring is present;
+   the scenario is skipped until the replica-catch-up prerequisite (`OP_DELIVER_LOG` delivery and
+   durable consensus WAL recovery through `IndexLogic.recover(tails)`) lands.
 
 ## 5. Compensation delivery and load scenarios
 
@@ -135,8 +139,9 @@ only public package is `mpy6a` at the module root.
    killed; `H2`/`H3` isolate it, capture the session and drive compensation to `Close`; then `H1`
    is restarted with the same state. `H1` waits for chain finalization and does not deliver the
    session again. The waiting phase is observed via structured log events plus the absence of a
-   duplicate protocol delivery. Skipped until isolation, capture and startup/self-isolate
-   orchestration are wired.
+   duplicate protocol delivery. Isolation, capture, and restart-self-isolation startup wiring are
+   present; the scenario stays skipped until the replica-catch-up prerequisite
+   (`OP_DELIVER_LOG` peer record delivery and durable consensus WAL recovery) lands.
 2. **Host failure with an already queued session.** A session on `H1` is finished with `Repeat`
    using a finite delay of several seconds, and `H1` is `SIGKILL`ed before the due time. `H2`/`H3`
    capture the replay queue and deliver the session. Queue semantics are unchanged: the absolute
@@ -154,9 +159,9 @@ only public package is `mpy6a` at the module root.
 4. **Fast restart of one host without neighbor isolation.** `H1` is restarted faster than the
    neighbor isolation window (`isolation_window_ms` is configured above `cluster.pulse_timeout`
    and large enough to make the race reproducible) so that the immediate-finalization branch of
-   `self_isolate` runs. Structured log records verify that the branch executed and that
-   compensation is neither duplicated nor lost. Skipped until `beginRestart`/`restartIsolate`
-   startup wiring exists.
+   `self_isolate` runs. Structured log records (`startup_recovery`, `self_isolate` branch and
+   completion) verify that the branch executed and that compensation is neither duplicated nor
+   lost. Active.
 
 ## 7. Synchronization and observability
 

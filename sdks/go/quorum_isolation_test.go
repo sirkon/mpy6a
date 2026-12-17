@@ -152,14 +152,14 @@ func TestQuorumIsolationLossOfQuorumRefusal(t *testing.T) {
 // half of Phase 6 scenario 3. It stays skipped until replica catch-up/rejoin
 // through OP_DELIVER_LOG is wired.
 func TestQuorumIsolationLossOfQuorumPostRecoveryPhantom(t *testing.T) {
-	t.Skip("loss-of-quorum post-recovery phantom assertion requires missing production mechanism: replica catch-up/rejoin via OP_DELIVER_LOG is not wired: src/cluster_transport.zig defines OP_DELIVER_LOG (0x10), OP_DELIVER_LOG_RESPONSE (0x11), and OP_DELIVER_LOG_COMMIT (0x12), but no catch-up path exists in src/index.zig (a missing record only logs 'consensus record gap') or src/consensus_driver.zig; expected after H2/H3 return and recovery no compensation with the unsuccessful Create marker payload, and a later compensation of the unsuccessful Append containing only previously confirmed chunks and not the unconfirmed tail")
+	t.Skip("loss-of-quorum post-recovery phantom assertion requires the recorded replica-catch-up prerequisite: OP_DELIVER_LOG delivery and durable consensus WAL record recovery through IndexLogic.recover(tails) are not wired; src/cluster_transport.zig defines OP_DELIVER_LOG (0x10), OP_DELIVER_LOG_RESPONSE (0x11), and OP_DELIVER_LOG_COMMIT (0x12), but src/index.zig leaves missing records at 'consensus record gap' and src/consensus_driver.zig recover(tails) has no production caller; expected after H2/H3 return and recovery no compensation with the unsuccessful Create marker payload, and a later compensation of the unsuccessful Append containing only previously confirmed chunks and not the unconfirmed tail")
 }
 
 // TestQuorumIsolationHostReturnSelfIsolate covers Phase 6 scenario 1: return
 // of a failed host with self_isolate in a new epoch. It stays skipped until
 // production isolation, capture, and startup/self-isolate wiring exist.
 func TestQuorumIsolationHostReturnSelfIsolate(t *testing.T) {
-	t.Skip("return of failed host (self_isolate in new epoch) requires missing production mechanism: beginRestart/restartIsolate startup wiring in src/consensus_driver.zig is never invoked at process startup; expected H1 to wait for chain finalization without redelivering the session, observed via isolation_start/isolation_capture_finish/isolation_finish/self_isolate structured logs and silenceWindow")
+	t.Skip("return of failed host (self_isolate in new epoch) requires the recorded replica-catch-up prerequisite: replicated peer record delivery via OP_DELIVER_LOG and durable consensus WAL record recovery through IndexLogic.recover(tails) are not wired in src/index.zig and src/consensus_driver.zig; expected H1 to wait for the active chain finalization without redelivering the session, observed via isolation_start/isolation_capture_finish/isolation_finish/self_isolate structured logs and silenceWindow")
 }
 
 // TestQuorumIsolationHostFailureQueuedSession covers Phase 6 scenario 2: a
@@ -239,9 +239,151 @@ func TestQuorumIsolationHostFailureQueuedSession(t *testing.T) {
 }
 
 // TestQuorumIsolationFastRestartWithoutNeighborIsolation covers Phase 6
-// scenario 4: H1 restarted faster than isolation_window_ms so the
-// immediate-finalization self_isolate branch runs. It stays skipped until
-// beginRestart/restartIsolate startup wiring exists.
+// scenario 4: H1 is restarted faster than isolation_window_ms so the
+// immediate-finalization self_isolate branch runs. The durable snapshot seeds
+// the recovered active session; synchronization uses the structured startup,
+// branch and completion records plus the protocol compensation delivery, and
+// the configured isolation window keeps the neighbors from isolating H1.
 func TestQuorumIsolationFastRestartWithoutNeighborIsolation(t *testing.T) {
-	t.Skip("fast restart without neighbor isolation requires missing production mechanism: beginRestart/restartIsolate startup wiring in src/consensus_driver.zig is never invoked at process startup and the immediate-finalization self_isolate branch has no production trigger or structured log; expected the configured isolation window above cluster.pulse_timeout, H1 restarted inside that window, and self_isolate immediate-finalization logs verifying compensation is neither duplicated nor lost")
+	listener, deliveries, errs := startLifecycleListener(t)
+	cfg := generateClusterConfigsWith(t, clusterConfigOptions{
+		timing: clusterTiming{
+			isolationWindow: 4 * time.Second,
+		},
+		compensatorAddrs:     []string{lifecycleCompensatorAddress(listener)},
+		inflightTimeoutTicks: lifecycleInflightTimeoutTicks,
+	})
+	sup := startCluster(t, cfg)
+	lifecycleWaitPeerLinks(t, cfg, sup)
+
+	creator := lifecycleConnectCreator(t, cfg, sup, quorumIsolationHostH1)
+	createChunk := []byte("fast-restart-active-session-chunk")
+	createBaselines := make([]int, len(sup.hosts))
+	for i := range sup.hosts {
+		createBaselines[i] = sup.hosts[i].logs.mark()
+	}
+	session, err := creator.Create(acceptanceCompensatorName, createChunk)
+	if err != nil {
+		t.Fatalf("create session on H1: %v\n%s", err, sup.dumpLogs())
+	}
+	originalID := session.OriginalID()
+
+	// Wait until both survivors applied H1's create, its successor Nop and the
+	// decision carriers: H1's log tail is then position 5 with last slice 4,
+	// which the recovered snapshot tag aligns with.
+	lifecycleWaitReplicaAppliedPosition(
+		t, cfg, sup, quorumIsolationHostH1, 4, createBaselines,
+	)
+
+	baselines := make([]int, len(sup.hosts))
+	for i := range sup.hosts {
+		baselines[i] = sup.hosts[i].logs.mark()
+	}
+
+	// Durable prior state for the restart: one active old-epoch session at the
+	// alignment tag 4.
+	clusterSeedRestartSnapshot(
+		t, cfg, quorumIsolationHostH1, 4, originalID, acceptanceCompensatorName, createChunk,
+	)
+
+	sup.kill(t, quorumIsolationHostH1)
+	restartBaseline := sup.hosts[quorumIsolationHostH1].logs.mark()
+	sup.restart(t, quorumIsolationHostH1)
+
+	// The restarted H1 must emit startup_recovery, then select the
+	// immediate_finalization self_isolate branch, then complete it.
+	startupCtx, cancelStartup := context.WithDeadline(
+		context.Background(), time.Now().Add(cfg.isolationWindow()),
+	)
+	startup, err := sup.hosts[quorumIsolationHostH1].logs.waitForRecord(
+		startupCtx, restartBaseline, "H1 startup_recovery after restart",
+		func(r clusterLogRecord) bool {
+			if !clusterLogRecordMatchesEvent(r, clusterLogEventStartupRecovery) {
+				return false
+			}
+			durable, ok := r.fieldBool("durable_prior_state")
+			return ok && durable &&
+				r.fieldString("host_id") == strconv.Itoa(quorumIsolationHostH1)
+		},
+	)
+	cancelStartup()
+	if err != nil {
+		t.Fatalf("H1 startup_recovery after restart: %v\n%s", err, sup.dumpLogs())
+	}
+	if startup.fieldString("restart_phase") != "isolating" {
+		t.Fatalf("H1 startup restart_phase = %q, want isolating: %+v",
+			startup.fieldString("restart_phase"), startup.Fields)
+	}
+
+	branchCtx, cancelBranch := context.WithDeadline(
+		context.Background(), time.Now().Add(cfg.silenceWindow()),
+	)
+	branch, err := sup.hosts[quorumIsolationHostH1].logs.waitForRecord(
+		branchCtx, startup.Index+1, "H1 self_isolate immediate_finalization branch",
+		func(r clusterLogRecord) bool {
+			return clusterLogRecordMatchesEvent(r, clusterLogEventSelfIsolateBranch) &&
+				r.fieldString("lost_host_id") == strconv.Itoa(quorumIsolationHostH1) &&
+				r.fieldString("branch") == "immediate_finalization"
+		},
+	)
+	cancelBranch()
+	if err != nil {
+		t.Fatalf("H1 fast-restart branch: %v\n%s", err, sup.dumpLogs())
+	}
+
+	completionCtx, cancelCompletion := context.WithDeadline(
+		context.Background(), time.Now().Add(cfg.silenceWindow()),
+	)
+	completion, err := sup.hosts[quorumIsolationHostH1].logs.waitForRecord(
+		completionCtx, branch.Index+1, "H1 self_isolate completion",
+		func(r clusterLogRecord) bool {
+			return clusterLogRecordMatchesEvent(r, clusterLogEventSelfIsolateComplete) &&
+				r.fieldString("lost_host_id") == strconv.Itoa(quorumIsolationHostH1)
+		},
+	)
+	cancelCompletion()
+	if err != nil {
+		t.Fatalf("H1 fast-restart completion: %v\n%s", err, sup.dumpLogs())
+	}
+	if completion.fieldString("outcome") != "applied" ||
+		completion.fieldString("restart_phase") != "operational" {
+		t.Fatalf("H1 completion record = %+v", completion.Fields)
+	}
+
+	// Compensation is neither lost nor duplicated: the active session is
+	// delivered once with its original identity and payload.
+	delivery := lifecycleAwaitDelivery(
+		t, sup, deliveries, errs, cfg.silenceWindow(),
+		"compensation delivery after fast restart",
+	)
+	acceptanceVerifyDelivery(
+		t, delivery, acceptanceCompensatorName, originalID, 0, createChunk,
+	)
+	if err := delivery.session.Close(); err != nil {
+		t.Fatalf("close delivered session: %v\n%s", err, sup.dumpLogs())
+	}
+	assertSilenceWindowNoDelivery(t, cfg, deliveries, func() string {
+		return sup.dumpLogs()
+	})
+
+	// The fast restart completed before the isolation window: neither survivor
+	// isolated H1.
+	for i := range sup.hosts {
+		if i == quorumIsolationHostH1 {
+			continue
+		}
+		for _, record := range sup.hosts[i].logs.snapshot() {
+			if record.Index < baselines[i] {
+				continue
+			}
+			if clusterLogRecordMatchesEvent(record, clusterLogEventIsolationStart) &&
+				record.fieldString("lost_host_id") == strconv.Itoa(quorumIsolationHostH1) &&
+				record.fieldString("phase") == "commit" {
+				t.Fatalf(
+					"%s authored survivor isolation of H1 during the fast restart window: %+v\n%s",
+					cfg.hosts[i].name, record.Fields, sup.dumpLogs(),
+				)
+			}
+		}
+	}
 }

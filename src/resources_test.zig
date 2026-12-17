@@ -96,32 +96,51 @@ test "getRingIdx overflows past the subject count" {
     try std.testing.expectError(error.Overflow, ctrl.getRingIdx());
 }
 
-test "the accept gate is one closed flag per index" {
+test "the accept gates are two closed flags per index" {
     var cfg = file.layoutFixture();
     var ctrl: file.Controller = undefined;
     try ctrl.init(std.testing.allocator, &cfg);
     defer ctrl.deinit();
 
-    // One flag per index, each padded to a whole cache line.
-    try std.testing.expectEqual(@as(usize, cfg.indexes), ctrl.accepting.len);
+    // One client and one peer flag per index, each padded to a whole cache
+    // line. The legacy `accepting` slice aliases the client gate's storage.
+    try std.testing.expectEqual(@as(usize, cfg.indexes), ctrl.client_accepting.len);
+    try std.testing.expectEqual(@as(usize, cfg.indexes), ctrl.peer_accepting.len);
+    try std.testing.expectEqual(ctrl.accepting.ptr, ctrl.client_accepting.ptr);
     try std.testing.expectEqual(
         @as(usize, std.atomic.cache_line),
         @sizeOf(file.Padded(std.atomic.Value(bool))),
     );
-    for (ctrl.accepting) |*gate| {
+    for (ctrl.client_accepting) |*gate| {
+        try std.testing.expectEqual(@as(usize, 0), @intFromPtr(gate) % std.atomic.cache_line);
+    }
+    for (ctrl.peer_accepting) |*gate| {
         try std.testing.expectEqual(@as(usize, 0), @intFromPtr(gate) % std.atomic.cache_line);
     }
 
-    // The gate is closed until an index opens it, and the flags are
-    // independent: opening one changes no other index.
-    for (ctrl.accepting) |*gate| try std.testing.expect(!gate.value.load(.acquire));
-    ctrl.setAccepting(1, true);
+    // Both gates start closed and are independent per index and per gate.
+    for (ctrl.client_accepting) |*gate| try std.testing.expect(!gate.value.load(.acquire));
+    for (ctrl.peer_accepting) |*gate| try std.testing.expect(!gate.value.load(.acquire));
+    ctrl.setClientAccepting(1, true);
     try std.testing.expect(!ctrl.accepts(0));
     try std.testing.expect(ctrl.accepts(1));
+    try std.testing.expect(ctrl.acceptsClient(1));
+    try std.testing.expect(!ctrl.acceptsPeer(0));
+    try std.testing.expect(!ctrl.acceptsPeer(1));
     try std.testing.expect(!ctrl.accepts(2));
 
-    ctrl.setAccepting(1, false);
+    // Opening the peer gate changes no client gate and no other index.
+    ctrl.setPeerAccepting(2, true);
+    try std.testing.expect(ctrl.acceptsPeer(2));
+    try std.testing.expect(!ctrl.acceptsPeer(1));
+    try std.testing.expect(!ctrl.acceptsClient(2));
+    try std.testing.expect(ctrl.acceptsClient(1));
+
+    ctrl.setClientAccepting(1, false);
     try std.testing.expect(!ctrl.accepts(1));
+    try std.testing.expect(ctrl.acceptsPeer(2));
+    ctrl.setPeerAccepting(2, false);
+    try std.testing.expect(!ctrl.acceptsPeer(2));
 }
 
 test "roles map to the shared arrays" {

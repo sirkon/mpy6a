@@ -697,11 +697,19 @@ pub const Controller = struct {
     /// One slot per thread, indexed exactly as the role numbering.
     rings: []RingStuff,
 
-    /// One accept gate per index, indexed by the index's `inbox_idx`. Each
-    /// flag sits on its own cache line. An index opens its gate once, right
-    /// before its `INITIALIZED` report, and the gate closes for good on a soft
-    /// drain or on any transition out of `.serving`; the front reads the flags
-    /// when it routes a connection (§6).
+    /// Per-index client accept gate, indexed by the index's `inbox_idx`. Each
+    /// flag sits on its own cache line. The front reads this gate when it
+    /// routes a client connection (§6), and the index thread reads it for
+    /// client handshakes and readiness. Runtime-only.
+    client_accepting: []Padded(std.atomic.Value(bool)),
+
+    /// Per-index peer accept gate, indexed by the index's `inbox_idx`. It
+    /// governs inbound peer link acceptance independently of the client gate.
+    /// Runtime-only; no format carries it.
+    peer_accepting: []Padded(std.atomic.Value(bool)),
+
+    /// Backwards-compatible alias of `client_accepting` (the same storage).
+    /// Existing callers and tests keep using the original client gate name.
     accepting: []Padded(std.atomic.Value(bool)),
 
     /// Ring of the main controller thread.
@@ -820,11 +828,15 @@ pub const Controller = struct {
         const thread_ctx = try allocator.alloc(ThreadContext, subjects);
         errdefer allocator.free(thread_ctx);
 
-        // The accept gates: one closed flag per index until its thread opens
-        // it before reporting `INITIALIZED`.
-        const accepting = try allocator.alloc(Padded(std.atomic.Value(bool)), cfg.indexes);
-        errdefer allocator.free(accepting);
-        for (accepting) |*gate| gate.* = .{ .value = std.atomic.Value(bool).init(false) };
+        // The accept gates: one closed client flag and one closed peer flag
+        // per index until their thread opens them. The legacy `accepting`
+        // slice aliases the client gate's storage.
+        const client_accepting = try allocator.alloc(Padded(std.atomic.Value(bool)), cfg.indexes);
+        errdefer allocator.free(client_accepting);
+        for (client_accepting) |*gate| gate.* = .{ .value = std.atomic.Value(bool).init(false) };
+        const peer_accepting = try allocator.alloc(Padded(std.atomic.Value(bool)), cfg.indexes);
+        errdefer allocator.free(peer_accepting);
+        for (peer_accepting) |*gate| gate.* = .{ .value = std.atomic.Value(bool).init(false) };
 
         // WAL geometry is pure config arithmetic; the battery itself is only
         // acquired once an index thread starts or a file is opened.
@@ -862,7 +874,9 @@ pub const Controller = struct {
             .cfg = cfg,
             .rolling_role_idx = 0,
             .rings = rings,
-            .accepting = accepting,
+            .client_accepting = client_accepting,
+            .peer_accepting = peer_accepting,
+            .accepting = client_accepting,
             .ring_factory = undefined,
             .init_ring = undefined,
             .cross_slots = undefined,
@@ -944,7 +958,8 @@ pub const Controller = struct {
         self.allocator.free(self.thread_ctx);
         self.allocator.free(self.threads);
         self.allocator.free(self.rings);
-        self.allocator.free(self.accepting);
+        self.allocator.free(self.client_accepting);
+        self.allocator.free(self.peer_accepting);
 
         self.allocator.free(self.compensator_names);
         self.compensators.deinit();
@@ -1007,11 +1022,11 @@ pub const Controller = struct {
         switch (role) {
             // The battery belongs to the index threads: the first one to start
             // acquires it for every pair, the rest find it there. The accept
-            // gate opens only once the WAL is ready and before the report, so
-            // the front never routes to an index that is not serving yet.
-            .index => |r| {
+            // gates stay closed here: `index.run` opens the peer gate after
+            // WAL recovery and the client gate only on operational readiness,
+            // so no client traffic is routed before recovery completes.
+            .index => {
                 self.acquireWalBattery() catch |err| fatal("WAL battery acquisition", ring_idx, err);
-                self.setAccepting(r.inbox_idx, true);
             },
             .front, .elephant => {},
         }
@@ -2288,16 +2303,38 @@ pub const Controller = struct {
         unreachable;
     }
 
-    /// Whether the index at `index_idx` takes new connections (§6). The read
-    /// takes no lock: the flag is one store away from the index thread, and a
-    /// stale `true` only routes one connection that the receiver refuses.
+    /// Whether the index at `index_idx` takes new client connections (§6).
+    /// The read takes no lock: the flag is one store away from the index
+    /// thread, and a stale `true` only routes one connection that the
+    /// receiver refuses. Kept as the original gate name for existing callers.
     pub fn accepts(self: *const Self, index_idx: u16) bool {
-        return self.accepting[index_idx].value.load(.acquire);
+        return self.acceptsClient(index_idx);
     }
 
-    /// Sets the accept gate of one index. Called by the index's own thread.
+    /// Sets the client accept gate of one index. Called by the index's own
+    /// thread.
     pub fn setAccepting(self: *Self, index_idx: u16, value: bool) void {
-        self.accepting[index_idx].value.store(value, .release);
+        self.setClientAccepting(index_idx, value);
+    }
+
+    /// Whether the index at `index_idx` accepts new client connections.
+    pub fn acceptsClient(self: *const Self, index_idx: u16) bool {
+        return self.client_accepting[index_idx].value.load(.acquire);
+    }
+
+    /// Sets the per-index client accept gate.
+    pub fn setClientAccepting(self: *Self, index_idx: u16, value: bool) void {
+        self.client_accepting[index_idx].value.store(value, .release);
+    }
+
+    /// Whether the index at `index_idx` accepts inbound peer links.
+    pub fn acceptsPeer(self: *const Self, index_idx: u16) bool {
+        return self.peer_accepting[index_idx].value.load(.acquire);
+    }
+
+    /// Sets the per-index peer accept gate.
+    pub fn setPeerAccepting(self: *Self, index_idx: u16, value: bool) void {
+        self.peer_accepting[index_idx].value.store(value, .release);
     }
 
     /// Initializes a ring and its related stuff for a thread with the given ring index.

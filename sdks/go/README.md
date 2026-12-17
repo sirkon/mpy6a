@@ -362,20 +362,23 @@ an untagged meta-test that rejects empty skip reasons, rejects direct skips in
 acceptance-tagged tests without a `src/*.zig` reference or known mechanism name,
 and does not flag dynamic helper skip reasons.
 
-The remaining skipped integration tests are placeholders for the two
-out-of-scope production mechanisms (the survivor-side isolation/capture
-mechanisms are wired and active):
+The remaining skipped integration tests are placeholders for the single
+out-of-scope `replica-catch-up` prerequisite (`OP_DELIVER_LOG` delivery paired
+with durable consensus WAL recovery through `IndexLogic.recover(tails)`). The
+survivor-side isolation/capture mechanisms and restart-self-isolation startup
+wiring are wired and active:
 
 | Test | Scenario | Missing production mechanism | Source references |
 | --- | --- | --- | --- |
-| `TestSessionLifecycleKillAndRestartWholeShard` | Phase 4.6 kill and restart whole shard | `beginRestart`/`restartIsolate` startup wiring | `src/consensus_driver.zig` |
-| `TestQuorumIsolationHostReturnSelfIsolate` | Phase 6.1 failed host returns | `beginRestart`/`restartIsolate` startup wiring | `src/consensus_driver.zig` |
-| `TestQuorumIsolationLossOfQuorumPostRecoveryPhantom` | Phase 6.3 post-recovery phantom half | `OP_DELIVER_LOG` catch-up/rejoin | `src/cluster_transport.zig`, `src/index.zig`, `src/consensus_driver.zig` |
-| `TestQuorumIsolationFastRestartWithoutNeighborIsolation` | Phase 6.4 fast restart without neighbor isolation | `beginRestart`/`restartIsolate` startup wiring | `src/consensus_driver.zig` |
+| `TestSessionLifecycleKillAndRestartWholeShard` | Phase 4.6 kill and restart whole shard | `OP_DELIVER_LOG` catch-up plus durable consensus WAL recovery (`IndexLogic.recover(tails)`) | `src/cluster_transport.zig`, `src/index.zig`, `src/consensus_driver.zig` |
+| `TestQuorumIsolationHostReturnSelfIsolate` | Phase 6.1 failed host returns | `OP_DELIVER_LOG` catch-up plus durable consensus WAL recovery (`IndexLogic.recover(tails)`) | `src/cluster_transport.zig`, `src/index.zig`, `src/consensus_driver.zig` |
+| `TestQuorumIsolationLossOfQuorumPostRecoveryPhantom` | Phase 6.3 post-recovery phantom half | `OP_DELIVER_LOG` catch-up plus durable consensus WAL recovery (`IndexLogic.recover(tails)`) | `src/cluster_transport.zig`, `src/index.zig`, `src/consensus_driver.zig` |
 
-The Phase 4.1-4.5, Phase 5.1-5.4, Phase 6.2, and Phase 6.3 refusal-half
-scenarios run actively. The lifecycle scenarios synchronize on the stable JSON
-lifecycle events (`isolation_start`, `isolation_capture_step`,
+The Phase 4.1-4.5, Phase 5.1-5.4, Phase 6.2, Phase 6.3 refusal-half, and
+Phase 6.4 fast-restart-without-neighbor-isolation scenarios run actively. The
+restart-startup scenarios emit and assert the structured `startup_recovery` and
+`self_isolate` branch/completion records; the lifecycle scenarios synchronize
+on the stable JSON lifecycle events (`isolation_start`, `isolation_capture_step`,
 `isolation_capture_finish`, `isolation_finish`) on the author and replica and
 on the structured `consensus replica applied` debug record before killing a
 host. The harness uses `compensation_delay = 1s` rather than the design
@@ -385,9 +388,9 @@ sketch's 500ms because the production validator accepts whole seconds only; see
 ### Scenario mapping and follow-ups
 
 `docs/integration-testing-followups.md` at the repository root records the full
-scenario-to-test mapping, the two remaining out-of-scope production mechanisms,
+scenario-to-test mapping, the remaining out-of-scope production prerequisite,
 cleanup coverage, and the order for replacing each skip with an active scenario
-body as restart-self-isolation and catch-up wiring land.
+body as replica catch-up and durable consensus recovery land.
 
 Formatting, vetting, race tests, and fuzz smoke tests:
 

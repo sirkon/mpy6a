@@ -31,6 +31,10 @@ const (
 	clusterLogEventSelfIsolate     clusterLogEventName = "self_isolate"
 	clusterLogEventBusyStateUpdate clusterLogEventName = "busy_state_update"
 	clusterLogEventReplicaApplyLog clusterLogEventName = "consensus replica applied"
+
+	clusterLogEventStartupRecovery     clusterLogEventName = "startup_recovery"
+	clusterLogEventSelfIsolateBranch   clusterLogEventName = "self_isolate_branch"
+	clusterLogEventSelfIsolateComplete clusterLogEventName = "self_isolate_completed"
 )
 
 // clusterLogRecord is one parsed structured JSON log line. Non-JSON lines, such
@@ -76,6 +80,105 @@ func (r clusterLogRecord) fieldString(name string) string {
 	default:
 		return fmt.Sprint(x)
 	}
+}
+
+// fieldBool returns one top-level boolean field when it is a JSON boolean.
+func (r clusterLogRecord) fieldBool(name string) (bool, bool) {
+	v, ok := r.Fields[name]
+	if !ok {
+		return false, false
+	}
+	b, ok := v.(bool)
+	return b, ok
+}
+
+// hasStartupRecoveryFields verifies the restart-self-isolation startup record
+// contract from designs/restart-self-isolation.md: ring_idx, index_idx,
+// host_id, state, epoch, durable_prior_state and restart_phase, with a JSON
+// boolean durable flag and textual state/phase fields.
+func (r clusterLogRecord) hasStartupRecoveryFields() bool {
+	for _, field := range []string{
+		"ring_idx", "index_idx", "host_id", "state", "epoch",
+		"durable_prior_state", "restart_phase",
+	} {
+		if _, ok := r.Fields[field]; !ok {
+			return false
+		}
+	}
+	if _, ok := r.Fields["state"].(string); !ok {
+		return false
+	}
+	if _, ok := r.fieldBool("durable_prior_state"); !ok {
+		return false
+	}
+	if phase, ok := r.Fields["restart_phase"].(string); !ok || phase == "" {
+		return false
+	}
+	for _, field := range []string{"ring_idx", "index_idx", "host_id", "epoch"} {
+		if r.fieldString(field) == "" {
+			return false
+		}
+	}
+	return true
+}
+
+// hasSelfIsolateBranchFields verifies the branch selection record contract:
+// message restart_self_isolate, event self_isolate, the common identity and
+// epoch fields, cutoff/point fields and a known branch value.
+func (r clusterLogRecord) hasSelfIsolateBranchFields() bool {
+	if r.Message != "restart_self_isolate" {
+		return false
+	}
+	for _, field := range []string{
+		"ring_idx", "index_idx", "lost_host_id", "epoch",
+		"cutoff", "point_host", "point_slice", "branch",
+	} {
+		if _, ok := r.Fields[field]; !ok {
+			return false
+		}
+	}
+	for _, field := range []string{"ring_idx", "index_idx", "lost_host_id", "epoch", "point_host"} {
+		if r.fieldString(field) == "" {
+			return false
+		}
+	}
+	if _, ok := r.Fields["cutoff"].(string); !ok {
+		return false
+	}
+	if _, ok := r.Fields["point_slice"].(string); !ok {
+		return false
+	}
+	branch, ok := r.Fields["branch"].(string)
+	if !ok {
+		return false
+	}
+	return branch == "immediate_finalization" || branch == "await_capture_finish"
+}
+
+// hasSelfIsolateCompletionFields verifies the finalization follow-up record:
+// event self_isolate, message restart_self_isolate, outcome applied and
+// restart_phase operational with the identity and epoch fields.
+func (r clusterLogRecord) hasSelfIsolateCompletionFields() bool {
+	if r.Message != "restart_self_isolate" {
+		return false
+	}
+	for _, field := range []string{
+		"ring_idx", "index_idx", "lost_host_id", "epoch",
+		"outcome", "restart_phase",
+	} {
+		if _, ok := r.Fields[field]; !ok {
+			return false
+		}
+	}
+	if r.fieldString("outcome") != "applied" || r.fieldString("restart_phase") != "operational" {
+		return false
+	}
+	for _, field := range []string{"ring_idx", "index_idx", "lost_host_id", "epoch"} {
+		if r.fieldString(field) == "" {
+			return false
+		}
+	}
+	return true
 }
 
 // hasStableLifecycleFields verifies the stable structured-log contract from
@@ -159,11 +262,25 @@ func clusterLogRecordMatchesEvent(r clusterLogRecord, name clusterLogEventName) 
 	msg := r.Message
 	switch name {
 	case clusterLogEventStartup:
+		// Startup readiness is distinct from the diagnostic startup_recovery
+		// lifecycle record: the latter must never satisfy a readiness waiter.
+		if event == string(clusterLogEventStartupRecovery) ||
+			msg == string(clusterLogEventStartupRecovery) {
+			return false
+		}
 		if event == "startup" || event == "front started" || event == "accept armed" ||
-			strings.HasPrefix(event, "startup_") {
+			event == "peer accept armed" || strings.HasPrefix(event, "startup_") {
 			return true
 		}
-		return msg == "front started" || msg == "accept armed" || msg == "startup"
+		return msg == "front started" || msg == "accept armed" || msg == "peer accept armed" || msg == "startup"
+	case clusterLogEventStartupRecovery:
+		return (event == string(clusterLogEventStartupRecovery) ||
+			msg == string(clusterLogEventStartupRecovery)) &&
+			r.hasStartupRecoveryFields()
+	case clusterLogEventSelfIsolateBranch:
+		return event == "self_isolate" && r.hasSelfIsolateBranchFields()
+	case clusterLogEventSelfIsolateComplete:
+		return event == "self_isolate" && r.hasSelfIsolateCompletionFields()
 	case clusterLogEventIsolationStart:
 		return (event == "isolation_start" || msg == "isolation_start") &&
 			r.hasStableLifecycleFields("isolation_start")
@@ -556,11 +673,15 @@ func TestClusterLogParserNamedEventWaiters(t *testing.T) {
 	defer parser.close()
 
 	lines := []string{
+		// The diagnostic restart startup record precedes readiness and must
+		// not satisfy the startup readiness waiter.
+		`{"level":"I","message":"startup_recovery","event":"startup_recovery","ring_idx":0,"index_idx":0,"host_id":0,"state":"3","epoch":0,"durable_prior_state":true,"restart_phase":"isolating"}`,
 		`{"level":"I","message":"front started","ring_idx":0}`,
 		`{"level":"I","event":"isolation_start","ring_idx":0,"index_idx":0,"lost_host_id":1,"epoch":2,"cutoff":"2","point_host":1,"point_slice":"1","phase":"commit","outcome":"applied"}`,
-		`{"level":"I","message":"restart_self_isolate","branch":"immediate_finalization"}`,
+		`{"level":"I","event":"self_isolate","message":"restart_self_isolate","ring_idx":0,"index_idx":0,"lost_host_id":1,"epoch":2,"cutoff":"2","point_host":1,"point_slice":"4","branch":"immediate_finalization"}`,
 		`{"level":"I","event":"isolation_capture_finish","ring_idx":0,"index_idx":0,"lost_host_id":1,"epoch":2,"point_host":1,"point_slice":"3","kind":"capture_finish","n":0,"phase":"apply","outcome":"applied"}`,
 		`{"level":"I","event":"isolation_finish","ring_idx":0,"index_idx":0,"lost_host_id":1,"epoch":2,"phase":"apply","outcome":"applied"}`,
+		`{"level":"I","event":"self_isolate","message":"restart_self_isolate","ring_idx":0,"index_idx":0,"lost_host_id":1,"epoch":2,"outcome":"applied","restart_phase":"operational"}`,
 		`{"level":"I","message":"client reported its load","force":"red"}`,
 	}
 	for _, line := range lines {
@@ -570,12 +691,28 @@ func TestClusterLogParserNamedEventWaiters(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 
+	startupRecovery, err := parser.waitForNamedEvent(ctx, 0, clusterLogEventStartupRecovery)
+	if err != nil {
+		t.Fatalf("startup_recovery waiter: %v", err)
+	}
+	if startupRecovery.fieldString("host_id") != "0" ||
+		startupRecovery.fieldString("state") != "3" ||
+		startupRecovery.fieldString("restart_phase") != "isolating" {
+		t.Fatalf("startup_recovery fields: %+v", startupRecovery.Fields)
+	}
+	if durable, ok := startupRecovery.fieldBool("durable_prior_state"); !ok || !durable {
+		t.Fatalf("startup_recovery durable_prior_state: %+v", startupRecovery.Fields)
+	}
+
 	startup, err := parser.waitForNamedEvent(ctx, 0, clusterLogEventStartup)
 	if err != nil {
 		t.Fatalf("startup waiter: %v", err)
 	}
 	if startup.Message != "front started" {
-		t.Fatalf("startup = %+v", startup)
+		t.Fatalf("startup waiter matched %+v, want front started readiness", startup)
+	}
+	if startup.Index <= startupRecovery.Index {
+		t.Fatalf("startup waiter index %d must follow startup_recovery index %d", startup.Index, startupRecovery.Index)
 	}
 	start, err := parser.waitForNamedEvent(ctx, startup.Index+1, clusterLogEventIsolationStart)
 	if err != nil {
@@ -585,12 +722,16 @@ func TestClusterLogParserNamedEventWaiters(t *testing.T) {
 	if start.fieldString("lost_host_id") != "1" || start.fieldString("epoch") != "2" {
 		t.Fatalf("isolation_start fields: %+v", start.Fields)
 	}
-	self, err := parser.waitForNamedEvent(ctx, start.Index+1, clusterLogEventSelfIsolate)
+	self, err := parser.waitForNamedEvent(ctx, start.Index+1, clusterLogEventSelfIsolateBranch)
 	if err != nil {
-		t.Fatalf("self_isolate waiter: %v", err)
+		t.Fatalf("self_isolate branch waiter: %v", err)
 	}
 	if self.fieldString("branch") != "immediate_finalization" {
 		t.Fatalf("self_isolate branch = %q", self.fieldString("branch"))
+	}
+	if self.fieldString("lost_host_id") != "1" || self.fieldString("cutoff") != "2" ||
+		self.fieldString("point_host") != "1" || self.fieldString("point_slice") != "4" {
+		t.Fatalf("self_isolate branch fields: %+v", self.Fields)
 	}
 	finish, err := parser.waitForNamedEvent(ctx, self.Index+1, clusterLogEventCaptureFinish)
 	if err != nil {
@@ -605,12 +746,104 @@ func TestClusterLogParserNamedEventWaiters(t *testing.T) {
 		t.Fatalf("isolation_finish waiter: %v", err)
 	}
 	clusterLogRequireStableLifecycle(t, isoFinish, "isolation_finish", "apply", "applied")
-	busy, err := parser.waitForNamedEvent(ctx, isoFinish.Index+1, clusterLogEventBusyStateUpdate)
+	completion, err := parser.waitForNamedEvent(ctx, isoFinish.Index+1, clusterLogEventSelfIsolateComplete)
+	if err != nil {
+		t.Fatalf("self_isolate completion waiter: %v", err)
+	}
+	if completion.eventName() != "self_isolate" ||
+		completion.fieldString("outcome") != "applied" ||
+		completion.fieldString("restart_phase") != "operational" {
+		t.Fatalf("self_isolate completion fields: %+v", completion.Fields)
+	}
+	if !clusterLogRecordMatchesEvent(completion, clusterLogEventSelfIsolate) {
+		t.Fatalf("broad self_isolate matcher must keep matching the completion record: %+v", completion.Fields)
+	}
+	busy, err := parser.waitForNamedEvent(ctx, completion.Index+1, clusterLogEventBusyStateUpdate)
 	if err != nil {
 		t.Fatalf("busy state waiter: %v", err)
 	}
 	if busy.fieldString("force") != "red" {
 		t.Fatalf("busy force = %q", busy.fieldString("force"))
+	}
+}
+
+func TestClusterLogParserRestartLifecycleContract(t *testing.T) {
+	parser := newClusterLogParser()
+	defer parser.close()
+
+	lines := []string{
+		// Missing required field and wrong durable type must not match.
+		`{"level":"I","message":"startup_recovery","event":"startup_recovery","ring_idx":0,"index_idx":0,"host_id":0,"state":"3","epoch":0,"restart_phase":"isolating"}`,
+		`{"level":"I","message":"startup_recovery","event":"startup_recovery","ring_idx":0,"index_idx":0,"host_id":0,"state":"3","epoch":0,"durable_prior_state":"true","restart_phase":"isolating"}`,
+		// Branch missing point_slice, unknown branch and valid branch.
+		`{"level":"I","event":"self_isolate","message":"restart_self_isolate","ring_idx":0,"index_idx":0,"lost_host_id":0,"epoch":1,"cutoff":"3","point_host":0,"branch":"immediate_finalization"}`,
+		`{"level":"I","event":"self_isolate","message":"restart_self_isolate","ring_idx":0,"index_idx":0,"lost_host_id":0,"epoch":1,"cutoff":"3","point_host":0,"point_slice":"4","branch":"await_capture"}`,
+		// Completion with the wrong outcome and a valid completion.
+		`{"level":"I","event":"self_isolate","message":"restart_self_isolate","ring_idx":0,"index_idx":0,"lost_host_id":0,"epoch":1,"outcome":"rejected","restart_phase":"operational"}`,
+		// A startup readiness record still matches startup.
+		`{"level":"I","message":"front started","ring_idx":0}`,
+	}
+	for _, line := range lines {
+		parser.feed("stderr", []byte(line+"\n"))
+	}
+	records := parser.snapshot()
+	startupMatches := 0
+	recoveryMatches := 0
+	branchMatches := 0
+	completionMatches := 0
+	for _, record := range records {
+		if clusterLogRecordMatchesEvent(record, clusterLogEventStartup) {
+			startupMatches++
+			if record.Message != "front started" {
+				t.Fatalf("startup matcher matched non-readiness record: %+v", record)
+			}
+		}
+		if clusterLogRecordMatchesEvent(record, clusterLogEventStartupRecovery) {
+			recoveryMatches++
+		}
+		if clusterLogRecordMatchesEvent(record, clusterLogEventSelfIsolateBranch) {
+			branchMatches++
+		}
+		if clusterLogRecordMatchesEvent(record, clusterLogEventSelfIsolateComplete) {
+			completionMatches++
+		}
+	}
+	if startupMatches != 1 || recoveryMatches != 0 || branchMatches != 0 || completionMatches != 0 {
+		t.Fatalf(
+			"invalid lifecycle records matched: startup=%d recovery=%d branch=%d completion=%d",
+			startupMatches, recoveryMatches, branchMatches, completionMatches,
+		)
+	}
+
+	// Valid records satisfy their exact contracts.
+	valid := []string{
+		`{"level":"I","message":"startup_recovery","event":"startup_recovery","ring_idx":0,"index_idx":0,"host_id":0,"state":"3","epoch":0,"durable_prior_state":false,"restart_phase":"idle"}`,
+		`{"level":"I","event":"self_isolate","message":"restart_self_isolate","ring_idx":0,"index_idx":0,"lost_host_id":0,"epoch":1,"cutoff":"3","point_host":0,"point_slice":"4","branch":"await_capture_finish"}`,
+		`{"level":"I","event":"self_isolate","message":"restart_self_isolate","ring_idx":0,"index_idx":0,"lost_host_id":0,"epoch":1,"outcome":"applied","restart_phase":"operational"}`,
+	}
+	parser2 := newClusterLogParser()
+	defer parser2.close()
+	for _, line := range valid {
+		parser2.feed("stderr", []byte(line+"\n"))
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := parser2.waitForNamedEvent(ctx, 0, clusterLogEventStartupRecovery); err != nil {
+		t.Fatalf("valid startup_recovery waiter: %v", err)
+	}
+	branch, err := parser2.waitForNamedEvent(ctx, 0, clusterLogEventSelfIsolateBranch)
+	if err != nil {
+		t.Fatalf("valid branch waiter: %v", err)
+	}
+	if branch.fieldString("branch") != "await_capture_finish" {
+		t.Fatalf("valid branch = %q", branch.fieldString("branch"))
+	}
+	completion, err := parser2.waitForNamedEvent(ctx, branch.Index+1, clusterLogEventSelfIsolateComplete)
+	if err != nil {
+		t.Fatalf("valid completion waiter: %v", err)
+	}
+	if completion.fieldString("outcome") != "applied" {
+		t.Fatalf("valid completion = %+v", completion.Fields)
 	}
 }
 

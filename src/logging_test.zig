@@ -122,6 +122,7 @@ test "structured JSON sink writes one complete object per line" {
         .{ .name = "point_slice", .value = .{ .string = "12345678901234567890" } },
         .{ .name = "phase", .value = .{ .string = "commit" } },
         .{ .name = "outcome", .value = .{ .string = "applied" } },
+        .{ .name = "durable_prior_state", .value = .{ .boolean = true } },
     };
     file.writeStructured(&logger.logger, "isolation_start", &fields);
 
@@ -169,6 +170,7 @@ test "structured JSON sink writes one complete object per line" {
             try std.testing.expectEqualStrings("12345678901234567890", obj.get("point_slice").?.string);
             try std.testing.expectEqualStrings("commit", obj.get("phase").?.string);
             try std.testing.expectEqualStrings("applied", obj.get("outcome").?.string);
+            try std.testing.expect(obj.get("durable_prior_state").?.bool);
         } else {
             try std.testing.expectEqualStrings("isolation_capture_step", obj.get("event").?.string);
             try std.testing.expectEqualStrings("capture_compensate", obj.get("kind").?.string);
@@ -179,4 +181,112 @@ test "structured JSON sink writes one complete object per line" {
         count += 1;
     }
     try std.testing.expectEqual(@as(usize, 2), count);
+}
+
+test "structured startup and self-isolate lifecycle records match the JSONL contract" {
+    var cfg: config.Config = .{ .wal = .{ .shmem = .{ .shm = "shm", .dir = "wal" } } };
+    cfg.logging = .{
+        .method = .{ .json = {} },
+        .pool_capacity = 64,
+        .pool_frame_size = config.bytes(1024),
+    };
+    var lt: resources.Controller = undefined;
+    try lt.init(std.testing.allocator, &cfg);
+    defer lt.deinit();
+    var logger = try lt.getInitLogger();
+    defer lt.releaseLogger(logger);
+
+    var capture = try StderrCapture.begin();
+    defer capture.cancel();
+
+    const startup_fields = [_]file.Field{
+        .{ .name = "event", .value = .{ .string = "startup_recovery" } },
+        .{ .name = "ring_idx", .value = .{ .uint = 3 } },
+        .{ .name = "index_idx", .value = .{ .uint = 2 } },
+        .{ .name = "host_id", .value = .{ .uint = 1 } },
+        .{ .name = "state", .value = .{ .string = "340282366920938463463374607431768211455" } },
+        .{ .name = "epoch", .value = .{ .uint = 7 } },
+        .{ .name = "durable_prior_state", .value = .{ .boolean = true } },
+        .{ .name = "restart_phase", .value = .{ .string = "isolating" } },
+    };
+    file.writeStructured(&logger.logger, "startup_recovery", &startup_fields);
+
+    const branch_fields = [_]file.Field{
+        .{ .name = "event", .value = .{ .string = "self_isolate" } },
+        .{ .name = "ring_idx", .value = .{ .uint = 3 } },
+        .{ .name = "index_idx", .value = .{ .uint = 2 } },
+        .{ .name = "lost_host_id", .value = .{ .uint = 1 } },
+        .{ .name = "epoch", .value = .{ .uint = 7 } },
+        .{ .name = "cutoff", .value = .{ .string = "12345678901234567890" } },
+        .{ .name = "point_host", .value = .{ .uint = 2 } },
+        .{ .name = "point_slice", .value = .{ .string = "12345678901234567891" } },
+        .{ .name = "branch", .value = .{ .string = "immediate_finalization" } },
+    };
+    file.writeStructured(&logger.logger, "restart_self_isolate", &branch_fields);
+
+    const complete_fields = [_]file.Field{
+        .{ .name = "event", .value = .{ .string = "self_isolate" } },
+        .{ .name = "ring_idx", .value = .{ .uint = 3 } },
+        .{ .name = "index_idx", .value = .{ .uint = 2 } },
+        .{ .name = "lost_host_id", .value = .{ .uint = 1 } },
+        .{ .name = "epoch", .value = .{ .uint = 7 } },
+        .{ .name = "outcome", .value = .{ .string = "applied" } },
+        .{ .name = "restart_phase", .value = .{ .string = "operational" } },
+    };
+    file.writeStructured(&logger.logger, "restart_self_isolate", &complete_fields);
+
+    const text = try capture.finish();
+    defer std.testing.allocator.free(text);
+
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var count: usize = 0;
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \r");
+        if (line.len == 0) continue;
+        try std.testing.expectEqual(@as(u8, '{'), line[0]);
+        try std.testing.expectEqual(@as(u8, '}'), line[line.len - 1]);
+
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, line, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value == .object);
+        const obj = parsed.value.object;
+        switch (count) {
+            0 => {
+                try std.testing.expectEqualStrings("startup_recovery", obj.get("event").?.string);
+                try std.testing.expectEqualStrings("startup_recovery", obj.get("message").?.string);
+                try std.testing.expectEqual(@as(i64, 3), obj.get("ring_idx").?.integer);
+                try std.testing.expectEqual(@as(i64, 2), obj.get("index_idx").?.integer);
+                try std.testing.expectEqual(@as(i64, 1), obj.get("host_id").?.integer);
+                try std.testing.expectEqualStrings(
+                    "340282366920938463463374607431768211455",
+                    obj.get("state").?.string,
+                );
+                try std.testing.expectEqual(@as(i64, 7), obj.get("epoch").?.integer);
+                try std.testing.expect(obj.get("durable_prior_state").?.bool);
+                try std.testing.expectEqualStrings("isolating", obj.get("restart_phase").?.string);
+            },
+            1 => {
+                try std.testing.expectEqualStrings("self_isolate", obj.get("event").?.string);
+                try std.testing.expectEqualStrings("restart_self_isolate", obj.get("message").?.string);
+                try std.testing.expectEqual(@as(i64, 3), obj.get("ring_idx").?.integer);
+                try std.testing.expectEqual(@as(i64, 2), obj.get("index_idx").?.integer);
+                try std.testing.expectEqual(@as(i64, 1), obj.get("lost_host_id").?.integer);
+                try std.testing.expectEqual(@as(i64, 7), obj.get("epoch").?.integer);
+                try std.testing.expectEqualStrings("12345678901234567890", obj.get("cutoff").?.string);
+                try std.testing.expectEqual(@as(i64, 2), obj.get("point_host").?.integer);
+                try std.testing.expectEqualStrings("12345678901234567891", obj.get("point_slice").?.string);
+                try std.testing.expectEqualStrings("immediate_finalization", obj.get("branch").?.string);
+            },
+            2 => {
+                try std.testing.expectEqualStrings("self_isolate", obj.get("event").?.string);
+                try std.testing.expectEqualStrings("applied", obj.get("outcome").?.string);
+                try std.testing.expectEqualStrings("operational", obj.get("restart_phase").?.string);
+                try std.testing.expectEqual(@as(i64, 1), obj.get("lost_host_id").?.integer);
+                try std.testing.expectEqual(@as(i64, 7), obj.get("epoch").?.integer);
+            },
+            else => return error.UnexpectedRecord,
+        }
+        count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 3), count);
 }

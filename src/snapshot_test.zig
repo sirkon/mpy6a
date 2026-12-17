@@ -1941,7 +1941,6 @@ test "cleanup unlinks both files, closes the live fd and tolerates absences" {
     try std.testing.expectEqual(f.ctrl.snapshot_slots.tasks.len, f.ctrl.snapshot_slots.freeCount());
 }
 
-
 test "snapshot restore of an unfinished chain resumes from its moved position" {
     const testing = std.testing;
     const hosts = 3;
@@ -2069,4 +2068,695 @@ test "snapshot restore of an unfinished chain resumes from its moved position" {
         },
         else => return error.ExpectedCapture,
     }
+}
+
+test "snapshot restore preserves a finished self-authored chain and its ownership" {
+    const testing = std.testing;
+    const hosts = 3;
+
+    var src_tmp = testing.tmpDir(.{});
+    defer src_tmp.cleanup();
+    const src_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{src_tmp.sub_path[0..]});
+    defer testing.allocator.free(src_dir);
+
+    var dumps: [hosts]std.ArrayList(u8) = @splat(.empty);
+    defer for (&dumps) |*d| d.deinit(testing.allocator);
+    var src_states: [hosts]u128 = @splat(0);
+
+    {
+        const src_cfg = try file.testConfig(src_dir, hosts, 0, .{});
+        var src_ctrl: resources.Controller = undefined;
+        try src_ctrl.init(testing.allocator, &src_cfg);
+        defer src_ctrl.deinit();
+        var src_consensus = try src_ctrl.initConsensus(hosts, src_cfg.ring_ops_exponent);
+        defer src_ctrl.deinitConsensus(&src_consensus);
+
+        var sets: [hosts]state.IndexState = undefined;
+        for (&sets) |*st| try src_ctrl.initIndexState(st);
+        defer for (&sets) |*st| src_ctrl.deinitIndexState(st);
+
+        sets[1].state = 5;
+        sets[1].terminal = 3;
+        src_states[1] = sets[1].state;
+
+        var members = [_]u128{ 1, 3, 5 };
+        var chains = [_]state.ChainPersisted{.{
+            .key = .{ .lost_host = 1, .epoch = 0 },
+            .terminal = 3,
+            .position = 2,
+            .last_host = 1,
+            .last_state = 5,
+            .finished = true,
+            .members = &members,
+            .parked = &.{},
+        }};
+        const persisted = state.LogPersisted{ .chains = &chains };
+
+        // The finished chain lives in the lost host's own snapshot: host 1's
+        // log replica is the opening isolate author, so ownership derives the
+        // self-authored predicate after restore.
+        try src_ctrl.dumpIndexState(&sets[1], &persisted, &dumps[1]);
+        try src_ctrl.dumpIndexState(&sets[0], &.{}, &dumps[0]);
+    }
+
+    var tgt_tmp = testing.tmpDir(.{});
+    defer tgt_tmp.cleanup();
+    const tgt_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tgt_tmp.sub_path[0..]});
+    defer testing.allocator.free(tgt_dir);
+    const tgt_cfg = try file.testConfig(tgt_dir, hosts, 0, .{});
+
+    var tgt_ctrl: resources.Controller = undefined;
+    try tgt_ctrl.init(testing.allocator, &tgt_cfg);
+    defer tgt_ctrl.deinit();
+    var consensus = try tgt_ctrl.initConsensus(hosts, tgt_cfg.ring_ops_exponent);
+    defer tgt_ctrl.deinitConsensus(&consensus);
+
+    var sets: [hosts]state.IndexState = undefined;
+    for (&sets) |*st| try tgt_ctrl.initIndexState(st);
+    defer for (&sets) |*st| tgt_ctrl.deinitIndexState(st);
+    var ptrs: [hosts]*state.IndexState = undefined;
+    for (&sets, 0..) |*st, i| ptrs[i] = st;
+
+    var logic = consensus_driver.IndexLogic.init(&tgt_ctrl, &consensus, &ptrs, 0);
+    defer logic.deinitIsolation();
+    logic.beginRecovery();
+
+    for (0..2) |host| {
+        var loaded = try tgt_ctrl.loadIndexState(dumps[host].items);
+        tgt_ctrl.deinitIndexState(&sets[host]);
+        sets[host] = loaded.st;
+        sets[host].state = src_states[host];
+        tgt_ctrl.installLogPersisted(
+            logic.logs,
+            @intCast(host),
+            &loaded.log,
+        ) catch |err| {
+            tgt_ctrl.freeLogPersisted(&loaded.log);
+            return err;
+        };
+        tgt_ctrl.freeLogPersisted(&loaded.log);
+    }
+
+    const ownership = logic.chainOwnership(1, 0) orelse return error.MissingRecoveredChain;
+    try testing.expectEqual(@as(u8, 1), ownership.author);
+    try testing.expect(ownership.isSelfAuthored());
+    try testing.expect(logic.isSelfAuthoredChain(1, 0));
+    const recovered = ownership.chain;
+    try testing.expect(recovered.finished);
+    try testing.expectEqual(@as(u32, 2), recovered.position);
+    try testing.expectEqual(@as(u8, 1), recovered.last_host);
+    try testing.expectEqual(@as(u128, 5), recovered.last_state);
+    try testing.expectEqual(@as(usize, 3), recovered.members.items.len);
+
+    // Finished chains are restored as finished: the recovery scan creates no
+    // drive and the chain is never driven again.
+    var view = consensus_driver.SurvivorView{};
+    view.reachable.set(0);
+    view.reachable.set(2);
+    view.silent.set(1);
+    try testing.expect(try logic.resumeRecoveredChains(view, 20));
+    try testing.expectEqual(@as(usize, 0), logic.isolation.chains.items.len);
+    try testing.expectEqual(@as(usize, 0), logic.isolation.targets.items.len);
+    const tail_before = logic.logs[1].status.tail;
+    try testing.expect((try logic.onChainTick(100)) == null);
+    try testing.expectEqual(tail_before, logic.logs[1].status.tail);
+    try testing.expect(logic.chainOf(1, 0).?.finished);
+}
+
+/// Applies one self-authored restart chain plan through the normal decision
+/// and application path on the restored index driver.
+fn applyRestoredOwnPlan(logic: *consensus_driver.IndexLogic, seq: *const consensus_driver.PlanSeq, voter: u8) !void {
+    const plan = seq.items[seq.len - 1];
+    logic.commitMutation(seq.slice(), 2, 0);
+    if (logic.logs[plan.host].statusAt(plan.position).status == .none) {
+        logic.onDecision(plan.host, voter, .{
+            .state_id = plan.slice,
+            .decision = .confirmed,
+        });
+    }
+    const nop = try logic.onMutation(plan.host, .nop);
+    logic.commitMutation(nop.slice(), 0, 0);
+    try logic.applyBatch(plan.host);
+    const log = &logic.logs[plan.host];
+    if (log.applied_head > log.status.head) {
+        const count = log.applied_head - log.status.head;
+        if (count <= log.status.len()) log.cover(@intCast(count));
+    }
+}
+
+test "snapshot restore after self-isolate apply resumes own chain without another isolate or epoch rise" {
+    const testing = std.testing;
+    const hosts = 3;
+
+    var src_tmp = testing.tmpDir(.{});
+    defer src_tmp.cleanup();
+    const src_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{src_tmp.sub_path[0..]});
+    defer testing.allocator.free(src_dir);
+
+    var dumps: [hosts]std.ArrayList(u8) = @splat(.empty);
+    defer for (&dumps) |*d| d.deinit(testing.allocator);
+    var src_states: [hosts]u128 = @splat(0);
+
+    {
+        const src_cfg = try file.testConfig(src_dir, hosts, 0, .{});
+        var src_ctrl: resources.Controller = undefined;
+        try src_ctrl.init(testing.allocator, &src_cfg);
+        defer src_ctrl.deinit();
+        var src_consensus = try src_ctrl.initConsensus(hosts, src_cfg.ring_ops_exponent);
+        defer src_ctrl.deinitConsensus(&src_consensus);
+
+        var sets: [hosts]state.IndexState = undefined;
+        for (&sets) |*st| try src_ctrl.initIndexState(st);
+        defer for (&sets) |*st| src_ctrl.deinitIndexState(st);
+
+        // Two old-epoch active sessions survived the self-isolate apply.
+        sets[0].state = 1;
+        _ = try src_ctrl.applyIndexOp(&sets[0], .{
+            .create = .{ .compensator = "marker", .payload = "a" },
+        });
+        sets[0].state = 2;
+        _ = try src_ctrl.applyIndexOp(&sets[0], .{
+            .create = .{ .compensator = "marker", .payload = "b" },
+        });
+        const terminal: u128 = sets[0].state;
+        const isolate_slice: u128 = terminal + 1;
+        sets[0].terminal = terminal;
+        sets[0].state = state.atEpochStart(sets[0].state, 1);
+        src_states[0] = sets[0].state;
+
+        var registry = [_]state.IsolationRecord{.{
+            .host = 0,
+            .epoch = 0,
+            .slice = terminal,
+            .decided = true,
+        }};
+        var members = [_]u128{isolate_slice};
+        var chains = [_]state.ChainPersisted{.{
+            .key = .{ .lost_host = 0, .epoch = 0 },
+            .terminal = terminal,
+            .position = 0,
+            .last_host = 0,
+            .last_state = isolate_slice,
+            .finished = false,
+            .members = &members,
+            .parked = &.{},
+        }};
+        const persisted = state.LogPersisted{ .registry = &registry, .chains = &chains };
+
+        // Host 0's own snapshot carries the data set, registry, and chain.
+        try src_ctrl.dumpIndexState(&sets[0], &persisted, &dumps[0]);
+        try src_ctrl.dumpIndexState(&sets[1], &.{}, &dumps[1]);
+        try src_ctrl.dumpIndexState(&sets[2], &.{}, &dumps[2]);
+    }
+
+    var tgt_tmp = testing.tmpDir(.{});
+    defer tgt_tmp.cleanup();
+    const tgt_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tgt_tmp.sub_path[0..]});
+    defer testing.allocator.free(tgt_dir);
+    var tgt_cfg = try file.testConfig(tgt_dir, hosts, 0, .{});
+    const restart_peers = [_][]const u8{ "127.0.0.1", "127.0.0.1", "127.0.0.1" };
+    tgt_cfg.cluster = .{ .peer_port = 0, .peers = &restart_peers };
+
+    var tgt_ctrl: resources.Controller = undefined;
+    try tgt_ctrl.init(testing.allocator, &tgt_cfg);
+    defer tgt_ctrl.deinit();
+    var consensus = try tgt_ctrl.initConsensus(hosts, tgt_cfg.ring_ops_exponent);
+    defer tgt_ctrl.deinitConsensus(&consensus);
+
+    var sets: [hosts]state.IndexState = undefined;
+    for (&sets) |*st| try tgt_ctrl.initIndexState(st);
+    defer for (&sets) |*st| tgt_ctrl.deinitIndexState(st);
+    var ptrs: [hosts]*state.IndexState = undefined;
+    for (&sets, 0..) |*st, i| ptrs[i] = st;
+
+    var logic = consensus_driver.IndexLogic.init(&tgt_ctrl, &consensus, &ptrs, 0);
+    defer logic.deinitIsolation();
+    logic.beginRecovery();
+
+    for (0..hosts) |host| {
+        var loaded = try tgt_ctrl.loadIndexState(dumps[host].items);
+        tgt_ctrl.deinitIndexState(&sets[host]);
+        sets[host] = loaded.st;
+        sets[host].state = src_states[host];
+        tgt_ctrl.installLogPersisted(logic.logs, @intCast(host), &loaded.log) catch |err| {
+            tgt_ctrl.freeLogPersisted(&loaded.log);
+            return err;
+        };
+        tgt_ctrl.freeLogPersisted(&loaded.log);
+    }
+
+    const terminal: u128 = 2;
+    try testing.expectEqual(@as(u32, 1), state.epochOf(sets[0].state));
+    try testing.expectEqual(terminal, sets[0].terminal);
+    try testing.expectEqual(@as(usize, 2), sets[0].order.len());
+    const recovered = logic.chainOwnership(0, 0) orelse return error.MissingRecoveredChain;
+    try testing.expect(recovered.isSelfAuthored());
+    try testing.expect(!recovered.chain.finished);
+
+    logic.beginRestart(0);
+    try testing.expectEqual(consensus_driver.RestartPhase.finalizing, logic.restartPhase());
+    try testing.expectEqual(consensus_driver.RestartBranch.immediate_finalization, logic.restart_probe.branch);
+    try testing.expect(!logic.restart_probe.finalized);
+    try testing.expect(!logic.recoveryDone());
+    // Crash recovery must not author a second self_isolate.
+    try testing.expectEqual(@as(u64, 1), logic.logs[0].status.tail);
+    try testing.expectEqual(@as(u32, 1), state.epochOf(sets[0].state));
+
+    const capture_seq = (try logic.onChainTick(1_000_000_000)).?;
+    const capture_plan = capture_seq.items[capture_seq.len - 1];
+    var capture_reader = binary.Reader.init(capture_plan.body);
+    const capture_decoded = try consensus_driver.decodeLogBody(&capture_reader, &.{});
+    switch (capture_decoded.op) {
+        .capture => |record| {
+            try testing.expectEqual(@as(u8, 0), record.lost_host_id);
+            try testing.expectEqual(@as(u32, 2), record.n);
+        },
+        else => return error.ExpectedCapture,
+    }
+    try applyRestoredOwnPlan(&logic, &capture_seq, 1);
+    try testing.expectEqual(@as(usize, 0), sets[0].order.len());
+    try testing.expectEqual(@as(usize, 2), sets[0].replay_queue.count());
+    try testing.expectEqual(@as(u32, 1), state.epochOf(sets[0].state));
+    try testing.expectEqual(terminal, sets[0].terminal);
+
+    const finish_seq = (try logic.onChainTick(1_000_000_500)).?;
+    const finish_plan = finish_seq.items[finish_seq.len - 1];
+    var finish_reader = binary.Reader.init(finish_plan.body);
+    const finish_decoded = try consensus_driver.decodeLogBody(&finish_reader, &.{});
+    switch (finish_decoded.op) {
+        .capture_finish => |record| {
+            try testing.expectEqual(@as(u8, 0), record.lost_host_id);
+            try testing.expectEqual(capture_plan.slice, record.host_state_id);
+        },
+        else => return error.ExpectedCaptureFinish,
+    }
+    try applyRestoredOwnPlan(&logic, &finish_seq, 1);
+
+    try testing.expectEqual(consensus_driver.RestartPhase.operational, logic.restartPhase());
+    try testing.expect(logic.restart_probe.finalized);
+    try testing.expect(logic.chainOf(0, 0).?.finished);
+    try testing.expectEqual(@as(u64, 1), logic.logs[0].status.tail);
+    try testing.expectEqual(@as(u64, 0), logic.logs[0].applied_head);
+    try testing.expectEqual(@as(u32, 1), state.epochOf(sets[0].state));
+    try testing.expectEqual(terminal, sets[0].terminal);
+    try testing.expectEqual(@as(usize, 2), sets[0].replay_queue.count());
+    // The survivor recovery gate stays closed for the Phase 4 startup step.
+    try testing.expect(!logic.recoveryDone());
+    try testing.expect((try logic.onChainTick(2_000_000_000)) == null);
+    try testing.expectEqual(@as(u64, 1), logic.logs[0].status.tail);
+}
+
+test "snapshot restore of a finished self-authored chain finalizes idempotently" {
+    const testing = std.testing;
+    const hosts = 3;
+
+    var src_tmp = testing.tmpDir(.{});
+    defer src_tmp.cleanup();
+    const src_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{src_tmp.sub_path[0..]});
+    defer testing.allocator.free(src_dir);
+
+    var dumps: [hosts]std.ArrayList(u8) = @splat(.empty);
+    defer for (&dumps) |*d| d.deinit(testing.allocator);
+    var src_states: [hosts]u128 = @splat(0);
+
+    const terminal: u128 = 3;
+    const new_epoch_start = state.atEpochStart(4, 1);
+    const finish_slice = new_epoch_start + 2;
+
+    {
+        const src_cfg = try file.testConfig(src_dir, hosts, 0, .{});
+        var src_ctrl: resources.Controller = undefined;
+        try src_ctrl.init(testing.allocator, &src_cfg);
+        defer src_ctrl.deinit();
+        var src_consensus = try src_ctrl.initConsensus(hosts, src_cfg.ring_ops_exponent);
+        defer src_ctrl.deinitConsensus(&src_consensus);
+
+        var sets: [hosts]state.IndexState = undefined;
+        for (&sets) |*st| try src_ctrl.initIndexState(st);
+        defer for (&sets) |*st| src_ctrl.deinitIndexState(st);
+
+        sets[0].terminal = terminal;
+        sets[0].state = new_epoch_start;
+        src_states[0] = sets[0].state;
+
+        var registry = [_]state.IsolationRecord{.{
+            .host = 0,
+            .epoch = 0,
+            .slice = terminal,
+            .decided = true,
+        }};
+        var members = [_]u128{ 1, finish_slice };
+        var chains = [_]state.ChainPersisted{.{
+            .key = .{ .lost_host = 0, .epoch = 0 },
+            .terminal = terminal,
+            .position = 1,
+            .last_host = 0,
+            .last_state = finish_slice,
+            .finished = true,
+            .members = &members,
+            .parked = &.{},
+        }};
+        const persisted = state.LogPersisted{ .registry = &registry, .chains = &chains };
+
+        try src_ctrl.dumpIndexState(&sets[0], &persisted, &dumps[0]);
+        try src_ctrl.dumpIndexState(&sets[1], &.{}, &dumps[1]);
+        try src_ctrl.dumpIndexState(&sets[2], &.{}, &dumps[2]);
+    }
+
+    var tgt_tmp = testing.tmpDir(.{});
+    defer tgt_tmp.cleanup();
+    const tgt_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tgt_tmp.sub_path[0..]});
+    defer testing.allocator.free(tgt_dir);
+    var tgt_cfg = try file.testConfig(tgt_dir, hosts, 0, .{});
+    const restart_peers = [_][]const u8{ "127.0.0.1", "127.0.0.1", "127.0.0.1" };
+    tgt_cfg.cluster = .{ .peer_port = 0, .peers = &restart_peers };
+
+    var tgt_ctrl: resources.Controller = undefined;
+    try tgt_ctrl.init(testing.allocator, &tgt_cfg);
+    defer tgt_ctrl.deinit();
+    var consensus = try tgt_ctrl.initConsensus(hosts, tgt_cfg.ring_ops_exponent);
+    defer tgt_ctrl.deinitConsensus(&consensus);
+
+    var sets: [hosts]state.IndexState = undefined;
+    for (&sets) |*st| try tgt_ctrl.initIndexState(st);
+    defer for (&sets) |*st| tgt_ctrl.deinitIndexState(st);
+    var ptrs: [hosts]*state.IndexState = undefined;
+    for (&sets, 0..) |*st, i| ptrs[i] = st;
+
+    var logic = consensus_driver.IndexLogic.init(&tgt_ctrl, &consensus, &ptrs, 0);
+    defer logic.deinitIsolation();
+    logic.beginRecovery();
+
+    for (0..hosts) |host| {
+        var loaded = try tgt_ctrl.loadIndexState(dumps[host].items);
+        tgt_ctrl.deinitIndexState(&sets[host]);
+        sets[host] = loaded.st;
+        sets[host].state = src_states[host];
+        tgt_ctrl.installLogPersisted(logic.logs, @intCast(host), &loaded.log) catch |err| {
+            tgt_ctrl.freeLogPersisted(&loaded.log);
+            return err;
+        };
+        tgt_ctrl.freeLogPersisted(&loaded.log);
+    }
+
+    try testing.expect(logic.chainOwnership(0, 0).?.isSelfAuthored());
+    try testing.expect(logic.chainOf(0, 0).?.finished);
+
+    logic.beginRestart(0);
+    try testing.expectEqual(consensus_driver.RestartPhase.operational, logic.restartPhase());
+    try testing.expect(logic.restart_probe.finalized);
+    try testing.expectEqual(consensus_driver.RestartBranch.immediate_finalization, logic.restart_probe.branch);
+    try testing.expectEqual(@as(u64, 1), logic.logs[0].status.tail);
+    try testing.expectEqual(@as(u32, 1), state.epochOf(sets[0].state));
+    try testing.expectEqual(terminal, sets[0].terminal);
+    try testing.expectEqual(@as(usize, 2), logic.chainOf(0, 0).?.members.items.len);
+    try testing.expect(!logic.recoveryDone());
+
+    // Overlapping finalization calls and a chain tick stay idempotent: no
+    // second reset, no new chain command and no duplicate finish event.
+    logic.restartFinalized();
+    logic.restartCaptureFinish(0);
+    logic.reconcileRestart(0);
+    try testing.expectEqual(consensus_driver.RestartPhase.operational, logic.restartPhase());
+    try testing.expectEqual(@as(u64, 1), logic.logs[0].status.tail);
+    try testing.expect((try logic.onChainTick(100)) == null);
+    try testing.expectEqual(@as(u64, 1), logic.logs[0].status.tail);
+    try testing.expectEqual(@as(usize, 2), logic.chainOf(0, 0).?.members.items.len);
+    try testing.expect(logic.chainOf(0, 0).?.finished);
+    try testing.expect(!logic.recoveryDone());
+}
+
+// ============================================================================
+// Phase 5: wait-for-capture restart across snapshot recovery
+// ============================================================================
+
+fn seedSnapshotWaitData(ctrl: *resources.Controller, st: *state.IndexState) !u128 {
+    st.state = 1;
+    _ = try ctrl.applyIndexOp(st, .{ .create = .{ .compensator = "marker", .payload = "a" } });
+    st.state = 2;
+    _ = try ctrl.applyIndexOp(st, .{ .create = .{ .compensator = "marker", .payload = "b" } });
+    st.state = 3;
+    _ = try ctrl.applyIndexOp(st, .{ .create = .{ .compensator = "marker", .payload = "c" } });
+    st.state = 4;
+    _ = try ctrl.applyIndexOp(st, .{ .close = .{ .session_id = 1 } });
+    st.state = 5;
+    _ = try ctrl.applyIndexOp(st, .{ .repeat = .{
+        .session_id = 2,
+        .retry_time = 0x33,
+        .attempted = false,
+    } });
+    return 5;
+}
+
+test "snapshot restore of peer mid-chain isolation enters wait branch without duplicate own isolate" {
+    const testing = std.testing;
+    const hosts = 3;
+
+    var src_tmp = testing.tmpDir(.{});
+    defer src_tmp.cleanup();
+    const src_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{src_tmp.sub_path[0..]});
+    defer testing.allocator.free(src_dir);
+
+    var dumps: [hosts]std.ArrayList(u8) = @splat(.empty);
+    defer for (&dumps) |*d| d.deinit(testing.allocator);
+    var src_states: [hosts]u128 = @splat(0);
+
+    {
+        const src_cfg = try file.testConfig(src_dir, hosts, 0, .{});
+        var src_ctrl: resources.Controller = undefined;
+        try src_ctrl.init(testing.allocator, &src_cfg);
+        defer src_ctrl.deinit();
+        var src_consensus = try src_ctrl.initConsensus(hosts, src_cfg.ring_ops_exponent);
+        defer src_ctrl.deinitConsensus(&src_consensus);
+
+        var sets: [hosts]state.IndexState = undefined;
+        for (&sets) |*st| try src_ctrl.initIndexState(st);
+        defer for (&sets) |*st| src_ctrl.deinitIndexState(st);
+
+        const terminal = try seedSnapshotWaitData(&src_ctrl, &sets[0]);
+        // The peer chain already applied only the active-session capture;
+        // the pre-existing queued blob still awaits capture_compensate.
+        try src_ctrl.enqueueCapturedSessions(&sets[0], &sets[1], 1, 0x44);
+        sets[0].terminal = terminal;
+        sets[0].state = state.atEpochStart(sets[0].state, 1);
+        src_states[0] = sets[0].state;
+
+        var registry = [_]state.IsolationRecord{.{
+            .host = 0,
+            .epoch = 0,
+            .slice = terminal,
+            .decided = true,
+        }};
+        var members = [_]u128{ 1, 3 };
+        var chains = [_]state.ChainPersisted{.{
+            .key = .{ .lost_host = 0, .epoch = 0 },
+            .terminal = terminal,
+            .position = 1,
+            .last_host = 1,
+            .last_state = 3,
+            .finished = false,
+            .members = &members,
+            .parked = &.{},
+        }};
+        const persisted = state.LogPersisted{ .registry = &registry, .chains = &chains };
+        // The chain lives on host 1's log (the peer isolation author).
+        try src_ctrl.dumpIndexState(&sets[0], &.{}, &dumps[0]);
+        try src_ctrl.dumpIndexState(&sets[1], &persisted, &dumps[1]);
+        try src_ctrl.dumpIndexState(&sets[2], &.{}, &dumps[2]);
+    }
+
+    var tgt_tmp = testing.tmpDir(.{});
+    defer tgt_tmp.cleanup();
+    const tgt_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tgt_tmp.sub_path[0..]});
+    defer testing.allocator.free(tgt_dir);
+    var tgt_cfg = try file.testConfig(tgt_dir, hosts, 0, .{});
+    const restart_peers = [_][]const u8{ "127.0.0.1", "127.0.0.1", "127.0.0.1" };
+    tgt_cfg.cluster = .{ .peer_port = 0, .peers = &restart_peers };
+
+    var tgt_ctrl: resources.Controller = undefined;
+    try tgt_ctrl.init(testing.allocator, &tgt_cfg);
+    defer tgt_ctrl.deinit();
+    var consensus = try tgt_ctrl.initConsensus(hosts, tgt_cfg.ring_ops_exponent);
+    defer tgt_ctrl.deinitConsensus(&consensus);
+
+    var sets: [hosts]state.IndexState = undefined;
+    for (&sets) |*st| try tgt_ctrl.initIndexState(st);
+    defer for (&sets) |*st| tgt_ctrl.deinitIndexState(st);
+    var ptrs: [hosts]*state.IndexState = undefined;
+    for (&sets, 0..) |*st, i| ptrs[i] = st;
+
+    var logic = consensus_driver.IndexLogic.init(&tgt_ctrl, &consensus, &ptrs, 0);
+    defer logic.deinitIsolation();
+    logic.beginRecovery();
+
+    for (0..hosts) |host| {
+        var loaded = try tgt_ctrl.loadIndexState(dumps[host].items);
+        tgt_ctrl.deinitIndexState(&sets[host]);
+        sets[host] = loaded.st;
+        sets[host].state = src_states[host];
+        tgt_ctrl.installLogPersisted(logic.logs, @intCast(host), &loaded.log) catch |err| {
+            tgt_ctrl.freeLogPersisted(&loaded.log);
+            return err;
+        };
+        tgt_ctrl.freeLogPersisted(&loaded.log);
+    }
+
+    const ownership = logic.chainOwnership(0, 0) orelse return error.MissingRecoveredChain;
+    try testing.expectEqual(@as(u8, 1), ownership.author);
+    try testing.expect(!ownership.isSelfAuthored());
+    try testing.expect(!ownership.chain.finished);
+    try testing.expectEqual(@as(u32, 1), ownership.chain.position);
+    try testing.expectEqual(@as(u128, 3), ownership.chain.last_state);
+    try testing.expectEqual(@as(u32, 1), state.epochOf(sets[0].state));
+    try testing.expectEqual(@as(u128, 5), sets[0].terminal);
+    try testing.expectEqual(@as(usize, 0), sets[0].order.len());
+    try testing.expectEqual(@as(usize, 1), sets[0].replay_queue.count());
+    try testing.expectEqual(@as(usize, 1), sets[1].replay_queue.count());
+
+    // Startup reconciliation of the recovered peer isolation plus unfinished
+    // chain enters the wait branch without authoring an own isolate or chain.
+    logic.beginRestart(0);
+    logic.reconcileRestart(0);
+    try testing.expectEqual(consensus_driver.RestartPhase.awaiting_capture, logic.restartPhase());
+    try testing.expectEqual(consensus_driver.RestartBranch.await_capture_finish, logic.restart_probe.branch);
+    try testing.expect(!logic.clientReady());
+    try testing.expectEqual(@as(u64, 1), logic.logs[0].status.tail);
+    try testing.expectEqual(@as(usize, 0), logic.logs[0].chains.count());
+    try testing.expectEqual(@as(usize, 1), logic.logs[1].chains.count());
+    try testing.expectEqual(@as(usize, 2), ownership.chain.members.items.len);
+    var view = consensus_driver.SurvivorView{};
+    view.reachable.set(0);
+    view.reachable.set(1);
+    try testing.expect((try logic.onRestartTick(view, 1_000)) == null);
+    try testing.expectEqual(@as(u64, 1), logic.logs[0].status.tail);
+    try testing.expectEqual(consensus_driver.RestartPhase.awaiting_capture, logic.restartPhase());
+}
+
+test "snapshot restore of finished peer chain finalizes directly without redelivery" {
+    const testing = std.testing;
+    const hosts = 3;
+
+    var src_tmp = testing.tmpDir(.{});
+    defer src_tmp.cleanup();
+    const src_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{src_tmp.sub_path[0..]});
+    defer testing.allocator.free(src_dir);
+
+    var dumps: [hosts]std.ArrayList(u8) = @splat(.empty);
+    defer for (&dumps) |*d| d.deinit(testing.allocator);
+    var src_states: [hosts]u128 = @splat(0);
+
+    {
+        const src_cfg = try file.testConfig(src_dir, hosts, 0, .{});
+        var src_ctrl: resources.Controller = undefined;
+        try src_ctrl.init(testing.allocator, &src_cfg);
+        defer src_ctrl.deinit();
+        var src_consensus = try src_ctrl.initConsensus(hosts, src_cfg.ring_ops_exponent);
+        defer src_ctrl.deinitConsensus(&src_consensus);
+
+        var sets: [hosts]state.IndexState = undefined;
+        for (&sets) |*st| try src_ctrl.initIndexState(st);
+        defer for (&sets) |*st| src_ctrl.deinitIndexState(st);
+
+        const terminal = try seedSnapshotWaitData(&src_ctrl, &sets[0]);
+        // Peer chain captured the active session and compensated the queued
+        // blob byte-for-byte into the survivor's queue, then finished.
+        try src_ctrl.enqueueCapturedSessions(&sets[0], &sets[1], 1, 0x44);
+        try src_ctrl.moveQueue(&sets[0], &sets[1], 1);
+        sets[0].terminal = terminal;
+        sets[0].state = state.atEpochStart(sets[0].state, 1);
+        src_states[0] = sets[0].state;
+
+        var registry = [_]state.IsolationRecord{.{
+            .host = 0,
+            .epoch = 0,
+            .slice = terminal,
+            .decided = true,
+        }};
+        var members = [_]u128{ 1, 3, 5, 7 };
+        var chains = [_]state.ChainPersisted{.{
+            .key = .{ .lost_host = 0, .epoch = 0 },
+            .terminal = terminal,
+            .position = 3,
+            .last_host = 1,
+            .last_state = 7,
+            .finished = true,
+            .members = &members,
+            .parked = &.{},
+        }};
+        const persisted = state.LogPersisted{ .registry = &registry, .chains = &chains };
+        try src_ctrl.dumpIndexState(&sets[0], &.{}, &dumps[0]);
+        try src_ctrl.dumpIndexState(&sets[1], &persisted, &dumps[1]);
+        try src_ctrl.dumpIndexState(&sets[2], &.{}, &dumps[2]);
+    }
+
+    var tgt_tmp = testing.tmpDir(.{});
+    defer tgt_tmp.cleanup();
+    const tgt_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tgt_tmp.sub_path[0..]});
+    defer testing.allocator.free(tgt_dir);
+    var tgt_cfg = try file.testConfig(tgt_dir, hosts, 0, .{});
+    const restart_peers = [_][]const u8{ "127.0.0.1", "127.0.0.1", "127.0.0.1" };
+    tgt_cfg.cluster = .{ .peer_port = 0, .peers = &restart_peers };
+
+    var tgt_ctrl: resources.Controller = undefined;
+    try tgt_ctrl.init(testing.allocator, &tgt_cfg);
+    defer tgt_ctrl.deinit();
+    var consensus = try tgt_ctrl.initConsensus(hosts, tgt_cfg.ring_ops_exponent);
+    defer tgt_ctrl.deinitConsensus(&consensus);
+
+    var sets: [hosts]state.IndexState = undefined;
+    for (&sets) |*st| try tgt_ctrl.initIndexState(st);
+    defer for (&sets) |*st| tgt_ctrl.deinitIndexState(st);
+    var ptrs: [hosts]*state.IndexState = undefined;
+    for (&sets, 0..) |*st, i| ptrs[i] = st;
+
+    var logic = consensus_driver.IndexLogic.init(&tgt_ctrl, &consensus, &ptrs, 0);
+    defer logic.deinitIsolation();
+    logic.beginRecovery();
+
+    for (0..hosts) |host| {
+        var loaded = try tgt_ctrl.loadIndexState(dumps[host].items);
+        tgt_ctrl.deinitIndexState(&sets[host]);
+        sets[host] = loaded.st;
+        sets[host].state = src_states[host];
+        tgt_ctrl.installLogPersisted(logic.logs, @intCast(host), &loaded.log) catch |err| {
+            tgt_ctrl.freeLogPersisted(&loaded.log);
+            return err;
+        };
+        tgt_ctrl.freeLogPersisted(&loaded.log);
+    }
+
+    try testing.expect(logic.chainOwnership(0, 0) != null);
+    try testing.expect(!logic.isSelfAuthoredChain(0, 0));
+    try testing.expect(logic.chainOf(0, 0).?.finished);
+    try testing.expectEqual(@as(usize, 2), sets[1].replay_queue.count());
+    try testing.expectEqual(@as(usize, 0), sets[0].order.len());
+    try testing.expectEqual(@as(usize, 0), sets[0].replay_queue.count());
+    try testing.expectEqual(@as(usize, 0), sets[0].sessions.count());
+
+    logic.beginRestart(0);
+    logic.reconcileRestart(0);
+    try testing.expectEqual(consensus_driver.RestartPhase.operational, logic.restartPhase());
+    try testing.expect(logic.restart_probe.finalized);
+    try testing.expectEqual(consensus_driver.RestartBranch.await_capture_finish, logic.restart_probe.branch);
+    try testing.expect(logic.clientReady());
+    try testing.expectEqual(@as(u64, 1), logic.logs[0].status.tail);
+    try testing.expectEqual(@as(usize, 0), logic.logs[0].chains.count());
+    try testing.expectEqual(@as(usize, 1), logic.logs[1].chains.count());
+    try testing.expectEqual(@as(usize, 2), sets[1].replay_queue.count());
+    try testing.expectEqual(@as(usize, 0), sets[0].replay_queue.count());
+    try testing.expectEqual(@as(?u64, 0x33), try sets[1].replay_queue.peekRetryTime());
+
+    // Direct finalization runs no redelivery pass: no chain plan, no restart
+    // isolate and no session compensation record is authored.
+    try testing.expect((try logic.onChainTick(100)) == null);
+    var view = consensus_driver.SurvivorView{};
+    view.reachable.set(0);
+    view.reachable.set(1);
+    try testing.expect((try logic.onRestartTick(view, 200)) == null);
+    logic.reconcileRestart(0);
+    logic.restartFinalized();
+    logic.restartCaptureFinish(0);
+    try testing.expectEqual(@as(u64, 1), logic.logs[0].status.tail);
+    try testing.expectEqual(@as(usize, 2), sets[1].replay_queue.count());
+    try testing.expectEqual(consensus_driver.RestartPhase.operational, logic.restartPhase());
 }

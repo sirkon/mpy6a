@@ -27,10 +27,12 @@ const res_handle = @import("resources_handle.zig");
 
 pub const Logger = blog.Logger(blog.BufferPool, Sink);
 
-/// One field of a `writeStructured` record. `uint` is encoded as a JSON number
-/// and `string` as a JSON string (never as a base64 `sliceUint8`).
+/// One field of a `writeStructured` record. `uint` is encoded as a JSON number,
+/// `boolean` as a JSON boolean, and `string` as a JSON string (never as a
+/// base64 `sliceUint8`).
 pub const FieldValue = union(enum) {
     uint: u64,
+    boolean: bool,
     string: []const u8,
 };
 
@@ -50,6 +52,7 @@ fn fieldEncodedSize(field: Field) usize {
     var total: usize = 1 + varintLen(field.name.len) + field.name.len;
     switch (field.value) {
         .uint => total += 8,
+        .boolean => total += 1,
         .string => |text| total += varintLen(text.len) + text.len,
     }
     return total;
@@ -107,6 +110,15 @@ pub fn writeStructured(logger: anytype, comptime message: []const u8, fields: []
                 std.mem.writeInt(u64, &bytes, value, .little);
                 @memcpy(cur[0..8], &bytes);
                 cur += 8;
+            },
+            .boolean => |value| {
+                cur[0] = @backingInt(blog.consts.ValueKind.bool);
+                cur += 1;
+                cur = blog.appendVarint(cur, field.name.len);
+                @memcpy(cur[0..field.name.len], field.name);
+                cur += field.name.len;
+                cur[0] = if (value) 1 else 0;
+                cur += 1;
             },
             .string => |text| {
                 cur[0] = @backingInt(blog.consts.ValueKind.string);

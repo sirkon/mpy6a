@@ -1165,6 +1165,48 @@ fn readBlockOnRing(ring: *resources.RingStuff, process: *wal.FileReadProcess, re
     }
 }
 
+/// Whether startup recovery found durable prior state for one index thread.
+/// Runtime-only and aggregated across host pairs; never serialized or added
+/// to any on-disk format. Durable prior state is a winning snapshot/registry,
+/// recovered nonzero `state`, active sessions, replay queue, terminal, or
+/// chains.
+pub const RecoveryOutcome = struct {
+    durable_prior_state: bool = false,
+
+    /// A winning snapshot/registry pair exists, which is durable prior state
+    /// by itself even when the recovered data set is otherwise empty.
+    pub fn noteWinningSnapshot(self: *RecoveryOutcome) void {
+        self.durable_prior_state = true;
+    }
+
+    /// Folds one recovered pair into the aggregated outcome. A winning
+    /// snapshot/registry counts, as do any of the recovered durable fields or
+    /// consensus-isolation structures. Idempotent; once true it stays true.
+    pub fn observePair(
+        self: *RecoveryOutcome,
+        winning_snapshot: bool,
+        st: *const state.IndexState,
+        logs: []const state.Log,
+    ) void {
+        if (winning_snapshot or
+            st.state != 0 or
+            st.sessions.count() != 0 or
+            st.replay_queue.count() != 0 or
+            st.order.len() != 0 or
+            st.terminal != 0)
+        {
+            self.durable_prior_state = true;
+            return;
+        }
+        for (logs) |*log| {
+            if (log.registry.count() != 0 or log.chains.count() != 0) {
+                self.durable_prior_state = true;
+                return;
+            }
+        }
+    }
+};
+
 /// One pair's cold startup sequence (designs/SNAPSHOTS.md §7.1), in the
 /// pinned order: the adoption rule before any open, the registry's last line,
 /// the snapshot, the writer, the bring-tail, the replay.
@@ -1201,6 +1243,22 @@ pub fn recoverPairInto(
     host_idx: u8,
     st: *state.IndexState,
     logs: []state.Log,
+) !void {
+    return recoverPairIntoWithOutcome(ctrl, ring, log, index_idx, host_idx, st, logs, null);
+}
+
+/// The same recovery sequence while folding durable-prior-state detection into
+/// `outcome`. Passing a shared `RecoveryOutcome` aggregates every host pair of
+/// an index thread. `outcome` may be null for callers that do not need it.
+pub fn recoverPairIntoWithOutcome(
+    ctrl: *resources.Controller,
+    ring: *resources.RingStuff,
+    log: *logging.Logger,
+    index_idx: u16,
+    host_idx: u8,
+    st: *state.IndexState,
+    logs: []state.Log,
+    outcome: ?*RecoveryOutcome,
 ) !void {
     // The INITIALIZED report left through a direct submission and moved the
     // ring's tail past the stream window captured at ring creation. Re-capture
@@ -1243,6 +1301,7 @@ pub fn recoverPairInto(
         st.state = 0;
         return;
     };
+    if (outcome) |o| o.noteWinningSnapshot();
 
     // The snapshot: the whole dump, loaded into a fresh state that replaces
     // the thread's empty placeholder (§7.1 step 3).
@@ -1309,6 +1368,7 @@ pub fn recoverPairInto(
         if (process.done) break;
         pending = try process.advance();
     }
+    if (outcome) |o| o.observePair(false, st, logs);
 }
 
 /// The config every moved tick test starts from: one front, one index, a tmpfs

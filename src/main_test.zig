@@ -306,7 +306,7 @@ test "u128 high-bits collision" {
     try std.testing.expectEqual(&sessions[2], t.get(third).?);
 }
 
-test "the gate opens before INITIALIZED" {
+test "index gates open after startup recovery and readiness" {
     const testing = std.testing;
 
     var tmp = std.testing.tmpDir(.{});
@@ -337,16 +337,27 @@ test "the gate opens before INITIALIZED" {
     try ctrl.init(testing.allocator, &cfg);
     defer ctrl.deinit();
 
+    // Both per-index gates start closed: nothing is accepted before the index
+    // thread finishes WAL recovery and opens them.
+    try testing.expect(!ctrl.acceptsClient(0));
+    try testing.expect(!ctrl.acceptsPeer(0));
+
     try ctrl.spawnThreads();
 
     const total: u16 = 1 + cfg.indexes + cfg.elephants;
     var reported: [max_threads]bool = @splat(false);
     try file.waitForInitialized(&ctrl, total, &reported);
 
-    // The barrier is over, so the index has already reported. It opened its
-    // gate before that report, which is why the front can route to it from the
-    // moment it sees `INITIALIZED` and never earlier.
-    try testing.expect(ctrl.accepts(0));
+    // `runThread` no longer opens the gate before `INITIALIZED`; the index
+    // thread opens the peer gate after WAL recovery and the client gate on
+    // operational readiness. Cold start/dev mode is immediately operational
+    // (`.idle`), so the client gate opens once recovery completes.
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    while (!ctrl.acceptsClient(0) and zigring.monotonicNs() < deadline) {
+        file.sleepNs(50 * std.time.ns_per_us);
+    }
+    try testing.expect(ctrl.acceptsPeer(0));
+    try testing.expect(ctrl.acceptsClient(0));
 
     try file.shutdown(&ctrl, total);
     ctrl.joinThreads();
@@ -385,6 +396,34 @@ test "stage K: the greet establishes the link on both shards" {
     try std.testing.expectEqual(cluster_transport.LinkState.none, file.entryState(e0));
     try std.testing.expectEqual(cluster_transport.LinkState.none, file.entryState(e1));
     try std.testing.expect(!e0.fd.isHeld() and !e1.fd.isHeld());
+}
+
+test "cold start gates open for clients and peers after recovery" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var pair: ClusterPair = .{};
+    try pair.init(&tmp, .{});
+    defer pair.deinit();
+
+    try pair.start();
+    try waitBothUp(&pair, 10 * std.time.ns_per_s);
+
+    // Cold start is `.idle`/immediately operational: after recovery both the
+    // peer gate (for replication) and the client gate are open on both hosts.
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    while ((!pair.node0.ctrl.acceptsClient(0) or !pair.node1.ctrl.acceptsClient(0)) and
+        zigring.monotonicNs() < deadline)
+    {
+        file.sleepNs(50 * std.time.ns_per_us);
+    }
+    try std.testing.expect(pair.node0.ctrl.acceptsPeer(0));
+    try std.testing.expect(pair.node1.ctrl.acceptsPeer(0));
+    try std.testing.expect(pair.node0.ctrl.acceptsClient(0));
+    try std.testing.expect(pair.node1.ctrl.acceptsClient(0));
+
+    try pair.node0.stopSoft();
+    try pair.node1.stopSoft();
 }
 
 test "stage K: the keepalive pulses round trip and both links stay up" {
@@ -479,6 +518,14 @@ test "stage K: a timed-out probe promotes the candidate at absolute zero" {
     try node.init(1, "127.0.0.2", "127.0.0.1", port, dir, .{ .keepalive_interval = config.seconds(30) });
     defer node.deinit();
     try node.start();
+
+    // The peer gate opens only after the index thread's WAL recovery; the
+    // client gate follows operational readiness independently.
+    const gate_deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    while (!node.ctrl.acceptsPeer(0) and zigring.monotonicNs() < gate_deadline) {
+        file.sleepNs(50 * std.time.ns_per_us);
+    }
+    try std.testing.expect(node.ctrl.acceptsPeer(0));
 
     const live = try connectTcp(node.bind, node.peer_port);
     defer _ = std.os.linux.close(live);
@@ -647,4 +694,203 @@ test "stage K: hard teardown closes the links immediately and both shards exit" 
 
     pair.node0.join();
     pair.node1.join();
+}
+
+/// Redirects stderr to an anonymous memory file while a JSON-sink logger
+/// writes startup lifecycle records from worker threads.
+const MainStartupCapture = struct {
+    file_fd: posix.fd_t,
+    saved_fd: posix.fd_t,
+    active: bool = true,
+
+    fn begin() !MainStartupCapture {
+        const raw = std.os.linux.memfd_create("mpy6a-main-startup-test", 0);
+        const mem_errno = std.os.linux.errno(raw);
+        if (mem_errno != .SUCCESS) return posix.unexpectedErrno(mem_errno);
+        const file_fd: posix.fd_t = @intCast(raw);
+        errdefer _ = std.os.linux.close(file_fd);
+
+        const saved_raw = std.os.linux.dup(2);
+        const dup_errno = std.os.linux.errno(saved_raw);
+        if (dup_errno != .SUCCESS) return posix.unexpectedErrno(dup_errno);
+        const saved_fd: posix.fd_t = @intCast(saved_raw);
+        errdefer _ = std.os.linux.close(saved_fd);
+
+        const replaced = std.os.linux.dup2(file_fd, 2);
+        const replace_errno = std.os.linux.errno(replaced);
+        if (replace_errno != .SUCCESS) return posix.unexpectedErrno(replace_errno);
+        return .{ .file_fd = file_fd, .saved_fd = saved_fd };
+    }
+
+    fn restore(self: *MainStartupCapture) !void {
+        if (!self.active) return;
+        const replaced = std.os.linux.dup2(self.saved_fd, 2);
+        const errno = std.os.linux.errno(replaced);
+        if (errno != .SUCCESS) return posix.unexpectedErrno(errno);
+        _ = std.os.linux.close(self.saved_fd);
+        self.active = false;
+    }
+
+    fn finish(self: *MainStartupCapture) ![]u8 {
+        try self.restore();
+        defer _ = std.os.linux.close(self.file_fd);
+
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(std.testing.allocator);
+        var buf: [4096]u8 = undefined;
+        var offset: usize = 0;
+        while (true) {
+            const res = std.os.linux.pread(self.file_fd, &buf, buf.len, @intCast(offset));
+            const errno = std.os.linux.errno(res);
+            if (errno != .SUCCESS) return posix.unexpectedErrno(errno);
+            if (res == 0) break;
+            try out.appendSlice(std.testing.allocator, buf[0..res]);
+            offset += res;
+        }
+        return out.toOwnedSlice(std.testing.allocator);
+    }
+
+    fn cancel(self: *MainStartupCapture) void {
+        if (!self.active) return;
+        _ = std.os.linux.dup2(self.saved_fd, 2);
+        _ = std.os.linux.close(self.saved_fd);
+        _ = std.os.linux.close(self.file_fd);
+        self.active = false;
+    }
+};
+
+const MainStartupCounts = struct {
+    startup_recovery: usize = 0,
+    self_isolate: usize = 0,
+    hosts_seen: [256]bool = @splat(false),
+};
+
+fn scanMainStartupRecords(text: []const u8, want_durable: bool, want_phase: []const u8) !MainStartupCounts {
+    var counts: MainStartupCounts = .{};
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \r\t");
+        if (line.len == 0) continue;
+        if (line[0] != '{' or line[line.len - 1] != '}') continue;
+        const parsed = std.json.parseFromSlice(std.json.Value, std.testing.allocator, line, .{}) catch continue;
+        defer parsed.deinit();
+        if (parsed.value != .object) continue;
+        const obj = parsed.value.object;
+        const event = obj.get("event") orelse continue;
+        if (event != .string) continue;
+        if (std.mem.eql(u8, event.string, "startup_recovery")) {
+            counts.startup_recovery += 1;
+            try std.testing.expect(obj.get("ring_idx") != null);
+            try std.testing.expect(obj.get("index_idx") != null);
+            const host_id = obj.get("host_id") orelse return error.MissingHostId;
+            try std.testing.expect(host_id == .integer);
+            try std.testing.expect(host_id.integer >= 0 and host_id.integer < 256);
+            counts.hosts_seen[@intCast(host_id.integer)] = true;
+            try std.testing.expect(obj.get("state") != null);
+            try std.testing.expect(obj.get("epoch") != null);
+            const durable = obj.get("durable_prior_state") orelse return error.MissingDurable;
+            try std.testing.expect(durable == .bool);
+            try std.testing.expectEqual(want_durable, durable.bool);
+            const phase = obj.get("restart_phase") orelse return error.MissingPhase;
+            try std.testing.expect(phase == .string);
+            try std.testing.expectEqualStrings(want_phase, phase.string);
+        } else if (std.mem.eql(u8, event.string, "self_isolate")) {
+            counts.self_isolate += 1;
+        }
+    }
+    return counts;
+}
+
+test "cold start emits idle startup recovery, no isolate, and opens clients after recovery" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var pair: ClusterPair = .{};
+    try pair.init(&tmp, .{});
+    defer pair.deinit();
+
+    var capture = try MainStartupCapture.begin();
+    defer capture.cancel();
+
+    try pair.start();
+    try waitBothUp(&pair, 10 * std.time.ns_per_s);
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    while ((!pair.node0.ctrl.acceptsClient(0) or !pair.node1.ctrl.acceptsClient(0)) and
+        zigring.monotonicNs() < deadline)
+    {
+        file.sleepNs(50 * std.time.ns_per_us);
+    }
+    try std.testing.expect(pair.node0.ctrl.acceptsPeer(0));
+    try std.testing.expect(pair.node1.ctrl.acceptsPeer(0));
+    try std.testing.expect(pair.node0.ctrl.acceptsClient(0));
+    try std.testing.expect(pair.node1.ctrl.acceptsClient(0));
+
+    const text = try capture.finish();
+    defer std.testing.allocator.free(text);
+    const counts = try scanMainStartupRecords(text, false, "idle");
+    try std.testing.expectEqual(@as(usize, 2), counts.startup_recovery);
+    try std.testing.expect(counts.hosts_seen[0]);
+    try std.testing.expect(counts.hosts_seen[1]);
+    try std.testing.expectEqual(@as(usize, 0), counts.self_isolate);
+
+    try pair.node0.stopSoft();
+    try pair.node1.stopSoft();
+}
+
+test "dev mode startup emits idle recovery and opens clients with no restart phase" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg: config.Config = .{
+        .bind = "127.0.0.1",
+        .port = 0,
+        .indexes = 1,
+        .index_cores = .{ .cores = &.{0} },
+        .elephants = 0,
+        .queue_depth = 64,
+        .cross_task_slots = 64,
+        .sqpoll_threads = 1,
+        .ring_slots_capacity = 4096,
+        .wal = .{ .shmem = .{ .shm = resources.testShmFor(dir) orelse return error.SkipZigTest, .dir = dir } },
+        .snapshots = .{},
+        .logging = .{
+            .method = .{ .json = {} },
+            .pool_capacity = 64,
+            .pool_frame_size = config.bytes(1024),
+        },
+    };
+
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+
+    var capture = try MainStartupCapture.begin();
+    defer capture.cancel();
+
+    try ctrl.spawnThreads();
+
+    const total: u16 = 1 + cfg.indexes + cfg.elephants;
+    var reported: [max_threads]bool = @splat(false);
+    try file.waitForInitialized(&ctrl, total, &reported);
+
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    while (!ctrl.acceptsClient(0) and zigring.monotonicNs() < deadline) {
+        file.sleepNs(50 * std.time.ns_per_us);
+    }
+    try testing.expect(ctrl.acceptsPeer(0));
+    try testing.expect(ctrl.acceptsClient(0));
+
+    const text = try capture.finish();
+    defer testing.allocator.free(text);
+    const counts = try scanMainStartupRecords(text, false, "idle");
+    try testing.expectEqual(@as(usize, 1), counts.startup_recovery);
+    try testing.expect(counts.hosts_seen[0]);
+    try testing.expectEqual(@as(usize, 0), counts.self_isolate);
+
+    try file.shutdown(&ctrl, total);
+    ctrl.joinThreads();
 }

@@ -649,8 +649,10 @@ func TestSessionLifecycleKillOwningHost(t *testing.T) {
 	}
 }
 
-// TestSessionLifecycleKillAndRestartWholeShard covers Phase 4 scenario 6. It
-// stays skipped until the restart/self-isolation startup wiring exists.
+// TestSessionLifecycleKillAndRestartWholeShard covers Phase 4 scenario 6.
+// Restart/self-isolation startup wiring is present; the scenario still waits
+// on the recorded replica-catch-up prerequisite because a whole-shard restart
+// needs durable consensus log recovery and OP_DELIVER_LOG peer delivery.
 func TestSessionLifecycleKillAndRestartWholeShard(t *testing.T) {
-	t.Skip("kill and restart whole shard scenario requires missing production mechanism: beginRestart/restartIsolate startup wiring in src/consensus_driver.zig is never invoked at process startup; expected same OriginalID and payload after SIGKILL and restart with preserved state")
+	t.Skip("kill and restart whole shard scenario requires the recorded replica-catch-up prerequisite: durable consensus WAL record recovery through IndexLogic.recover(tails) and OP_DELIVER_LOG peer record delivery are not wired in src/index.zig and src/consensus_driver.zig, so a restarted shard cannot align its consensus logs; expected same OriginalID and payload after SIGKILL and restart with preserved state")
 }
