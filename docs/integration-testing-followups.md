@@ -2,8 +2,8 @@
 
 This document accompanies `designs/integration-testing.md` and
 `designs/integration-testing-plan.md`. It records how to run the Go acceptance
-suite, which scenarios are active, which scenarios still skip today, and what
-production wiring is required to turn each skip into an active scenario.
+suite, which scenarios are active, and the production wiring that enabled the
+formerly skipped scenarios.
 
 ## Running the suite
 
@@ -31,15 +31,15 @@ runs the single-host acceptance tests and the three-host integration scenarios.
 Each generated host config is validated with `mpy6a config validate` before any
 process starts.
 
-A skipped scenario runs `t.Skip` with a reason naming the missing production
-mechanism and the source files that own it, so `go test -v -tags acceptance
-./...` prints explicit `--- SKIP:` lines. `TestSkipReasonsAudited` is the
-meta-test that rejects empty skip reasons, direct skips in acceptance-tagged
-tests without source references, and direct acceptance skips that do not name
-the remaining out-of-scope prerequisite (replica catch-up via `OP_DELIVER_LOG`
-with durable consensus recovery). It also rejects stale skip reasons that still
-name restart-self-isolation startup wiring. Dynamic reasons in helper functions
-are allowed so the audit does not false-positive on helper skips.
+A skipped scenario would run `t.Skip` with a reason naming the missing
+production mechanism and the source files that own it, so `go test -v -tags
+acceptance ./...` prints explicit `--- SKIP:` lines. All production
+prerequisites tracked by this suite are now wired, so no acceptance test skips.
+`TestSkipReasonsAudited` is the meta-test that rejects empty skip reasons,
+direct skips in acceptance-tagged tests without source references, and any new
+direct acceptance skip whose reason does not name a newly introduced missing
+mechanism. Dynamic reasons in helper functions are allowed so the audit does
+not false-positive on helper skips.
 
 ### Cleanup behavior
 
@@ -73,7 +73,7 @@ The three-host suite lives in package `mpy6a` under `//go:build acceptance` in
 | 4.3 Silence without closing the connection | `TestSessionLifecycleSilenceWithoutClosing` | Active |
 | 4.4 Connection drop | `TestSessionLifecycleConnectionDrop` | Active |
 | 4.5 Kill the host owning the session | `TestSessionLifecycleKillOwningHost` | Active |
-| 4.6 Kill and restart the whole shard | `TestSessionLifecycleKillAndRestartWholeShard` | Skip (`OP_DELIVER_LOG`/durable consensus recovery) |
+| 4.6 Kill and restart the whole shard | `TestSessionLifecycleKillAndRestartWholeShard` | Active |
 
 ### Compensation delivery and load (Phase 5)
 
@@ -88,10 +88,10 @@ The three-host suite lives in package `mpy6a` under `//go:build acceptance` in
 
 | Scenario | Test | Status today |
 | --- | --- | --- |
-| 6.1 Return of a failed host (`self_isolate` in a new epoch) | `TestQuorumIsolationHostReturnSelfIsolate` | Skip (`OP_DELIVER_LOG`/durable consensus recovery) |
+| 6.1 Return of a failed host (`self_isolate` in a new epoch) | `TestQuorumIsolationHostReturnSelfIsolate` | Active |
 | 6.2 Host failure with an already queued session | `TestQuorumIsolationHostFailureQueuedSession` | Active |
 | 6.3 Loss of quorum refusal half | `TestQuorumIsolationLossOfQuorumRefusal` | Active |
-| 6.3 Loss of quorum post-recovery phantom half | `TestQuorumIsolationLossOfQuorumPostRecoveryPhantom` | Skip (`OP_DELIVER_LOG`/durable consensus recovery) |
+| 6.3 Loss of quorum post-recovery phantom half | `TestQuorumIsolationLossOfQuorumPostRecoveryPhantom` | Active |
 | 6.4 Fast restart without neighbor isolation | `TestQuorumIsolationFastRestartWithoutNeighborIsolation` | Active |
 
 Phase 2/3 harness coverage is active and needs no shard outcome wiring:
@@ -105,7 +105,7 @@ Phase 2/3 harness coverage is active and needs no shard outcome wiring:
 above. Existing single-host acceptance coverage remains in
 `TestAcceptanceExplicitRepeat` and `TestAcceptanceAbruptCreatorLoss`.
 
-## Wired survivor-side mechanisms and remaining out-of-scope skips
+## Wired production mechanisms and completed acceptance coverage
 
 The survivor-side mechanisms from `designs/isolation-full.md` are wired:
 the `isolation_window_ms` silence detector and elected initiator in
@@ -116,61 +116,34 @@ stable JSON lifecycle logging in `src/logging.zig` / `src/consensus_driver.zig`,
 and survivor restart resumption after snapshot/WAL recovery and link readiness.
 
 The restart-self-isolation startup wiring from
-`designs/restart-self-isolation.md` is also wired and active: per-index
-startup recovery, `beginRestart` / quorum-gated `restartIsolate`, the split
-peer/client accept gates, background suppression, self-authored chain
-finalization, recovery of persisted restart chains, and the structured
-`startup_recovery` / `self_isolate` branch and completion events. The
-restart-self-isolation Go acceptance scenario
-`TestQuorumIsolationFastRestartWithoutNeighborIsolation` runs actively, and the
-Go log matcher/parser covers the updated `startup_recovery` and `self_isolate`
-records without changing `isolation_*` matching.
+`designs/restart-self-isolation.md` is wired and active: per-index startup
+recovery, `beginRestart` / quorum-gated `restartIsolate`, the split peer/client
+accept gates, background suppression, self-authored chain finalization,
+recovery of persisted restart chains, and the structured `startup_recovery` /
+`self_isolate` branch and completion events. The restart-self-isolation Go
+acceptance scenario `TestQuorumIsolationFastRestartWithoutNeighborIsolation`
+runs actively, and the Go log matcher/parser covers the updated
+`startup_recovery` and `self_isolate` records without changing `isolation_*`
+matching.
 
-The three remaining skipped scenarios depend only on the out-of-scope
-`replica-catch-up` prerequisite:
+The replica catch-up and durable consensus recovery prerequisite is now wired
+as well: tagged record/verdict persistence in each log host's pair WAL (with a
+fresh tag-0 pair WAL opened for clustered pairs before the first snapshot),
+the single `IndexLogic.recover(tails)` startup pass after all pairs load,
+requester/responder catch-up over `OP_DELIVER_LOG`, `OP_DELIVER_LOG_RESPONSE`,
+and `OP_DELIVER_LOG_COMMIT`, snapshot transport anti-stall handling, and the
+structured catch-up lifecycle events.
 
-**`OP_DELIVER_LOG` catch-up/rejoin plus durable consensus WAL recovery.**
-`src/cluster_transport.zig` defines `OP_DELIVER_LOG` (`0x10`),
-`OP_DELIVER_LOG_RESPONSE` (`0x11`), and `OP_DELIVER_LOG_COMMIT` (`0x12`), but
-there is no catch-up path in `src/index.zig` or `src/consensus_driver.zig`;
-a missing record is only logged as `consensus record gap`. Durable consensus
-WAL record persistence and `IndexLogic.recover(tails)` startup wiring
-(`src/consensus_driver.zig`) are also not wired, so a restarted host or
-whole-shard restart cannot align consensus log tails from durable state. This
-blocks the post-recovery phantom half of
-`TestQuorumIsolationLossOfQuorumPostRecoveryPhantom`, the failed-host return
-scenario `TestQuorumIsolationHostReturnSelfIsolate`, and the whole-shard restart
-scenario `TestSessionLifecycleKillAndRestartWholeShard`.
+The three formerly skipped scenarios are active and pass with the existing
+harness, protocol effects, and structured JSON logs:
 
-## Flipping the remaining skips to active tests
+- `TestQuorumIsolationLossOfQuorumPostRecoveryPhantom`
+- `TestQuorumIsolationHostReturnSelfIsolate`
+- `TestSessionLifecycleKillAndRestartWholeShard`
 
-The remaining skipped tests are intentionally placeholders that call `t.Skip`
-with the exact dependency list; when the dependency lands, replace the skip
-with the scenario body from `designs/integration-testing.md` using the existing
-cluster harness, log waiters, and `silenceWindow`:
-
-1. **`OP_DELIVER_LOG` catch-up and durable consensus recovery.** This enables
-   `TestQuorumIsolationLossOfQuorumPostRecoveryPhantom` (the refusal half
-   already runs independently), `TestQuorumIsolationHostReturnSelfIsolate`
-   (needs peer chain record delivery to the returned host), and
-   `TestSessionLifecycleKillAndRestartWholeShard` (needs durable consensus log
-   recovery across a whole-shard restart). The fast-restart scenario
-   `TestQuorumIsolationFastRestartWithoutNeighborIsolation` is already active,
-   including the `self_isolate` immediate-finalization branch and
-   no-duplicate/no-loss assertions.
-
-The survivor-side scenarios `TestSessionLifecycleKillOwningHost` and
-`TestQuorumIsolationHostFailureQueuedSession` are active, as is
-`TestQuorumIsolationFastRestartWithoutNeighborIsolation`. They synchronize on
-the stable JSON lifecycle events (`isolation_start`, `isolation_capture_step`,
-`isolation_capture_finish`, `isolation_finish`) on the author and replica,
-plus the structured `consensus replica applied` debug record used to confirm
-both survivors applied the losing host's log before SIGKILL. Delivery timing
-uses config-derived bounds and the original absolute repeat delay, never a
-standalone hardcoded sleep.
-
-When a skip is removed, update this document and the skip audit still enforces
-the rule for the remaining skips.
+No acceptance scenario is skipped today; the skip audit enforces a non-empty
+literal reason naming a production source reference and a newly missing
+mechanism if a skip is ever introduced again.
 
 ## Timing deviation: `compensation_delay`
 

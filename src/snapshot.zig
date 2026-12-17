@@ -19,6 +19,7 @@ const messages = @import("messages.zig");
 const state = @import("state.zig");
 const wal = @import("wal.zig");
 const cross_task = @import("cross_task.zig");
+const consensus_driver = @import("consensus_driver.zig");
 
 /// How this thread serves its pairs' write side (designs/SNAPSHOTS.md §4).
 ///
@@ -67,6 +68,13 @@ pub const CompositeWriter = struct {
         last_end: ?u64 = null,
     };
 
+    /// Outer WAL key rule: the key stays non-decreasing along each chain; for
+    /// both writers during snapshot adoption it is
+    /// `max(new.head, old.head, slice)`.
+    pub fn outerKey(self: *const CompositeWriter, slice: u128) u128 {
+        return @max(@max(self.new.head, self.old.head), slice);
+    }
+
     /// Appends one event: new first, then old (§3.2 step 4).
     ///
     /// The order is load-bearing: the new WAL is the committed future and the
@@ -74,8 +82,9 @@ pub const CompositeWriter = struct {
     /// is already in the new file. Each side chains from its own head — both
     /// sit at the clone state `Y` — and only an event both sides accepted is
     /// queued, because only that event can ever be complete.
-    pub fn write(self: *CompositeWriter, host: Host, new_state_idx: u128, data: []u8) wal.WalError!void {
+    pub fn write(self: *CompositeWriter, host: Host, slice: u128, data: []u8) wal.WalError!void {
         self.failed_side = null;
+        const new_state_idx = self.outerKey(slice);
 
         self.prepareSide(host, self.new, data.len) catch |err| {
             self.failed_side = .new;
@@ -142,6 +151,253 @@ pub const CompositeWriter = struct {
         return self.new.isQuiet() and self.old.isQuiet();
     }
 };
+
+/// Which replay branch a pair's current WAL selects. Any tagged consensus
+/// entry routes the pair to consensus recovery; a WAL whose ops are all
+/// untagged stays on the existing data-set replay path.
+pub const ReplayBranch = enum { legacy, consensus };
+
+/// Classifies a pair's WAL ops as they are read. For consensus entries,
+/// `host_idx` is the consensus log host; each index thread writes the accepted
+/// records and terminal verdicts of every log it mirrors into that log's pair
+/// WAL inside its own controller.
+pub const PairWalClass = struct {
+    consensus: bool = false,
+
+    /// Folds one opaque WAL op into the classification. Untagged ops are
+    /// legacy data-set records; a malformed tagged op propagates
+    /// `CorruptInput` instead of being treated as legacy.
+    pub fn observe(self: *PairWalClass, op: []const u8) !void {
+        switch (try wal.decodeEntry(op)) {
+            .legacy => {},
+            .consensus => self.consensus = true,
+        }
+    }
+
+    pub fn branch(self: *const PairWalClass) ReplayBranch {
+        return if (self.consensus) .consensus else .legacy;
+    }
+};
+
+/// Classifies a sequence of opaque WAL ops, such as one pair's current WAL.
+pub fn classifyPairWal(ops: []const []const u8) !ReplayBranch {
+    var class = PairWalClass{};
+    for (ops) |op| try class.observe(op);
+    return class.branch();
+}
+
+/// Collects the tagged consensus entries from opaque WAL ops in WAL order.
+/// The entries borrow the op bytes they were decoded from; callers keep `ops`
+/// alive until they have built a tail or observed the entries.
+pub fn extractTaggedEntries(
+    allocator: std.mem.Allocator,
+    entries: *std.ArrayList(wal.ConsensusEntry),
+    ops: []const []const u8,
+    class: *PairWalClass,
+) !void {
+    for (ops) |op| {
+        switch (try wal.decodeEntry(op)) {
+            .legacy => {},
+            .consensus => |entry| {
+                class.consensus = true;
+                try entries.append(allocator, entry);
+            },
+        }
+    }
+}
+
+/// One recovered record while the builder coalesces WAL entries.
+const TailRecord = struct {
+    slice: u128,
+    position: ?u64,
+    body: []u8,
+    status: ?wal.ConsensusStatus,
+    order: usize,
+};
+
+const TailVerdict = struct {
+    slice: u128,
+    position: u64,
+    status: wal.ConsensusStatus,
+    order: usize,
+};
+
+fn tailRecordLess(_: void, a: TailRecord, b: TailRecord) bool {
+    const ap = a.position.?;
+    const bp = b.position.?;
+    if (ap != bp) return ap < bp;
+    return a.order < b.order;
+}
+
+fn walStatusToOp(status: ?wal.ConsensusStatus) ?state.OpStatus {
+    const value = status orelse return null;
+    return switch (value) {
+        .none => null,
+        .committed => .committed,
+        .rejected => .rejected,
+    };
+}
+
+/// Builds one log's ordered recovery tail from tagged WAL entries. Record
+/// entries are coalesced with their latest terminal verdict, records at or
+/// below `applied_horizon` are dropped, and when every retained record carries
+/// a nonzero canonical position the tail is ordered by it and marked
+/// `has_positions`. Bodies are copied through `allocator`.
+pub const ConsensusTailBuilder = struct {
+    allocator: std.mem.Allocator,
+    host: u8,
+    records: std.ArrayList(TailRecord) = .empty,
+    verdicts: std.ArrayList(TailVerdict) = .empty,
+    next_order: usize = 0,
+
+    pub fn init(allocator: std.mem.Allocator, host: u8) ConsensusTailBuilder {
+        return .{ .allocator = allocator, .host = host };
+    }
+
+    pub fn deinit(self: *ConsensusTailBuilder) void {
+        for (self.records.items) |record| {
+            if (record.body.len != 0) self.allocator.free(record.body);
+        }
+        self.records.deinit(self.allocator);
+        self.verdicts.deinit(self.allocator);
+    }
+
+    fn copyBody(self: *ConsensusTailBuilder, src: []const u8) ![]u8 {
+        if (src.len == 0) return &.{};
+        return try self.allocator.dupe(u8, src);
+    }
+
+    fn findRecord(self: *ConsensusTailBuilder, slice: u128) ?*TailRecord {
+        for (self.records.items) |*record| {
+            if (record.slice == slice) return record;
+        }
+        return null;
+    }
+
+    pub fn observe(self: *ConsensusTailBuilder, entry: wal.ConsensusEntry) !void {
+        self.next_order += 1;
+        const order = self.next_order;
+        switch (entry.kind) {
+            .record => {
+                const position: ?u64 = if (entry.position == 0) null else entry.position;
+                const terminal: ?wal.ConsensusStatus = switch (entry.status) {
+                    .none => null,
+                    .committed => .committed,
+                    .rejected => .rejected,
+                };
+                if (self.findRecord(entry.slice)) |record| {
+                    const replacement = try self.copyBody(entry.body);
+                    if (record.body.len != 0) self.allocator.free(record.body);
+                    record.body = replacement;
+                    if (position) |p| record.position = p;
+                    if (terminal) |status| record.status = status;
+                } else {
+                    try self.records.append(self.allocator, .{
+                        .slice = entry.slice,
+                        .position = position,
+                        .body = try self.copyBody(entry.body),
+                        .status = terminal,
+                        .order = order,
+                    });
+                }
+            },
+            .verdict => {
+                if (entry.status == .none) return;
+                try self.verdicts.append(self.allocator, .{
+                    .slice = entry.slice,
+                    .position = entry.position,
+                    .status = entry.status,
+                    .order = order,
+                });
+            },
+        }
+    }
+
+    /// Coalesces verdicts, drops applied records, orders positioned records by
+    /// canonical position and transfers ownership of the retained bodies to
+    /// the returned tail.
+    pub fn finish(self: *ConsensusTailBuilder, applied_horizon: u128) !consensus_driver.RecoveryTail {
+        for (self.records.items) |*record| {
+            var latest: ?TailVerdict = null;
+            for (self.verdicts.items) |verdict| {
+                const matches = if (verdict.slice != 0)
+                    verdict.slice == record.slice
+                else if (verdict.position != 0 and record.position != null)
+                    verdict.position == record.position.?
+                else
+                    false;
+                if (!matches) continue;
+                if (latest) |current| {
+                    if (verdict.order >= current.order) latest = verdict;
+                } else {
+                    latest = verdict;
+                }
+            }
+            if (latest) |verdict| record.status = verdict.status;
+        }
+
+        var write: usize = 0;
+        for (self.records.items) |record| {
+            if (record.slice <= applied_horizon) {
+                if (record.body.len != 0) self.allocator.free(record.body);
+                continue;
+            }
+            self.records.items[write] = record;
+            write += 1;
+        }
+        self.records.shrinkRetainingCapacity(write);
+
+        var has_positions = self.records.items.len != 0;
+        for (self.records.items) |record| {
+            if (record.position == null) {
+                has_positions = false;
+                break;
+            }
+        }
+        if (has_positions) {
+            std.mem.sort(TailRecord, self.records.items, {}, tailRecordLess);
+        }
+
+        const out = try self.allocator.alloc(consensus_driver.RecoveryRecord, self.records.items.len);
+        var filled: usize = 0;
+        errdefer {
+            for (out[0..filled]) |record| {
+                if (record.body.len != 0) self.allocator.free(record.body);
+            }
+            self.allocator.free(out);
+        }
+        for (self.records.items, 0..) |*record, i| {
+            out[i] = .{
+                .slice = record.slice,
+                .body = record.body,
+                .position = record.position,
+                .status = walStatusToOp(record.status),
+            };
+            record.body = &.{};
+            filled = i + 1;
+        }
+        self.records.clearRetainingCapacity();
+        self.verdicts.clearRetainingCapacity();
+        return .{
+            .host = self.host,
+            .records = out,
+            .has_positions = has_positions,
+        };
+    }
+};
+
+/// Builds one consensus recovery tail from decoded tagged WAL entries.
+pub fn buildConsensusTail(
+    allocator: std.mem.Allocator,
+    host: u8,
+    entries: []const wal.ConsensusEntry,
+    applied_horizon: u128,
+) !consensus_driver.RecoveryTail {
+    var builder = ConsensusTailBuilder.init(allocator, host);
+    defer builder.deinit();
+    for (entries) |entry| try builder.observe(entry);
+    return builder.finish(applied_horizon);
+}
 
 /// The resource bundle a driver entry point may touch. It carries no behaviour,
 /// no context pointer and no function pointer; it is passed by value everywhere.
@@ -683,6 +939,21 @@ pub const State = struct {
         closeAcceptGate(host);
     }
 
+    /// A fatal consensus WAL refusal (`WalFaulted`, `WalGap`, an invalid
+    /// record, or any other non-transient refusal): the durability chain can
+    /// no longer be trusted, so the thread follows the terminal snapshot WAL
+    /// policy and stops serving instead of dropping records silently.
+    pub fn onConsensusFault(self: *State, host: Host, err: wal.WalError) void {
+        if (self.serve == .stopped) return;
+        self.serve = .stopped;
+        closeAcceptGate(host);
+        host.log.err("consensus WAL refused fatally; the thread stops serving", .{
+            .ring_idx = host.ring_idx,
+            .index_idx = host.index_idx,
+            .err = @errorName(err),
+        });
+    }
+
     /// Classifies a composite write's refusal (§5, §6).
     ///
     /// In a window, the old side's `WalFull` is exactly "cannot serve into the
@@ -1179,6 +1450,13 @@ pub const RecoveryOutcome = struct {
         self.durable_prior_state = true;
     }
 
+    /// Tagged consensus WAL entries recovered without a snapshot/registry
+    /// line also count as durable prior state: the records and verdicts are
+    /// replayed through `IndexLogic.recover(tails)` before startup proceeds.
+    pub fn noteConsensusWal(self: *RecoveryOutcome) void {
+        self.durable_prior_state = true;
+    }
+
     /// Folds one recovered pair into the aggregated outcome. A winning
     /// snapshot/registry counts, as do any of the recovered durable fields or
     /// consensus-isolation structures. Idempotent; once true it stays true.
@@ -1260,6 +1538,122 @@ pub fn recoverPairIntoWithOutcome(
     logs: []state.Log,
     outcome: ?*RecoveryOutcome,
 ) !void {
+    var arena = std.heap.ArenaAllocator.init(ctrl.allocator);
+    defer arena.deinit();
+    _ = try recoverPairIntoWithOutcomeAndTails(
+        ctrl,
+        ring,
+        log,
+        index_idx,
+        host_idx,
+        st,
+        logs,
+        outcome,
+        arena.allocator(),
+    );
+}
+
+/// Reads one pair WAL and builds its consensus recovery tail when any tagged
+/// entry is present. Untagged legacy records return null so callers keep the
+/// existing legacy replay path. The caller owns the tail's record bodies
+/// through `allocator`.
+fn readConsensusTailFromTag(
+    ctrl: *resources.Controller,
+    ring: *resources.RingStuff,
+    host_idx: u8,
+    index_idx: u16,
+    tag: u128,
+    applied: u128,
+    allocator: std.mem.Allocator,
+) !?consensus_driver.RecoveryTail {
+    const reader = try ctrl.walOpenRead(host_idx, index_idx, tag);
+    defer ctrl.walCloseRead(reader);
+
+    // Read the whole current WAL: tagged consensus recovery does not seek by
+    // the snapshot state, because the outer WAL key is a chain revision while
+    // each tagged entry carries its own canonical slice.
+    var builder = ConsensusTailBuilder.init(allocator, host_idx);
+    defer builder.deinit();
+    var saw_consensus = false;
+
+    const process = try reader.beginRead(ctrl.allocator, .read_all);
+    defer reader.endRead(ctrl.allocator, process);
+    var pending = try process.advance();
+    while (!process.done) {
+        if (pending) |request| {
+            const file_bytes = try readBlockOnRing(ring, process, request);
+            process.consume(file_bytes);
+            pending = null;
+        }
+        while (try process.nextRecord()) |record| {
+            switch (try wal.decodeEntry(record.op)) {
+                .legacy => {},
+                .consensus => |item| {
+                    saw_consensus = true;
+                    try builder.observe(item);
+                },
+            }
+        }
+        if (process.done) break;
+        pending = try process.advance();
+    }
+
+    if (!saw_consensus) return null;
+    return try builder.finish(applied);
+}
+
+/// Opens the pair's current WAL writer, creating the empty tag-0 leaf and
+/// minting the pair area when no snapshot/registry line exists yet. The
+/// on-disk naming and WAL frame layout are the existing ones; this only lets
+/// consensus persistence start on a fresh clustered pair.
+fn openOrCreateConsensusPairWriter(
+    ctrl: *resources.Controller,
+    host_idx: u8,
+    index_idx: u16,
+    tag: u128,
+) !void {
+    if (ctrl.walOpenWrite(host_idx, index_idx, tag)) |_| {
+        return;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+
+    try ctrl.ensureIndexDir(index_idx);
+    const dir = try ctrl.indexDirPath(index_idx);
+    defer ctrl.allocator.free(dir);
+    const path = try wal.walPath(ctrl.allocator, dir, host_idx, index_idx, tag);
+    defer ctrl.allocator.free(path);
+
+    var held = try ctrl.openSnapshotWal(path);
+    _ = ctrl.closeHeld(&held);
+
+    const area = try ctrl.walArea(wal.areaIndex(host_idx, index_idx, ctrl.cfg.wal.hosts()));
+    wal.mintArea(area, ctrl.cfg.wal.buffers(), ctrl.cfg.wal.lba(), tag, wal.modeOf(ctrl.cfg.wal));
+
+    _ = try ctrl.walOpenWrite(host_idx, index_idx, tag);
+}
+
+/// The same recovery sequence plus the pair's consensus recovery tail when
+/// the current WAL contains tagged consensus entries. A tagged WAL keeps the
+/// snapshot base in `st.state` instead of assigning the walked writer head;
+/// the tail is returned for the caller's single `IndexLogic.recover(tails)`
+/// call after every pair has loaded. An untagged WAL replays through the
+/// legacy `StartupReplay` path and returns null.
+///
+/// The returned tail's record bodies are owned by `allocator` until the caller
+/// finishes recovery; snapshot bytes and the registry format are unchanged.
+pub fn recoverPairIntoWithOutcomeAndTails(
+    ctrl: *resources.Controller,
+    ring: *resources.RingStuff,
+    log: *logging.Logger,
+    index_idx: u16,
+    host_idx: u8,
+    st: *state.IndexState,
+    logs: []state.Log,
+    outcome: ?*RecoveryOutcome,
+    allocator: std.mem.Allocator,
+) !?consensus_driver.RecoveryTail {
     // The INITIALIZED report left through a direct submission and moved the
     // ring's tail past the stream window captured at ring creation. Re-capture
     // it before this pair's first flush or read goes through the window.
@@ -1274,7 +1668,7 @@ pub fn recoverPairIntoWithOutcome(
                 .err = @errorName(err),
             });
             st.state = 0;
-            return;
+            return null;
         },
     };
 
@@ -1287,7 +1681,7 @@ pub fn recoverPairIntoWithOutcome(
                 .err = @errorName(err),
             });
             st.state = 0;
-            return;
+            return null;
         },
     };
     defer if (entries) |list| ctrl.freeRegistry(list);
@@ -1299,7 +1693,32 @@ pub fn recoverPairIntoWithOutcome(
             .host_idx = host_idx,
         });
         st.state = 0;
-        return;
+        // With a consensus driver present, a fresh clustered pair still owns
+        // its tag-0 pair WAL so accepted records and verdicts survive a
+        // whole-shard restart before the first snapshot rotation.
+        if (logs.len != 0) {
+            const fresh_tag: u128 = 0;
+            try openOrCreateConsensusPairWriter(ctrl, host_idx, index_idx, fresh_tag);
+            if (try readConsensusTailFromTag(
+                ctrl,
+                ring,
+                host_idx,
+                index_idx,
+                fresh_tag,
+                0,
+                allocator,
+            )) |tail| {
+                // Durable prior state for the restart machine comes from this
+                // host's own log; mirror-only records still recover into the
+                // mirrors but do not make an otherwise empty own data set
+                // claim prior state.
+                if (outcome) |o| {
+                    if (host_idx == ctrl.cfg.host_index) o.noteConsensusWal();
+                }
+                return tail;
+            }
+        }
+        return null;
     };
     if (outcome) |o| o.noteWinningSnapshot();
 
@@ -1331,11 +1750,12 @@ pub fn recoverPairIntoWithOutcome(
     };
     const writer = try ctrl.walOpenWrite(host_idx, index_idx, tag);
 
-    // The battery outlives the process, so the walk sees the tail a crash
-    // left and `head` is the truth both modes share (§7.1).
-    st.state = writer.head;
+    // The snapshot base is the registry/file-tag state. Legacy replay below
+    // still moves the data set through the walked WAL; consensus recovery
+    // keeps this base until `IndexLogic.recover` applies the tagged tail.
+    st.state = winning.state;
 
-    // The bring-tail before the replay, since it flushes (§7.1 step 5).
+    // The bring-tail before either replay, since it flushes (§7.1 step 5).
     switch (adoption) {
         .aborted => |abort| {
             var tail = resources.Controller.TailSink.init(ctrl.allocator);
@@ -1344,13 +1764,29 @@ pub fn recoverPairIntoWithOutcome(
         },
         else => {},
     }
-    // The bring may have advanced the writer's head; the pair follows it.
+
+    // Tagged consensus entries route the pair to consensus recovery. The
+    // whole WAL is read because its outer key is a chain revision while each
+    // tagged entry carries its own canonical slice.
+    const applied: u128 = if (st.applied.len > host_idx) st.applied[host_idx] else 0;
+    if (try readConsensusTailFromTag(
+        ctrl,
+        ring,
+        host_idx,
+        index_idx,
+        tag,
+        applied,
+        allocator,
+    )) |consensus_tail| {
+        if (outcome) |o| o.observePair(false, st, logs);
+        return consensus_tail;
+    }
+
+    // Untagged legacy WAL: preserve the existing startup replay path.
     st.state = writer.head;
 
-    // The replay: the snapshot first, then the WAL over it (§7.1 step 6).
     const reader = try ctrl.walOpenRead(host_idx, index_idx, tag);
     defer ctrl.walCloseRead(reader);
-
     var replay = StartupReplay{ .ctrl = ctrl, .st = st };
     const process = try reader.beginRead(ctrl.allocator, .{ .seek_then_read = winning.state });
     defer reader.endRead(ctrl.allocator, process);
@@ -1369,6 +1805,7 @@ pub fn recoverPairIntoWithOutcome(
         pending = try process.advance();
     }
     if (outcome) |o| o.observePair(false, st, logs);
+    return null;
 }
 
 /// The config every moved tick test starts from: one front, one index, a tmpfs

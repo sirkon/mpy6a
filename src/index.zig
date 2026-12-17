@@ -46,6 +46,12 @@ pub const Frame = struct {
     /// The consensus driver, once `run` has wired it. Without it no record can
     /// be authored, so the wheel ticker has nothing to plan.
     logic: ?*consensus_driver.IndexLogic = null,
+    /// Runtime-only requester state for replica catch-up. Allocated lazily
+    /// when a log is queued; never persisted or snapshotted.
+    requester: ?*RequesterState = null,
+    /// Last driver log-reset generation applied to catch-up runtime state,
+    /// indexed by log host. Runtime-only.
+    catch_up_reset_gen: [256]u32 = @splat(0),
     /// The thread's in-flight expiry tick counter. Runtime-only; the ticker
     /// stamps each new position with it.
     inflight_tick: u64 = 0,
@@ -70,6 +76,11 @@ pub const Frame = struct {
     /// machine from durable prior state. Runtime-only; the wheel's restart
     /// step runs only for an armed index thread.
     restart_armed: bool = false,
+
+    /// Releases the runtime-only requester buffers and table.
+    pub fn deinitCatchUp(self: *Frame) void {
+        deinitCatchUpRequester(self);
+    }
 
     pub fn host(self: *Frame) snapshot.Host {
         return .{
@@ -191,6 +202,8 @@ pub fn run(ctrl: *resources.Controller, role: resources.Role, logger: *resources
         .logs = consensus.logs,
         .logic = &logic,
     };
+    defer frame.deinitCatchUp();
+    logic.attachWalContext(&frame.snap, ring, &logger.logger, role.index.ring_idx);
 
     // The cold per-pair startup sequence (§7.1): adoption rule, registry,
     // snapshot, writer, bring-tail and replay. It runs before the service loop
@@ -198,8 +211,12 @@ pub fn run(ctrl: *resources.Controller, role: resources.Role, logger: *resources
     // snapshot's consensus sections land in this thread's log replicas, and
     // the aggregated outcome records durable prior state without persisting it.
     var recovery_outcome: snapshot.RecoveryOutcome = .{};
+    var recovery_arena = std.heap.ArenaAllocator.init(ctrl.allocator);
+    defer recovery_arena.deinit();
+    var tails: std.ArrayList(consensus_driver.RecoveryTail) = .empty;
+    defer tails.deinit(ctrl.allocator);
     for (0..ctrl.cfg.wal.hosts()) |host| {
-        snapshot.recoverPairIntoWithOutcome(
+        const tail = snapshot.recoverPairIntoWithOutcomeAndTails(
             ctrl,
             ring,
             log,
@@ -208,6 +225,7 @@ pub fn run(ctrl: *resources.Controller, role: resources.Role, logger: *resources
             &data_sets[host],
             consensus.logs,
             &recovery_outcome,
+            recovery_arena.allocator(),
         ) catch |err| {
             log.err("index recovery failed", .{
                 .ring_idx = role.index.ring_idx,
@@ -216,7 +234,26 @@ pub fn run(ctrl: *resources.Controller, role: resources.Role, logger: *resources
             });
             std.process.exit(1);
         };
+        if (tail) |value| {
+            tails.append(ctrl.allocator, value) catch |err| {
+                log.err("index recovery tail allocation failed", .{
+                    .ring_idx = role.index.ring_idx,
+                    .host_idx = host,
+                    .err = @errorName(err),
+                });
+                std.process.exit(1);
+            };
+        }
     }
+    // One recovery across every log host: envelopes and verdicts cross hosts
+    // and apply to a fixed point before startup proceeds.
+    logic.recover(tails.items) catch |err| {
+        log.err("consensus recovery failed", .{
+            .ring_idx = role.index.ring_idx,
+            .err = @errorName(err),
+        });
+        std.process.exit(1);
+    };
 
     // Startup order step 2: begin the restart state machine after recovery
     // completes and before link readiness, then emit the one-per-index
@@ -270,6 +307,7 @@ pub fn run(ctrl: *resources.Controller, role: resources.Role, logger: *resources
         // The CQ window is drained and published before anything below can
         // submit through the same ring.
         drainWindow(&frame);
+        pumpPairWriters(&frame);
         // A record applied in this drain may have finalized the own restart;
         // readiness, the chain drive gate and survivor recovery follow
         // `.operational` without waiting for a wheel tick.
@@ -696,6 +734,17 @@ pub fn pumpWalFlush(frame: *Frame, writer: *wal.WalWriteFile) void {
     };
 }
 
+/// Retries every live pair writer's pending flush once per loop pass. The
+/// consensus persistence append pumps on success, but a submission refused by
+/// a momentarily full ring parks its writer; this pass resumes it.
+fn pumpPairWriters(frame: *Frame) void {
+    for (frame.ctrl.wal_writers) |maybe| {
+        const writer = maybe orelse continue;
+        if (writer.flush_in_flight) continue;
+        pumpWalFlush(frame, writer);
+    }
+}
+
 /// One WAL flush completion: retire the writer's run, update the window's
 /// frontiers and fault state, then submit its next run.
 fn onWalFlush(frame: *Frame, writer: *wal.WalWriteFile, done: wal.FlushDone) void {
@@ -817,6 +866,7 @@ pub fn dialPeers(frame: *Frame) void {
 }
 
 fn startDial(frame: *Frame, host_idx: u8) void {
+    defer frame.ring.ring.streamedSQ(&frame.ring.sqstream);
     const cluster = frame.ctrl.cfg.cluster orelse return;
     const table = linkTable(frame) orelse return;
     const entry = table.acquire(host_idx, frame.index_idx) catch |err| {
@@ -884,6 +934,7 @@ fn startDial(frame: *Frame, host_idx: u8) void {
 }
 
 fn cancelTask(frame: *Frame, task: ?u64) void {
+    defer frame.ring.ring.streamedSQ(&frame.ring.sqstream);
     const target = task orelse return;
     const cancel_idx = frame.ring.slots.add(.{ .timeout = .{} }) catch return;
     frame.ring.ring.pushCancel(cancel_idx, target, .{}) catch {
@@ -905,6 +956,7 @@ fn cancelDial(frame: *Frame, entry: *cluster_transport.LinkEntry) void {
 }
 
 fn armRetry(frame: *Frame, entry: *cluster_transport.LinkEntry) void {
+    defer frame.ring.ring.streamedSQ(&frame.ring.sqstream);
     if (entry.retry_task != null) return;
     const delay = entry.retry_backoff;
     setDeadlineSpec(&entry.retry_spec, @intCast(delay));
@@ -974,6 +1026,7 @@ fn settleConnect(
     link: cqe_view.Link,
     result: ConnectResult,
 ) void {
+    defer frame.ring.ring.streamedSQ(&frame.ring.sqstream);
     if (entry.connect_task != task_idx) return;
     entry.connect_task = null;
     if (entry.epoch != link.epoch) return;
@@ -1020,6 +1073,7 @@ fn settleGreetSend(
     link: cqe_view.Link,
     result: SendResult,
 ) void {
+    defer frame.ring.ring.streamedSQ(&frame.ring.sqstream);
     if (entry.greet_task != task_idx) return;
     entry.greet_task = null;
     if (entry.epoch != link.epoch) return;
@@ -1078,6 +1132,7 @@ fn settleVerdictRead(
     link: cqe_view.Link,
     result: ReadResult,
 ) void {
+    defer frame.ring.ring.streamedSQ(&frame.ring.sqstream);
     if (entry.verdict_task != task_idx) return;
     entry.verdict_task = null;
     if (entry.epoch != link.epoch) return;
@@ -1171,6 +1226,7 @@ fn onVerdictComplete(frame: *Frame, entry: *cluster_transport.LinkEntry) void {
         .host_idx = entry.host_idx,
         .index_idx = entry.index_idx,
     });
+    catchUpOnLinkUp(frame, entry.host_idx);
 }
 
 /// The dialer's connect completed: the greet goes out.
@@ -1328,6 +1384,14 @@ pub fn beginIndexStartup(frame: *Frame, outcome: snapshot.RecoveryOutcome) void 
     const logic = frame.logic orelse return;
     const own = ownHost(frame);
     if (own >= logic.states.len) return;
+    // Process restart: catch-up sessions and buffers are runtime-only and
+    // start empty. Sync the restored log reset generations before recovery
+    // queues any post-recovery catch-up work.
+    resetAllCatchUpRuntime(frame);
+    var gen_idx: usize = 0;
+    while (gen_idx < logic.logs.len and gen_idx < frame.catch_up_reset_gen.len) : (gen_idx += 1) {
+        frame.catch_up_reset_gen[gen_idx] = logic.logResetGeneration(@intCast(gen_idx));
+    }
     const restart = restartEntryCondition(frame.ctrl, outcome);
     if (restart) {
         frame.restart_armed = true;
@@ -1347,6 +1411,9 @@ pub fn beginIndexStartup(frame: *Frame, outcome: snapshot.RecoveryOutcome) void 
     // chain's state before the link view can drive a new proposal. A fresh
     // durable-prior restart with no recovered isolation stays `.isolating`.
     if (restart) logic.reconcileRestart(0);
+    // Logs whose applied frontier is behind their recovered/observed frontier
+    // queue for catch-up as soon as links become available.
+    queueCatchUpAfterRecovery(frame);
 }
 
 /// One wheel tick of the own restart probe. The link view is this index
@@ -1565,6 +1632,7 @@ pub fn onCompensationLinkFailed(frame: *Frame, failed: cross_task.Payload.Compen
 /// Arms the one receive of a live connection, reading into whatever space is
 /// left of its buffer. A ring that refuses leaves the arm to the next pass.
 fn armClientRecv(frame: *Frame, pool: *resources.ClientPool, slot: u16) void {
+    defer frame.ring.ring.streamedSQ(&frame.ring.sqstream);
     const conn = pool.at(slot) orelse return;
     if (!conn.live or conn.recv_task != null) return;
     // Nothing can land on the consumed prefix now, so it leaves the buffer
@@ -1605,6 +1673,7 @@ fn armClientRecv(frame: *Frame, pool: *resources.ClientPool, slot: u16) void {
 
 /// Arms the connection's one queued answer, if any.
 fn armClientSend(frame: *Frame, pool: *resources.ClientPool, slot: u16) void {
+    defer frame.ring.ring.streamedSQ(&frame.ring.sqstream);
     const conn = pool.at(slot) orelse return;
     if (!conn.live or conn.send_task != null or conn.send_len == 0) return;
 
@@ -1727,8 +1796,12 @@ fn repeatBrokenOwnerSessions(frame: *Frame) void {
         return;
     };
 
+    commitPlansStrict(frame, host, plans.slice()) catch |err| {
+        logic.freePlans(plans.slice());
+        if (!consensus_driver.isTransientWalError(err)) syncWalFault(frame);
+        return;
+    };
     clearSessionOwner(frame, session_id);
-    commitPlans(frame, host, plans.slice());
     finishBatch(frame, host);
     answerReady(frame);
 }
@@ -2084,17 +2157,6 @@ pub fn recordClientOp(
         return;
     };
 
-    // An accepted append or overwrite binds the session to the connection that
-    // sent it, and a placed `repeat` or `close` clears the owner so a later
-    // connection scan cannot place a second record for it.
-    switch (decoded.args) {
-        .append => |value| bindSessionOwner(frame, value.session_id, slot, conn.generation),
-        .overwrite => |value| bindSessionOwner(frame, value.session_id, slot, conn.generation),
-        .close_session => |value| clearSessionOwner(frame, value.session_id),
-        .repeat => |value| clearSessionOwner(frame, value.session_id),
-        else => {},
-    }
-
     // The record the answer waits on is the last plan of the sequence: a `Base`
     // may precede it, and it settles before the operation does.
     const last = plans.items[plans.len - 1];
@@ -2112,7 +2174,39 @@ pub fn recordClientOp(
     });
     markInFlight(frame, decoded);
 
-    commitPlans(frame, host, plans.slice());
+    commitPlansStrict(frame, host, plans.slice()) catch |err| {
+        const transient = consensus_driver.isTransientWalError(err);
+        if (!transient) {
+            frame.logger.logger.err("client operation WAL persistence refused", .{
+                .ring_idx = frame.ring_idx,
+                .slot = slot,
+                .op = @tagName(decoded.op),
+                .err = @errorName(err),
+            });
+            syncWalFault(frame);
+        }
+        _ = pool.takePendingOp(host, last.position);
+        if (frameSessionId(decoded)) |id| {
+            if (localSet(frame)) |st| {
+                if (st.sessions.get(id)) |session| session.state = .ExpectOp;
+            }
+        }
+        logic.freePlans(plans.slice());
+        answerClientOp(frame, pool, slot, decoded, if (transient) .backpressured else .internal);
+        return;
+    };
+
+    // An accepted append or overwrite binds the session to the connection that
+    // sent it, and a placed `repeat` or `close` clears the owner so a later
+    // connection scan cannot place a second record for it.
+    switch (decoded.args) {
+        .append => |value| bindSessionOwner(frame, value.session_id, slot, conn.generation),
+        .overwrite => |value| bindSessionOwner(frame, value.session_id, slot, conn.generation),
+        .close_session => |value| clearSessionOwner(frame, value.session_id),
+        .repeat => |value| clearSessionOwner(frame, value.session_id),
+        else => {},
+    }
+
     finishBatch(frame, host);
     answerReady(frame);
 }
@@ -2572,8 +2666,12 @@ fn deliverySettle(frame: *Frame, pool: *resources.ClientPool, idx: usize) void {
         .terminal = terminal,
     });
 
+    commitPlansStrict(frame, host, plans.slice()) catch |err| {
+        logic.freePlans(plans.slice());
+        if (!consensus_driver.isTransientWalError(err)) syncWalFault(frame);
+        return;
+    };
     clearSessionOwner(frame, session_id);
-    commitPlans(frame, host, plans.slice());
     pool.removeDelivery(idx);
     finishBatch(frame, host);
 }
@@ -2720,8 +2818,12 @@ fn repeatExpiredSession(frame: *Frame, session_id: u128) void {
         return;
     };
 
+    commitPlansStrict(frame, host, plans.slice()) catch |err| {
+        logic.freePlans(plans.slice());
+        if (!consensus_driver.isTransientWalError(err)) syncWalFault(frame);
+        return;
+    };
     clearSessionOwner(frame, session_id);
-    commitPlans(frame, host, plans.slice());
     finishBatch(frame, host);
     answerReady(frame);
 }
@@ -2751,6 +2853,7 @@ fn failClientConn(frame: *Frame, pool: *resources.ClientPool, slot: u16, code: c
 /// slot is closed with a close-direct, which is also what frees the fixed-file
 /// table entry. The slot returns to the pool only on that completion.
 fn closeClientConn(frame: *Frame, pool: *resources.ClientPool, slot: u16) void {
+    defer frame.ring.ring.streamedSQ(&frame.ring.sqstream);
     const conn = pool.at(slot) orelse return;
     if (!conn.live or conn.closing) return;
     conn.live = false;
@@ -3116,6 +3219,7 @@ fn parkCandidate(
 /// deadline (§3.4, §4.8). A push the ring refuses leaves the candidate parked
 /// and retried on the next pass, never spinning the loop.
 fn probeCandidate(frame: *Frame, entry: *cluster_transport.LinkEntry) void {
+    defer frame.ring.ring.streamedSQ(&frame.ring.sqstream);
     if (entry.state != .up or entry.candidate_state != .parked) return;
     if (entry.predicate_task != null) return;
 
@@ -3169,6 +3273,7 @@ fn dropCandidate(frame: *Frame, entry: *cluster_transport.LinkEntry, reason: []c
 /// candidate is the suspicious side. It gets `host_index_squatting` and is
 /// closed after that send's completion; the link is untouched (§3.4).
 fn resolveProbe(frame: *Frame, entry: *cluster_transport.LinkEntry) void {
+    defer frame.ring.ring.streamedSQ(&frame.ring.sqstream);
     // The acknowledgement stays set: it also satisfies the link's keepalive
     // clock, which shares the flag (§4.8).
     entry.probe_pending = false;
@@ -3312,6 +3417,7 @@ pub fn effectiveKeepaliveNs(keepalive_interval_ns: i64, isolation_window_ns: i64
 /// tick must find its answer. The ticker keeps its slot across ticks, so only
 /// its final (canceled) completion releases it.
 pub fn armKeepalive(frame: *Frame, entry: *cluster_transport.LinkEntry) void {
+    defer frame.ring.ring.streamedSQ(&frame.ring.sqstream);
     if (entry.keepalive_task != null) return;
     const cluster = frame.ctrl.cfg.cluster orelse return;
 
@@ -3444,6 +3550,7 @@ fn promoteCandidate(
 }
 
 fn armGreetingSend(frame: *Frame, entry: *cluster_transport.LinkEntry) void {
+    defer frame.ring.ring.streamedSQ(&frame.ring.sqstream);
     const task_idx = frame.ring.slots.add(.{ .greeting_send = .{
         .host_idx = entry.host_idx,
         .epoch = entry.epoch,
@@ -3505,6 +3612,7 @@ fn settleGreetingSend(
                 .host_idx = entry.host_idx,
                 .index_idx = entry.index_idx,
             });
+            catchUpOnLinkUp(frame, entry.host_idx);
         },
     }
 }
@@ -3533,6 +3641,7 @@ pub fn onGreetingSendFailed(
 /// Arms the next receive: the header remainder, or the body remainder of the
 /// one open reservation. The arm is gated by the undelivered backlog (§4.3).
 fn armReceive(frame: *Frame, entry: *cluster_transport.LinkEntry) void {
+    defer frame.ring.ring.streamedSQ(&frame.ring.sqstream);
     if (entry.state != .up) return;
     if (entry.recv_task != null) return;
 
@@ -3697,7 +3806,8 @@ pub fn dispatchFrame(
     const op = bytes[21];
     // The class of the op code decides the dispatcher (§3 of the transport
     // design): control frames are served here, consensus frames go to the
-    // driver, and the transport class is not wired yet.
+    // driver, and every transport op is handled explicitly so no frame can
+    // permanently stall the delivery cursor.
     const class = cluster_transport.frameClass(op) orelse return .death;
     switch (class) {
         .control => switch (op) {
@@ -3718,14 +3828,2252 @@ pub fn dispatchFrame(
             else => return .retry,
         },
         .consensus => return onConsensusFrame(frame, entry, bytes),
-        // Catch-up (log tails, snapshots) over `OP_DELIVER_LOG` is its own work
-        // stream owned by the `replica-catch-up` prerequisite. The restart wait
-        // branch is fed by the normal replicated apply path above (`isolate`,
-        // `capture`, `capture_compensate`, `capture_finish`) rather than a
-        // restart-specific catch-up message, so transport frames stay at the
-        // delivery cursor here; no second catch-up path is added.
-        .transport => return .retry,
+        .transport => return onTransportFrame(frame, entry, bytes),
     }
+}
+
+/// Transport-class frames: catch-up requests, responses, and commits drive
+/// the requester/responder, and snapshot transfer is deferred with a
+/// diagnostic reply. Reserved transport codes are consumed with a warning so
+/// no frame stalls a link.
+fn onTransportFrame(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    bytes: []const u8,
+) DispatchResult {
+    const op = bytes[21];
+    switch (op) {
+        cluster_transport.OP_DELIVER_LOG => return onDeliverLogFrame(frame, entry, bytes),
+        cluster_transport.OP_DELIVER_LOG_RESPONSE => return onDeliverLogResponseFrame(frame, entry, bytes),
+        cluster_transport.OP_DELIVER_LOG_COMMIT => return onDeliverLogCommitFrame(frame, entry, bytes),
+        cluster_transport.OP_DELIVER_SNAPSHOT => return onDeliverSnapshotFrame(frame, entry, bytes),
+        cluster_transport.OP_DELIVER_SNAPSHOT_RESPONSE,
+        cluster_transport.OP_DELIVER_SNAPSHOT_COMMIT,
+        => return onUnexpectedSnapshotFrame(frame, entry, bytes, op),
+        else => {
+            frame.logger.logger.warn("reserved transport op code ignored", .{
+                .ring_idx = frame.ring_idx,
+                .host_idx = entry.host_idx,
+                .op_code = op,
+            });
+            return .consumed;
+        },
+    }
+}
+
+// ============================================================================
+// Catch-up responder: per-link/per-log-host sessions and history source
+// ============================================================================
+
+const responder_diag_undecided_tail = "undecided_tail";
+const responder_diag_wal_read_error = "wal_read_error";
+const responder_diag_send_pressure = "send_pressure";
+const responder_diag_source_unavailable = "source_unavailable";
+const responder_diag_registry_error = "registry_read_error";
+
+/// The history source a responder session reads from. Chosen per request and
+/// runtime-only: the live in-memory ring while resident, else the durable
+/// consensus WAL after the snapshot retention floor.
+const ResponderSource = enum { ring, wal };
+
+/// One responder session for a `(link, log_host)` pair. `seq_id` names the one
+/// response in flight; `cursor_pos`/`cursor_offset` advance only after the
+/// matching commit. Runtime-only and never persisted or snapshotted.
+const ResponderSession = struct {
+    active: bool = false,
+    seq_id: u32 = 0,
+    source: ResponderSource = .ring,
+    after_state_id: u128 = 0,
+    initialized: bool = false,
+    cursor_pos: u64 = 0,
+    cursor_offset: u32 = 0,
+    awaiting_commit: bool = false,
+    pending_end_pos: u64 = 0,
+    pending_end_offset: u32 = 0,
+    pending_final: bool = false,
+    /// Set when the response send hit backpressure: the next pass reports a
+    /// diagnostic instead of stalling the link forever.
+    pending_diag: ?[]const u8 = null,
+    pending_diag_seq: u32 = 0,
+};
+
+/// The runtime blob attached to a LinkEntry: one session per local log host.
+const ResponderLinkState = struct {
+    sessions: []ResponderSession,
+};
+
+fn responderLinkDeinit(allocator: std.mem.Allocator, slot: *?*anyopaque) void {
+    const raw = slot.* orelse return;
+    const link_state: *ResponderLinkState = @ptrCast(@alignCast(raw));
+    allocator.free(link_state.sessions);
+    allocator.destroy(link_state);
+    slot.* = null;
+}
+
+fn responderSessions(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    create: bool,
+) ?[]ResponderSession {
+    const logic = frame.logic orelse return null;
+    if (entry.runtime_state) |raw| {
+        const link_state: *ResponderLinkState = @ptrCast(@alignCast(raw));
+        if (link_state.sessions.len == logic.logs.len) return link_state.sessions;
+        entry.clearRuntimeState();
+        if (!create) return null;
+    } else if (!create) {
+        return null;
+    }
+    if (logic.logs.len == 0) return null;
+    const link_state = frame.ctrl.allocator.create(ResponderLinkState) catch return null;
+    const sessions = frame.ctrl.allocator.alloc(ResponderSession, logic.logs.len) catch {
+        frame.ctrl.allocator.destroy(link_state);
+        return null;
+    };
+    for (sessions) |*session| session.* = .{};
+    link_state.* = .{ .sessions = sessions };
+    entry.runtime_state = @ptrCast(link_state);
+    entry.runtime_state_deinit = responderLinkDeinit;
+    return sessions;
+}
+
+const PairFloorInfo = struct {
+    floor: u128 = 0,
+    wal_tag: ?u128 = null,
+    writer_faulted: bool = false,
+    registry_error: ?anyerror = null,
+};
+
+/// The latest local snapshot base for `(log_host, index)` plus the current
+/// pair WAL tag. The open pair writer carries the snapshot/rotation base; the
+/// registry line supplies the same value before a writer exists (and any newer
+/// committed snapshot).
+fn pairFloorInfo(frame: *Frame, log_host: u8) PairFloorInfo {
+    var info = PairFloorInfo{};
+    if (frame.ctrl.walWriterFor(log_host, frame.index_idx)) |writer| {
+        info.floor = writer.tag;
+        info.wal_tag = writer.tag;
+        info.writer_faulted = writer.faulted;
+    } else |_| {}
+
+    const list = frame.ctrl.loadRegistry(frame.index_idx) catch |err| {
+        info.registry_error = err;
+        return info;
+    };
+    defer if (list) |entries| frame.ctrl.freeRegistry(entries);
+    const entries = list orelse return info;
+    const entry = resources.Controller.lastLineFor(entries, log_host) orelse return info;
+    if (entry.state > info.floor) info.floor = entry.state;
+    if (info.wal_tag == null) {
+        if (wal.walTagFromPath(entry.wal_path)) |tag| info.wal_tag = tag;
+    }
+    return info;
+}
+
+fn appliedSliceOf(frame: *Frame, log_host: u8) u128 {
+    const logic = frame.logic orelse return 0;
+    if (log_host >= logic.states.len) return 0;
+    if (log_host >= logic.states[log_host].applied.len) return 0;
+    return logic.states[log_host].applied[log_host];
+}
+
+fn logHasHistory(frame: *Frame, log_host: u8) bool {
+    const logic = frame.logic orelse return false;
+    if (log_host >= logic.logs.len) return false;
+    const log = &logic.logs[log_host];
+    if (log.status.tail > 1 or log.status.head > 1) return true;
+    if (log.ring.tail > 1 or log.ring.head > 1) return true;
+    if (appliedSliceOf(frame, log_host) != 0) return true;
+    return false;
+}
+
+/// Whether the cluster isolation registry marks `host` isolated at its
+/// current local epoch. Shared by responder acceptance and requester peer
+/// selection.
+fn catchUpHostIsolated(frame: *Frame, host: u8) bool {
+    const logic = frame.logic orelse return false;
+    const current_epoch: u32 = if (host < logic.states.len) state.epochOf(logic.states[host].state) else 0;
+    for (logic.logs) |*log| {
+        var it = log.registry.iterator();
+        while (it.next()) |bucket| {
+            const record = bucket.val;
+            if (record.host != host) continue;
+            if (current_epoch <= record.epoch) return true;
+        }
+    }
+    return false;
+}
+
+/// A peer is eligible to be served when its link is established, not silent,
+/// and not marked isolated by the cluster isolation registry.
+fn catchUpPeerEligible(frame: *Frame, entry: *cluster_transport.LinkEntry) bool {
+    if (entry.state != .up) return false;
+    if (entry.silent) return false;
+    if (entry.host_idx == ownHost(frame)) return false;
+    if (frame.logic == null) return false;
+    return !catchUpHostIsolated(frame, entry.host_idx);
+}
+
+const RingStart = struct { start_pos: u64 };
+
+/// The live in-memory ring can serve the request when the first requested
+/// position is resident with a present body and readable status slot. Applied
+/// positions clear their body buffers, which is what hands the request to the
+/// durable WAL.
+fn ringSourceStart(frame: *Frame, log_host: u8, after_state_id: u128) ?RingStart {
+    const logic = frame.logic orelse return null;
+    if (log_host >= logic.logs.len) return null;
+    const log = &logic.logs[log_host];
+    if (log.status.tail <= 1 and log.ring.tail <= 1) return null;
+
+    var start: u64 = 1;
+    if (after_state_id != 0) {
+        if (log.positionOfSlice(after_state_id)) |pos| {
+            start = pos + 1;
+        } else {
+            const low = state.sliceOf(after_state_id);
+            start = if (low == 0) 1 else low + 1;
+        }
+    }
+    if (start < log.ring.head) return null;
+    if (start > log.ring.tail) return null;
+    if (start == log.ring.tail) return .{ .start_pos = start };
+    const entry = log.ring.atConst(start);
+    if (entry.slice == 0 or entry.body.len == 0) return null;
+    if (log.status.retainedAt(start) == null) return null;
+    return .{ .start_pos = start };
+}
+
+const WalStreamRecord = struct {
+    position: u64,
+    slice: u128,
+    status: ?state.OpStatus,
+    body: []const u8,
+};
+
+const WalReadResult = struct {
+    records: []const WalStreamRecord,
+    saw_consensus: bool,
+};
+
+/// Synchronously walks one pair's durable WAL and coalesces tagged consensus
+/// entries into ordered records after `after_state_id`. Uses the same
+/// `WalReadFile`/`FileReadProcess` path as startup recovery and drains each
+/// block with a direct `pread`.
+fn readWalRecordsFor(
+    frame: *Frame,
+    log_host: u8,
+    tag: u128,
+    after_state_id: u128,
+    arena_alloc: std.mem.Allocator,
+) !WalReadResult {
+    var builder = snapshot.ConsensusTailBuilder.init(arena_alloc, log_host);
+    defer builder.deinit();
+    var saw_consensus = false;
+
+    const reader = try frame.ctrl.walOpenRead(log_host, frame.index_idx, tag);
+    defer frame.ctrl.walCloseRead(reader);
+    const process = try reader.beginRead(frame.ctrl.allocator, .read_all);
+    defer reader.endRead(frame.ctrl.allocator, process);
+
+    var pending = try process.advance();
+    while (!process.done) {
+        if (pending) |request| {
+            const res = std.os.linux.pread(
+                reader.fd,
+                request.dst.ptr,
+                request.dst.len,
+                @intCast(request.offset),
+            );
+            const errno = std.os.linux.errno(res);
+            if (errno != .SUCCESS) return error.WalReadFailed;
+            process.consume(res);
+            pending = null;
+        }
+        while (true) {
+            const maybe = process.nextRecord() catch return error.WalReadFailed;
+            const record = maybe orelse break;
+            switch (wal.decodeEntry(record.op) catch return error.WalReadFailed) {
+                .legacy => {},
+                .consensus => |entry| {
+                    saw_consensus = true;
+                    builder.observe(entry) catch return error.WalReadFailed;
+                },
+            }
+        }
+        if (process.done) break;
+        pending = process.advance() catch return error.WalReadFailed;
+    }
+
+    const tail = builder.finish(after_state_id) catch return error.WalReadFailed;
+    const records = try arena_alloc.alloc(WalStreamRecord, tail.records.len);
+    for (tail.records, 0..) |record, idx| {
+        records[idx] = .{
+            .position = record.position orelse @as(u64, @intCast(idx + 1)),
+            .slice = record.slice,
+            .status = record.status,
+            .body = record.body,
+        };
+    }
+    return .{ .records = records, .saw_consensus = saw_consensus };
+}
+
+fn terminalStreamStatus(status: state.OpStatus) ?cluster_transport.LogStreamStatus {
+    return switch (status) {
+        .none => null,
+        .committed => .committed,
+        .rejected => .rejected,
+    };
+}
+
+const NextReplyKind = enum { log_data, out_of_date, failure };
+
+const NextReply = struct {
+    kind: NextReplyKind,
+    data: []const u8 = &.{},
+    final: bool = false,
+    state_id: u128 = 0,
+    diag: []const u8 = "",
+    end_pos: u64 = 0,
+    end_offset: u32 = 0,
+};
+
+fn failureReply(diag: []const u8) NextReply {
+    return .{ .kind = .failure, .diag = diag };
+}
+
+fn emptyFinalReply() NextReply {
+    return .{ .kind = .log_data, .data = &.{}, .final = true };
+}
+
+const ChunkBuild = struct {
+    written: usize = 0,
+    end_pos: u64 = 0,
+    end_offset: u32 = 0,
+    final: bool = false,
+    undecided: bool = false,
+};
+
+const ChunkError = error{ SourceUnavailable, EncodeFailed };
+
+fn buildRingChunk(
+    log: *state.Log,
+    start_pos: u64,
+    start_offset: u32,
+    buf: []u8,
+) ChunkError!ChunkBuild {
+    var pos = start_pos;
+    var offset = start_offset;
+    var written: usize = 0;
+    var rec_buf: [cluster_transport.LOG_STREAM_BODY_MAX + 32]u8 = undefined;
+    var result = ChunkBuild{ .end_pos = start_pos, .end_offset = start_offset };
+
+    while (true) {
+        if (pos >= log.ring.tail or pos >= log.status.tail) {
+            result.end_pos = pos;
+            result.end_offset = 0;
+            result.final = true;
+            break;
+        }
+        const slot = log.status.retainedAt(pos) orelse return error.SourceUnavailable;
+        if (slot.status == .none) {
+            result.end_pos = pos;
+            result.end_offset = 0;
+            result.final = false;
+            result.undecided = true;
+            break;
+        }
+        if (written == buf.len) {
+            result.end_pos = pos;
+            result.end_offset = 0;
+            result.final = false;
+            break;
+        }
+        const entry = log.ring.retainedAt(pos) orelse return error.SourceUnavailable;
+        if (entry.slice == 0 or entry.body.len == 0) return error.SourceUnavailable;
+        const stream_status = terminalStreamStatus(slot.status) orelse return error.SourceUnavailable;
+        const rec_len = cluster_transport.encodeLogStreamRecord(&rec_buf, .{
+            .slice = entry.slice,
+            .status = stream_status,
+            .body = entry.body,
+        }) catch return error.EncodeFailed;
+        if (offset >= rec_len) return error.SourceUnavailable;
+        const remaining = rec_buf[@as(usize, offset)..rec_len];
+        const take = @min(buf.len - written, remaining.len);
+        @memcpy(buf[written..][0..take], remaining[0..take]);
+        written += take;
+        if (take < remaining.len) {
+            result.end_pos = pos;
+            result.end_offset = offset + @as(u32, @intCast(take));
+            result.final = false;
+            break;
+        }
+        pos += 1;
+        offset = 0;
+    }
+    result.written = written;
+    return result;
+}
+
+fn walFindRecord(records: []const WalStreamRecord, pos: u64) ?usize {
+    for (records, 0..) |record, idx| {
+        if (record.position == pos) return idx;
+    }
+    return null;
+}
+
+fn walHasLaterRecord(records: []const WalStreamRecord, pos: u64) bool {
+    for (records) |record| {
+        if (record.position > pos) return true;
+    }
+    return false;
+}
+
+fn buildWalChunk(
+    records: []const WalStreamRecord,
+    start_pos: u64,
+    start_offset: u32,
+    buf: []u8,
+) ChunkError!ChunkBuild {
+    var pos = start_pos;
+    var offset = start_offset;
+    var written: usize = 0;
+    var rec_buf: [cluster_transport.LOG_STREAM_BODY_MAX + 32]u8 = undefined;
+    var result = ChunkBuild{ .end_pos = start_pos, .end_offset = start_offset };
+
+    while (true) {
+        if (offset > 0) {
+            const idx = walFindRecord(records, pos) orelse return error.SourceUnavailable;
+            const record = records[idx];
+            const stream_status = if (record.status) |status| terminalStreamStatus(status) else null;
+            const chosen = stream_status orelse return error.SourceUnavailable;
+            const rec_len = cluster_transport.encodeLogStreamRecord(&rec_buf, .{
+                .slice = record.slice,
+                .status = chosen,
+                .body = record.body,
+            }) catch return error.EncodeFailed;
+            if (offset >= rec_len) return error.SourceUnavailable;
+            const remaining = rec_buf[@as(usize, offset)..rec_len];
+            const take = @min(buf.len - written, remaining.len);
+            @memcpy(buf[written..][0..take], remaining[0..take]);
+            written += take;
+            if (take < remaining.len) {
+                result.end_pos = pos;
+                result.end_offset = offset + @as(u32, @intCast(take));
+                result.final = false;
+                break;
+            }
+            pos += 1;
+            offset = 0;
+            continue;
+        }
+
+        const found = walFindRecord(records, pos);
+        if (found == null) {
+            if (walHasLaterRecord(records, pos)) {
+                result.end_pos = pos;
+                result.end_offset = 0;
+                result.final = false;
+                result.undecided = true;
+            } else {
+                result.end_pos = pos;
+                result.end_offset = 0;
+                result.final = true;
+            }
+            break;
+        }
+        const record = records[found.?];
+        const status = record.status orelse {
+            result.end_pos = pos;
+            result.end_offset = 0;
+            result.final = false;
+            result.undecided = true;
+            break;
+        };
+        const stream_status = terminalStreamStatus(status) orelse {
+            result.end_pos = pos;
+            result.end_offset = 0;
+            result.final = false;
+            result.undecided = true;
+            break;
+        };
+        if (written == buf.len) {
+            result.end_pos = pos;
+            result.end_offset = 0;
+            result.final = false;
+            break;
+        }
+        const rec_len = cluster_transport.encodeLogStreamRecord(&rec_buf, .{
+            .slice = record.slice,
+            .status = stream_status,
+            .body = record.body,
+        }) catch return error.EncodeFailed;
+        const take = @min(buf.len - written, rec_len);
+        @memcpy(buf[written..][0..take], rec_buf[0..take]);
+        written += take;
+        if (take < rec_len) {
+            result.end_pos = pos;
+            result.end_offset = @intCast(take);
+            result.final = false;
+            break;
+        }
+        pos += 1;
+    }
+    result.written = written;
+    return result;
+}
+
+fn logResponderWalError(frame: *Frame, log_host: u8, err: anyerror) void {
+    frame.logger.logger.err("wal read failed", .{
+        .ring_idx = frame.ring_idx,
+        .host_idx = log_host,
+        .log_host_id = log_host,
+        .err = @errorName(err),
+    });
+}
+
+/// Builds the next responder reply from the session's source and cursor. Data
+/// chunks copy bytes into `chunk`, which the caller sends before returning.
+fn buildResponderReply(
+    frame: *Frame,
+    log_host: u8,
+    session: *ResponderSession,
+    chunk: []u8,
+) NextReply {
+    const logic = frame.logic orelse return failureReply(responder_diag_source_unavailable);
+
+    if (session.source == .ring) {
+        const log = &logic.logs[log_host];
+        const built = buildRingChunk(log, session.cursor_pos, session.cursor_offset, chunk) catch |err| {
+            frame.logger.logger.warn("deliver log ring source unavailable", .{
+                .ring_idx = frame.ring_idx,
+                .log_host_id = log_host,
+                .err = @errorName(err),
+            });
+            return failureReply(responder_diag_source_unavailable);
+        };
+        if (built.written == 0) {
+            if (built.undecided) return failureReply(responder_diag_undecided_tail);
+            if (built.final) return emptyFinalReply();
+            return failureReply(responder_diag_source_unavailable);
+        }
+        return .{
+            .kind = .log_data,
+            .data = chunk[0..built.written],
+            .final = built.final,
+            .end_pos = built.end_pos,
+            .end_offset = built.end_offset,
+        };
+    }
+
+    const info = pairFloorInfo(frame, log_host);
+    if (info.registry_error) |err| {
+        logResponderWalError(frame, log_host, err);
+        return failureReply(responder_diag_registry_error);
+    }
+    if (info.writer_faulted) {
+        logResponderWalError(frame, log_host, error.WalFaulted);
+        return failureReply(responder_diag_wal_read_error);
+    }
+    var history = info.floor > 0 or logHasHistory(frame, log_host);
+    const tag = info.wal_tag orelse {
+        if (!history) return .{ .kind = .out_of_date, .state_id = 0 };
+        if (info.floor > 0) return emptyFinalReply();
+        const applied = appliedSliceOf(frame, log_host);
+        if (applied != 0 and session.after_state_id >= applied) return emptyFinalReply();
+        frame.logger.logger.err("wal read failed", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = log_host,
+            .log_host_id = log_host,
+            .err = "WalOpen",
+        });
+        return failureReply(responder_diag_wal_read_error);
+    };
+
+    var arena = std.heap.ArenaAllocator.init(frame.ctrl.allocator);
+    defer arena.deinit();
+    const read = readWalRecordsFor(frame, log_host, tag, session.after_state_id, arena.allocator()) catch |err| {
+        logResponderWalError(frame, log_host, err);
+        return failureReply(responder_diag_wal_read_error);
+    };
+    if (read.saw_consensus) history = true;
+    if (read.records.len == 0) {
+        if (history) return emptyFinalReply();
+        return .{ .kind = .out_of_date, .state_id = 0 };
+    }
+    if (!session.initialized) {
+        session.initialized = true;
+        session.cursor_pos = read.records[0].position;
+        session.cursor_offset = 0;
+    }
+    const built = buildWalChunk(read.records, session.cursor_pos, session.cursor_offset, chunk) catch |err| {
+        frame.logger.logger.warn("deliver log WAL source unavailable", .{
+            .ring_idx = frame.ring_idx,
+            .log_host_id = log_host,
+            .err = @errorName(err),
+        });
+        return failureReply(responder_diag_source_unavailable);
+    };
+    if (built.written == 0) {
+        if (built.undecided) return failureReply(responder_diag_undecided_tail);
+        if (built.final) return emptyFinalReply();
+        return failureReply(responder_diag_source_unavailable);
+    }
+    return .{
+        .kind = .log_data,
+        .data = chunk[0..built.written],
+        .final = built.final,
+        .end_pos = built.end_pos,
+        .end_offset = built.end_offset,
+    };
+}
+
+const ReplySendResult = enum { sent, backpressure, failed };
+
+fn sendReplyNow(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    host_id: u8,
+    seq_id: u32,
+    delivery: cluster_transport.LogDelivery,
+) ReplySendResult {
+    var payload: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const len = cluster_transport.encodeDeliverLogResponse(&payload, .{
+        .host_id = host_id,
+        .seq_id = seq_id,
+        .data = delivery,
+    }) catch |err| {
+        frame.logger.logger.err("deliver log response could not be encoded", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = entry.host_idx,
+            .log_host_id = host_id,
+            .seq_id = seq_id,
+            .err = @errorName(err),
+        });
+        return .failed;
+    };
+    sendFrame(frame, entry, cluster_transport.OP_DELIVER_LOG_RESPONSE, payload[0..len], null) catch |err| switch (err) {
+        error.Backpressure, error.RingFull, error.NoFreeSlots, error.OutOfMemory => return .backpressure,
+        else => {
+            frame.logger.logger.warn("deliver log response could not be sent", .{
+                .ring_idx = frame.ring_idx,
+                .host_idx = entry.host_idx,
+                .log_host_id = host_id,
+                .seq_id = seq_id,
+                .err = @errorName(err),
+            });
+            return .failed;
+        },
+    };
+    return .sent;
+}
+
+fn flushResponderPendingDiag(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    host_id: u8,
+    session: *ResponderSession,
+) DispatchResult {
+    const diag = session.pending_diag orelse return .consumed;
+    const seq = session.pending_diag_seq;
+    switch (sendReplyNow(frame, entry, host_id, seq, .{
+        .delivery_failure = .{ .diag = diag },
+    })) {
+        .sent => {
+            session.* = .{};
+            return .consumed;
+        },
+        .backpressure => return .retry,
+        .failed => {
+            session.* = .{};
+            return .consumed;
+        },
+    }
+}
+
+fn sendChunkReply(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    host_id: u8,
+    session: *ResponderSession,
+    reply: NextReply,
+) DispatchResult {
+    switch (sendReplyNow(frame, entry, host_id, session.seq_id, .{
+        .log_data = .{ .data = reply.data, .final = reply.final },
+    })) {
+        .sent => {
+            session.awaiting_commit = true;
+            session.pending_end_pos = reply.end_pos;
+            session.pending_end_offset = reply.end_offset;
+            session.pending_final = reply.final;
+            session.pending_diag = null;
+            return .consumed;
+        },
+        .backpressure => {
+            frame.logger.logger.warn("deliver log response send backpressure", .{
+                .ring_idx = frame.ring_idx,
+                .host_idx = entry.host_idx,
+                .log_host_id = host_id,
+                .seq_id = session.seq_id,
+            });
+            session.awaiting_commit = false;
+            session.pending_diag = responder_diag_send_pressure;
+            session.pending_diag_seq = session.seq_id;
+            return .retry;
+        },
+        .failed => {
+            session.* = .{};
+            return .consumed;
+        },
+    }
+}
+
+fn sendNextResponderReply(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    host_id: u8,
+    session: *ResponderSession,
+    from_commit: bool,
+) DispatchResult {
+    var chunk_buf: [cluster_transport.CHUNK_DATA_MAX]u8 = undefined;
+    const reply = buildResponderReply(frame, host_id, session, &chunk_buf);
+    switch (reply.kind) {
+        .log_data => return sendChunkReply(frame, entry, host_id, session, reply),
+        .out_of_date => {
+            const seq: u32 = if (from_commit) session.seq_id else 0;
+            switch (sendReplyNow(frame, entry, host_id, seq, .{
+                .out_of_date = .{ .state_id = reply.state_id },
+            })) {
+                .sent => {
+                    session.* = .{};
+                    return .consumed;
+                },
+                .backpressure => {
+                    frame.logger.logger.warn("deliver log response send backpressure", .{
+                        .ring_idx = frame.ring_idx,
+                        .host_idx = entry.host_idx,
+                        .log_host_id = host_id,
+                        .seq_id = seq,
+                    });
+                    if (from_commit) {
+                        session.pending_diag = responder_diag_send_pressure;
+                        session.pending_diag_seq = seq;
+                        session.awaiting_commit = false;
+                        return .retry;
+                    }
+                    session.* = .{};
+                    return .retry;
+                },
+                .failed => {
+                    session.* = .{};
+                    return .consumed;
+                },
+            }
+        },
+        .failure => {
+            const seq: u32 = if (from_commit) session.seq_id else 0;
+            switch (sendReplyNow(frame, entry, host_id, seq, .{
+                .delivery_failure = .{ .diag = reply.diag },
+            })) {
+                .sent => {
+                    session.* = .{};
+                    return .consumed;
+                },
+                .backpressure => {
+                    frame.logger.logger.warn("deliver log response send backpressure", .{
+                        .ring_idx = frame.ring_idx,
+                        .host_idx = entry.host_idx,
+                        .log_host_id = host_id,
+                        .seq_id = seq,
+                    });
+                    if (from_commit) {
+                        session.pending_diag = reply.diag;
+                        session.pending_diag_seq = seq;
+                        session.awaiting_commit = false;
+                        return .retry;
+                    }
+                    session.* = .{};
+                    return .retry;
+                },
+                .failed => {
+                    session.* = .{};
+                    return .consumed;
+                },
+            }
+        },
+    }
+}
+
+/// `OP_DELIVER_LOG` is the catch-up responder entry. It validates the peer and
+/// request, replaces any existing `(link, log_host)` session and restarts at
+/// `seq_id = 0`, then sends the first stop-and-wait response.
+fn onDeliverLogFrame(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    bytes: []const u8,
+) DispatchResult {
+    const view = cluster_transport.decodeFrame(bytes) catch return .death;
+    syncCatchUpLogResets(frame);
+    const request = cluster_transport.decodeDeliverLog(view.payload) catch |err| {
+        frame.logger.logger.warn("deliver log request malformed", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = entry.host_idx,
+            .err = @errorName(err),
+        });
+        return .consumed;
+    };
+
+    const logic = frame.logic orelse {
+        frame.logger.logger.warn("deliver log request ignored: no consensus driver", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = entry.host_idx,
+            .log_host_id = request.host_id,
+        });
+        return .consumed;
+    };
+    if (!catchUpPeerEligible(frame, entry)) {
+        clearResponderLinkState(entry);
+        frame.logger.logger.warn("deliver log request ignored: peer not eligible", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = entry.host_idx,
+            .log_host_id = request.host_id,
+        });
+        return .consumed;
+    }
+    if (request.host_id >= logic.logs.len) {
+        frame.logger.logger.warn("deliver log request ignored: unknown log host", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = entry.host_idx,
+            .log_host_id = request.host_id,
+        });
+        return .consumed;
+    }
+    const sessions = responderSessions(frame, entry, true) orelse {
+        frame.logger.logger.err("deliver log session allocation failed", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = entry.host_idx,
+            .log_host_id = request.host_id,
+        });
+        return .consumed;
+    };
+    const session = &sessions[request.host_id];
+
+    if (session.active and session.pending_diag != null and
+        session.after_state_id == request.after_state_id)
+    {
+        return flushResponderPendingDiag(frame, entry, request.host_id, session);
+    }
+
+    // A repeated request for the same log host replaces the old session and
+    // restarts at seq_id 0.
+    session.* = .{
+        .active = true,
+        .seq_id = 0,
+        .after_state_id = request.after_state_id,
+    };
+
+    const info = pairFloorInfo(frame, request.host_id);
+    if (info.registry_error) |err| {
+        logResponderWalError(frame, request.host_id, err);
+        switch (sendReplyNow(frame, entry, request.host_id, 0, .{
+            .delivery_failure = .{ .diag = responder_diag_registry_error },
+        })) {
+            .sent => {
+                session.* = .{};
+                return .consumed;
+            },
+            .backpressure => {
+                session.* = .{};
+                return .retry;
+            },
+            .failed => {
+                session.* = .{};
+                return .consumed;
+            },
+        }
+    }
+    if (request.after_state_id < info.floor) {
+        switch (sendReplyNow(frame, entry, request.host_id, 0, .{
+            .out_of_date = .{ .state_id = info.floor },
+        })) {
+            .sent => {
+                session.* = .{};
+                return .consumed;
+            },
+            .backpressure => {
+                session.* = .{};
+                return .retry;
+            },
+            .failed => {
+                session.* = .{};
+                return .consumed;
+            },
+        }
+    }
+
+    if (ringSourceStart(frame, request.host_id, request.after_state_id)) |start| {
+        session.source = .ring;
+        session.initialized = true;
+        session.cursor_pos = start.start_pos;
+        session.cursor_offset = 0;
+    } else {
+        session.source = .wal;
+        session.initialized = false;
+    }
+    return sendNextResponderReply(frame, entry, request.host_id, session, false);
+}
+
+// ============================================================================
+// Catch-up requester: per-log sessions, reassembly, selection, triggers
+// ============================================================================
+
+const catch_up_max_hosts: usize = 256;
+const catch_up_words: usize = catch_up_max_hosts / 64;
+const CatchUpBits = [catch_up_words]u64;
+
+fn catchUpBitsEmpty() CatchUpBits {
+    return .{ 0, 0, 0, 0 };
+}
+
+fn catchUpBit(bits: *const CatchUpBits, host: u8) bool {
+    if (host >= catch_up_max_hosts) return false;
+    const word = @as(usize, host) / 64;
+    const shift: u6 = @intCast(@as(usize, host) % 64);
+    return (bits[word] >> shift) & 1 != 0;
+}
+
+fn catchUpBitSet(bits: *CatchUpBits, host: u8) void {
+    if (host >= catch_up_max_hosts) return;
+    const word = @as(usize, host) / 64;
+    const shift: u6 = @intCast(@as(usize, host) % 64);
+    bits[word] |= @as(u64, 1) << shift;
+}
+
+/// The requester reassembly capacity: a complete record header and body left
+/// incomplete by the previous chunk plus one whole maximum-size chunk.
+const requester_buffer_cap: usize =
+    cluster_transport.LOG_STREAM_BODY_MAX + cluster_transport.CHUNK_DATA_MAX + 64;
+
+pub const CatchUpOutcome = enum {
+    none,
+    failed_chunk,
+    delivery_failure,
+    out_of_date,
+    link_lost,
+    isolation,
+    protocol_error,
+    timeout,
+    no_candidate,
+    unrepairable,
+};
+
+/// Space for one chunk-id token in a diagnostic. Kept here so no allocation
+/// happens on the requester path.
+const catch_up_diag_cap = cluster_transport.DIAG_CAP;
+
+/// One active requester session for a log host. Runtime-only: never persisted,
+/// snapshotted or sent on the wire. `seq_id` is the one stop-and-wait
+/// sequence number in flight; `parser`/`buffer_len` carry the incremental
+/// stream reassembly across arbitrary chunk boundaries.
+pub const RequesterSession = struct {
+    active: bool = false,
+    peer: u8 = 0,
+    seq_id: u32 = 0,
+    awaiting_response: bool = false,
+    request_send_pending: bool = false,
+    commit_pending: bool = false,
+    commit_seq: u32 = 0,
+    commit_final: bool = false,
+    blocked_local: bool = false,
+    chunk_final: bool = false,
+    parser: cluster_transport.LogStreamParser = .{},
+    buffer_len: usize = 0,
+    deadline_ns: u64 = 0,
+};
+
+/// Runtime-only requester state for one log host: at most one active session
+/// and source peer, a reassembly buffer, counters for the current request,
+/// the last applied cursor as `after_state_id`, and retry/rotation state.
+pub const RequesterLog = struct {
+    wanted: bool = false,
+    session: RequesterSession = .{},
+    buffer: ?[]u8 = null,
+    /// Set after a log epoch reset canceled an active request: the re-issued
+    /// request must reject stale slices from before the reset that do not
+    /// match the restored applied frontier. Cleared on completion.
+    strict_after_reset: bool = false,
+
+    /// Candidates already failed in the current rotation round.
+    tried: CatchUpBits = .{ 0, 0, 0, 0 },
+    /// Reachable candidates that answered `out_of_date` in this round.
+    out_of_date: CatchUpBits = .{ 0, 0, 0, 0 },
+    round_started: bool = false,
+    round_cursor: u128 = 0,
+    round_exhausted: bool = false,
+    next_attempt_ns: u64 = 0,
+    backoff_ns: u64 = cluster_transport.RETRY_MIN,
+
+    from_state_id: u128 = 0,
+    to_state_id: u128 = 0,
+    records: u64 = 0,
+    bytes: u64 = 0,
+    last_peer: ?u8 = null,
+    last_failure: CatchUpOutcome = .none,
+    last_out_of_date_state_id: u128 = 0,
+    all_out_of_date: bool = false,
+    failure_emitted: bool = false,
+    failure_emitted_source: ?u8 = null,
+    failure_emitted_outcome: CatchUpOutcome = .none,
+    failure_emitted_cursor: u128 = 0,
+    failure_events: u32 = 0,
+    completed: bool = false,
+
+    diag_buf: [catch_up_diag_cap]u8 = undefined,
+    diag_len: usize = 0,
+
+    pub fn diag(self: *const RequesterLog) []const u8 {
+        return self.diag_buf[0..self.diag_len];
+    }
+
+    fn setDiag(self: *RequesterLog, text: []const u8) void {
+        const n = @min(text.len, self.diag_buf.len);
+        @memcpy(self.diag_buf[0..n], text[0..n]);
+        self.diag_len = n;
+    }
+};
+
+pub const RequesterState = struct {
+    logs: []RequesterLog,
+};
+
+fn deinitCatchUpRequester(frame: *Frame) void {
+    const req_state = frame.requester orelse return;
+    for (req_state.logs) |*log| {
+        if (log.buffer) |buf| frame.ctrl.allocator.free(buf);
+    }
+    frame.ctrl.allocator.free(req_state.logs);
+    frame.ctrl.allocator.destroy(req_state);
+    frame.requester = null;
+}
+
+fn ensureRequesterState(frame: *Frame) ?*RequesterState {
+    if (frame.requester) |existing| return existing;
+    const logic = frame.logic orelse return null;
+    if (logic.logs.len == 0 or logic.logs.len > catch_up_max_hosts) return null;
+    const req_state = frame.ctrl.allocator.create(RequesterState) catch return null;
+    const logs = frame.ctrl.allocator.alloc(RequesterLog, logic.logs.len) catch {
+        frame.ctrl.allocator.destroy(req_state);
+        return null;
+    };
+    for (logs) |*log| log.* = .{};
+    req_state.* = .{ .logs = logs };
+    frame.requester = req_state;
+    return req_state;
+}
+
+fn requesterLogFor(frame: *Frame, log_host: u8, create: bool) ?*RequesterLog {
+    if (frame.logic) |logic| {
+        if (log_host >= logic.logs.len) return null;
+    } else return null;
+    const maybe_state = if (create) ensureRequesterState(frame) else frame.requester;
+    const req_state = maybe_state orelse return null;
+    if (log_host >= req_state.logs.len) return null;
+    return &req_state.logs[log_host];
+}
+
+fn catchUpTimeoutNs(frame: *Frame) u64 {
+    const cluster = frame.ctrl.cfg.cluster orelse return cluster_transport.RETRY_MAX;
+    return @intCast(@max(cluster.handshake_timeout.value(), 0));
+}
+
+/// Queues one log for catch-up without starting a request. The wheel tick or
+/// a link-up trigger sends it once an eligible source is available.
+pub fn queueCatchUpLog(frame: *Frame, log_host: u8) void {
+    const log = requesterLogFor(frame, log_host, true) orelse return;
+    if (log.session.active) {
+        log.wanted = true;
+        return;
+    }
+    log.wanted = true;
+    log.next_attempt_ns = 0;
+    log.round_exhausted = false;
+    log.tried = catchUpBitsEmpty();
+    log.out_of_date = catchUpBitsEmpty();
+    log.all_out_of_date = false;
+}
+
+/// Every peer link entering `.up` queues requests for all replicated logs.
+/// The request frames are submitted from the wheel tick (or the next explicit
+/// requester pass), so the link-up completion itself stays stream-clean.
+pub fn catchUpOnLinkUp(frame: *Frame, peer: u8) void {
+    _ = peer;
+    const logic = frame.logic orelse return;
+    const req_state = ensureRequesterState(frame) orelse return;
+    for (req_state.logs, 0..) |*log, idx| {
+        if (idx >= logic.logs.len) break;
+        log.wanted = true;
+        if (!log.session.active) {
+            log.next_attempt_ns = 0;
+            log.backoff_ns = cluster_transport.RETRY_MIN;
+            log.round_exhausted = false;
+            log.tried = catchUpBitsEmpty();
+            log.out_of_date = catchUpBitsEmpty();
+            log.all_out_of_date = false;
+            clearFailureDedup(log);
+        }
+    }
+}
+
+/// Post-recovery trigger: a log whose applied frontier is behind its
+/// recovered/observed frontier is queued for catch-up.
+pub fn queueCatchUpAfterRecovery(frame: *Frame) void {
+    const logic = frame.logic orelse return;
+    for (logic.logs, 0..) |*log, idx| {
+        const frontier = @max(log.known_high, if (log.status.tail > 0) log.status.tail - 1 else 0);
+        if (log.applied_head < frontier) queueCatchUpLog(frame, @intCast(idx));
+    }
+}
+
+fn catchUpRequesterEligible(frame: *Frame, host: u8) bool {
+    const entry = linkEntry(frame, host) orelse return false;
+    return catchUpPeerEligible(frame, entry);
+}
+
+fn anyRequesterCandidate(frame: *Frame) bool {
+    const logic = frame.logic orelse return false;
+    const own = ownHost(frame);
+    var host: usize = 0;
+    while (host < logic.logs.len) : (host += 1) {
+        const h: u8 = @intCast(host);
+        if (h == own) continue;
+        if (catchUpRequesterEligible(frame, h)) return true;
+    }
+    return false;
+}
+
+/// The next eligible source peer in selection order: the log author first
+/// when eligible, then every other eligible host in ascending host_id order,
+/// excluding self and already-tried candidates.
+fn nextRequesterCandidate(frame: *Frame, log_host: u8, tried: *const CatchUpBits) ?u8 {
+    const logic = frame.logic orelse return null;
+    const own = ownHost(frame);
+    const author = log_host;
+    if (author != own and author < logic.logs.len and
+        !catchUpBit(tried, author) and catchUpRequesterEligible(frame, author))
+    {
+        return author;
+    }
+    var host: usize = 0;
+    while (host < logic.logs.len) : (host += 1) {
+        const h: u8 = @intCast(host);
+        if (h == own or h == author) continue;
+        if (catchUpBit(tried, h)) continue;
+        if (catchUpRequesterEligible(frame, h)) return h;
+    }
+    return null;
+}
+
+fn allReachableOutOfDate(frame: *Frame, rq: *const RequesterLog) bool {
+    const logic = frame.logic orelse return false;
+    const own = ownHost(frame);
+    var any = false;
+    var host: usize = 0;
+    while (host < logic.logs.len) : (host += 1) {
+        const h: u8 = @intCast(host);
+        if (h == own) continue;
+        if (!catchUpRequesterEligible(frame, h)) continue;
+        any = true;
+        if (!catchUpBit(&rq.out_of_date, h)) return false;
+    }
+    return any;
+}
+
+/// The structured failure outcome name. Source isolation is a lost source
+/// from the requester lifecycle contract's perspective.
+fn catchUpFailureOutcomeName(outcome: CatchUpOutcome) []const u8 {
+    return switch (outcome) {
+        .out_of_date => "out_of_date",
+        .delivery_failure, .failed_chunk, .none => "delivery_failure",
+        .timeout => "timeout",
+        .link_lost, .isolation => "link_lost",
+        .protocol_error => "protocol_error",
+        .no_candidate => "no_candidate",
+        .unrepairable => "unrepairable",
+    };
+}
+
+fn optionalByteEql(a: ?u8, b: ?u8) bool {
+    if (a == null or b == null) return a == null and b == null;
+    return a.? == b.?;
+}
+
+fn clearFailureDedup(rq: *RequesterLog) void {
+    rq.failure_emitted = false;
+    rq.failure_emitted_source = null;
+    rq.failure_emitted_outcome = .none;
+    rq.failure_emitted_cursor = 0;
+}
+
+fn emitCatchUpStarted(frame: *Frame, log_host: u8, rq: *const RequesterLog, peer: u8) void {
+    if (frame.logic) |logic| {
+        if (logic.lifecycle) |emitter| {
+            emitter.catchUpStarted(log_host, peer, rq.from_state_id, rq.to_state_id);
+        }
+    }
+}
+
+fn emitCatchUpProgress(frame: *Frame, log_host: u8, rq: *const RequesterLog, peer: u8) void {
+    if (frame.logic) |logic| {
+        if (logic.lifecycle) |emitter| {
+            emitter.catchUpProgress(
+                log_host,
+                peer,
+                rq.records,
+                rq.bytes,
+                rq.from_state_id,
+                rq.to_state_id,
+            );
+        }
+    }
+}
+
+fn emitCatchUpCompleted(frame: *Frame, log_host: u8, rq: *const RequesterLog, outcome: []const u8) void {
+    if (frame.logic) |logic| {
+        if (logic.lifecycle) |emitter| {
+            emitter.catchUpCompleted(
+                log_host,
+                outcome,
+                rq.records,
+                rq.bytes,
+                rq.from_state_id,
+                rq.to_state_id,
+            );
+        }
+    }
+}
+
+fn emitCatchUpFailure(
+    frame: *Frame,
+    log_host: u8,
+    rq: *RequesterLog,
+    outcome: CatchUpOutcome,
+    peer: ?u8,
+    reason: []const u8,
+) void {
+    const cursor = appliedSliceOf(frame, log_host);
+    const outcome_name = catchUpFailureOutcomeName(outcome);
+    if (rq.failure_emitted and
+        rq.failure_emitted_cursor == cursor and
+        optionalByteEql(rq.failure_emitted_source, peer) and
+        std.mem.eql(u8, catchUpFailureOutcomeName(rq.failure_emitted_outcome), outcome_name))
+    {
+        return;
+    }
+    rq.failure_emitted = true;
+    rq.failure_emitted_source = peer;
+    rq.failure_emitted_outcome = outcome;
+    rq.failure_emitted_cursor = cursor;
+    rq.failure_events += 1;
+
+    const text = if (reason.len != 0) reason else outcome_name;
+    if (frame.logic) |logic| {
+        if (logic.lifecycle) |emitter| {
+            emitter.catchUpFailed(log_host, peer, outcome_name, text);
+        }
+    }
+}
+
+fn emitCatchUpOutOfDateFailure(frame: *Frame, log_host: u8, rq: *RequesterLog) void {
+    var reason_buf: [96]u8 = undefined;
+    const reason = std.fmt.bufPrint(
+        &reason_buf,
+        "all reachable peers out_of_date state_id={d}",
+        .{rq.last_out_of_date_state_id},
+    ) catch "out_of_date";
+    emitCatchUpFailure(frame, log_host, rq, .out_of_date, null, reason);
+}
+
+fn emitCatchUpUnrepairableFailure(
+    frame: *Frame,
+    log_host: u8,
+    rq: *RequesterLog,
+    outcome: CatchUpOutcome,
+) void {
+    const unrepairable = outcome == .unrepairable;
+    emitCatchUpFailure(
+        frame,
+        log_host,
+        rq,
+        outcome,
+        null,
+        if (unrepairable) "known gap unrepairable: all peers silent or isolated" else "no eligible peer",
+    );
+}
+
+fn resetRequesterRound(rq: *RequesterLog) void {
+    rq.tried = catchUpBitsEmpty();
+    rq.out_of_date = catchUpBitsEmpty();
+    rq.round_exhausted = false;
+    rq.all_out_of_date = false;
+}
+
+fn catchUpGapRemains(frame: *Frame, log_host: u8) bool {
+    const logic = frame.logic orelse return false;
+    if (log_host >= logic.logs.len) return false;
+    const log = &logic.logs[log_host];
+    const frontier = @max(log.known_high, if (log.status.tail > 0) log.status.tail - 1 else 0);
+    return log.applied_head < frontier;
+}
+
+fn completeRequester(frame: *Frame, log_host: u8, rq: *RequesterLog, now_ns: u64) void {
+    if (catchUpGapRemains(frame, log_host)) {
+        // The response stream ended but a seen position is still unapplied:
+        // do not claim convergence yet; retry from the applied frontier on a
+        // later wheel pass.
+        rq.session = .{};
+        rq.wanted = true;
+        rq.completed = false;
+        rq.round_started = false;
+        rq.round_exhausted = false;
+        rq.tried = catchUpBitsEmpty();
+        rq.out_of_date = catchUpBitsEmpty();
+        rq.all_out_of_date = false;
+        rq.next_attempt_ns = now_ns +% rq.backoff_ns;
+        rq.backoff_ns = nextBackoff(rq.backoff_ns);
+        rq.strict_after_reset = false;
+        return;
+    }
+    const outcome = if (rq.records == 0 and rq.bytes == 0) "already_caught_up" else "caught_up";
+    emitCatchUpCompleted(frame, log_host, rq, outcome);
+    rq.session = .{};
+    rq.wanted = false;
+    rq.completed = true;
+    rq.round_started = false;
+    rq.round_exhausted = false;
+    rq.tried = catchUpBitsEmpty();
+    rq.out_of_date = catchUpBitsEmpty();
+    rq.backoff_ns = cluster_transport.RETRY_MIN;
+    rq.next_attempt_ns = 0;
+    rq.all_out_of_date = false;
+    clearFailureDedup(rq);
+    rq.failure_emitted_cursor = rq.to_state_id;
+    rq.strict_after_reset = false;
+}
+
+/// Clears one log host's responder sessions on every link without touching
+/// other log hosts multiplexed over the same link.
+fn clearResponderLinkState(entry: *cluster_transport.LinkEntry) void {
+    if (entry.runtime_state != null) entry.clearRuntimeState();
+}
+
+fn clearResponderLogSessions(frame: *Frame, log_host: u8) void {
+    const table = linkTable(frame) orelse return;
+    for (table.entries) |maybe| {
+        const entry = maybe orelse continue;
+        if (responderSessions(frame, entry, false)) |sessions| {
+            if (log_host < sessions.len) sessions[log_host] = .{};
+        }
+    }
+}
+
+/// Cancels one requester session and discards its reassembly buffer after a
+/// log epoch reset. A re-issued request starts from the restored applied
+/// frontier and rejects stale pre-reset slices.
+fn resetRequesterLogRuntime(frame: *Frame, log_host: u8, rq: *RequesterLog) void {
+    const was_active = rq.session.active or
+        rq.session.buffer_len != 0 or
+        rq.session.parser.last_slice != null;
+    rq.session = .{};
+    rq.round_started = false;
+    rq.round_exhausted = false;
+    rq.tried = catchUpBitsEmpty();
+    rq.out_of_date = catchUpBitsEmpty();
+    rq.all_out_of_date = false;
+    rq.next_attempt_ns = 0;
+    rq.backoff_ns = cluster_transport.RETRY_MIN;
+    rq.strict_after_reset = true;
+    if (rq.wanted or was_active) {
+        rq.wanted = true;
+        rq.completed = false;
+    }
+    clearFailureDedup(rq);
+    rq.failure_emitted_cursor = appliedSliceOf(frame, log_host);
+}
+
+/// Reconciles catch-up runtime state with driver log epoch resets. Runs
+/// before accepting catch-up frames, on wheel passes, after apply/finish and
+/// at startup, so `resetLogForEpoch` cancels requester and responder sessions
+/// for the reset log without persisting anything.
+fn syncCatchUpLogResets(frame: *Frame) void {
+    const logic = frame.logic orelse return;
+    var idx: usize = 0;
+    while (idx < logic.logs.len and idx < frame.catch_up_reset_gen.len) : (idx += 1) {
+        const gen = logic.logResetGeneration(@intCast(idx));
+        if (frame.catch_up_reset_gen[idx] == gen) continue;
+        frame.catch_up_reset_gen[idx] = gen;
+        if (frame.requester) |req_state| {
+            if (idx < req_state.logs.len) {
+                resetRequesterLogRuntime(frame, @intCast(idx), &req_state.logs[idx]);
+            }
+        }
+        clearResponderLogSessions(frame, @intCast(idx));
+    }
+}
+
+/// Process-restart reset: cancels every catch-up requester and responder
+/// session while keeping the lazily allocated requester table/buffers.
+fn resetAllCatchUpRuntime(frame: *Frame) void {
+    if (frame.requester) |req_state| {
+        for (req_state.logs) |*rq| {
+            const buf = rq.buffer;
+            rq.* = .{};
+            rq.buffer = buf;
+        }
+    }
+    const table = linkTable(frame) orelse return;
+    for (table.entries) |maybe| {
+        const entry = maybe orelse continue;
+        if (entry.runtime_state != null) entry.clearRuntimeState();
+    }
+}
+
+/// Cancels active requests whose source is `peer` and clears responder
+/// sessions on that link when it is no longer eligible (dead, silent, or
+/// isolated). The requester rotates immediately when another eligible peer
+/// exists.
+fn catchUpCancelPeer(
+    frame: *Frame,
+    peer: u8,
+    outcome: CatchUpOutcome,
+    diag: []const u8,
+    now_ns: u64,
+) void {
+    const logic = frame.logic orelse return;
+    if (frame.requester) |req_state| {
+        var idx: usize = 0;
+        while (idx < req_state.logs.len and idx < logic.logs.len) : (idx += 1) {
+            const rq = &req_state.logs[idx];
+            if (!rq.session.active or rq.session.peer != peer) continue;
+            failRequester(frame, @intCast(idx), rq, outcome, diag, now_ns);
+        }
+    }
+    if (linkEntry(frame, peer)) |entry| {
+        if (!catchUpPeerEligible(frame, entry) and entry.runtime_state != null) {
+            entry.clearRuntimeState();
+        }
+    }
+}
+
+/// Rechecks every active source link (up, non-silent, not isolated) and clears
+/// responder sessions on links whose host became isolated. Called after
+/// apply/finish so an applied isolation cancels its catch-up session at once.
+fn catchUpCancelIneligibleSources(frame: *Frame, now_ns: u64) void {
+    const logic = frame.logic orelse return;
+    if (frame.requester) |req_state| {
+        var idx: usize = 0;
+        while (idx < req_state.logs.len and idx < logic.logs.len) : (idx += 1) {
+            const rq = &req_state.logs[idx];
+            if (!rq.session.active) continue;
+            const peer = rq.session.peer;
+            if (catchUpRequesterEligible(frame, peer)) continue;
+            const outcome: CatchUpOutcome = if (catchUpHostIsolated(frame, peer)) .isolation else .link_lost;
+            failRequester(frame, @intCast(idx), rq, outcome, "source link unavailable", now_ns);
+        }
+    }
+    const table = linkTable(frame) orelse return;
+    for (table.entries) |maybe| {
+        const entry = maybe orelse continue;
+        if (entry.host_idx == ownHost(frame)) continue;
+        if (catchUpHostIsolated(frame, entry.host_idx) and entry.runtime_state != null) {
+            entry.clearRuntimeState();
+        }
+    }
+}
+
+/// Drops a stale in-flight chunk whose slices do not match the current log.
+/// No state is mutated and the next tick re-issues from the restored applied
+/// frontier.
+fn discardStaleRequesterChunk(rq: *RequesterLog) void {
+    rq.session = .{};
+    rq.wanted = true;
+    rq.completed = false;
+    rq.strict_after_reset = true;
+    rq.round_started = false;
+    rq.round_exhausted = false;
+    rq.tried = catchUpBitsEmpty();
+    rq.out_of_date = catchUpBitsEmpty();
+    rq.all_out_of_date = false;
+    rq.next_attempt_ns = 0;
+    rq.backoff_ns = cluster_transport.RETRY_MIN;
+}
+
+fn failRequester(
+    frame: *Frame,
+    log_host: u8,
+    rq: *RequesterLog,
+    outcome: CatchUpOutcome,
+    diag: []const u8,
+    now_ns: u64,
+) void {
+    const source = if (rq.session.active) rq.session.peer else null;
+    if (source) |peer| {
+        catchUpBitSet(&rq.tried, peer);
+        if (outcome == .out_of_date) catchUpBitSet(&rq.out_of_date, peer);
+    }
+    rq.last_failure = outcome;
+    if (diag.len != 0) rq.setDiag(diag);
+    if (outcome != .out_of_date) {
+        rq.all_out_of_date = false;
+    }
+    // Cancel the active request. The applied frontier is re-read on the next
+    // start, so any records applied before the failure are not re-fetched.
+    rq.session = .{};
+    rq.wanted = true;
+    rq.completed = false;
+
+    if (outcome == .out_of_date) {
+        if (allReachableOutOfDate(frame, rq)) {
+            rq.all_out_of_date = true;
+            emitCatchUpOutOfDateFailure(frame, log_host, rq);
+        }
+    } else {
+        const reason = if (diag.len != 0) diag else catchUpFailureOutcomeName(outcome);
+        emitCatchUpFailure(frame, log_host, rq, outcome, source, reason);
+    }
+    advanceRequester(frame, log_host, rq, now_ns);
+}
+
+fn startRequesterSession(
+    frame: *Frame,
+    log_host: u8,
+    rq: *RequesterLog,
+    peer: u8,
+    now_ns: u64,
+) void {
+    if (rq.buffer == null) {
+        rq.buffer = frame.ctrl.allocator.alloc(u8, requester_buffer_cap) catch |err| {
+            frame.logger.logger.err("catch-up reassembly buffer allocation failed", .{
+                .ring_idx = frame.ring_idx,
+                .log_host_id = log_host,
+                .err = @errorName(err),
+            });
+            return;
+        };
+    }
+    const applied = appliedSliceOf(frame, log_host);
+    if (rq.last_peer) |previous_peer| {
+        if (previous_peer != peer and rq.failure_emitted and rq.failure_emitted_source != null) {
+            clearFailureDedup(rq);
+        }
+    }
+    rq.from_state_id = applied;
+    rq.to_state_id = applied;
+    rq.records = 0;
+    rq.bytes = 0;
+    rq.last_peer = peer;
+    rq.completed = false;
+    rq.next_attempt_ns = 0;
+    rq.session = .{
+        .active = true,
+        .peer = peer,
+        .seq_id = 0,
+        .request_send_pending = true,
+        .deadline_ns = now_ns +% catchUpTimeoutNs(frame),
+    };
+    emitCatchUpStarted(frame, log_host, rq, peer);
+    trySendRequesterRequest(frame, log_host, rq, now_ns);
+}
+
+fn sendRequesterFrameError(
+    frame: *Frame,
+    log_host: u8,
+    rq: *RequesterLog,
+    op_name: []const u8,
+    err: anyerror,
+    now_ns: u64,
+) void {
+    if (consensus_driver.isTransientWalError(err) or err == error.Backpressure) return;
+    frame.logger.logger.warn("catch-up frame could not be sent", .{
+        .ring_idx = frame.ring_idx,
+        .log_host_id = log_host,
+        .op = op_name,
+        .err = @errorName(err),
+    });
+    failRequester(frame, log_host, rq, .delivery_failure, @errorName(err), now_ns);
+}
+
+fn trySendRequesterRequest(
+    frame: *Frame,
+    log_host: u8,
+    rq: *RequesterLog,
+    now_ns: u64,
+) void {
+    const session = &rq.session;
+    if (!session.active) return;
+    const entry = linkEntry(frame, session.peer) orelse {
+        failRequester(frame, log_host, rq, .link_lost, "source link missing", now_ns);
+        return;
+    };
+    if (!catchUpPeerEligible(frame, entry)) {
+        const outcome: CatchUpOutcome = if (catchUpHostIsolated(frame, session.peer)) .isolation else .link_lost;
+        clearResponderLinkState(entry);
+        failRequester(frame, log_host, rq, outcome, "source link ineligible", now_ns);
+        return;
+    }
+    var payload: [32]u8 = undefined;
+    const len = cluster_transport.encodeDeliverLog(&payload, .{
+        .host_id = log_host,
+        .after_state_id = rq.from_state_id,
+    }) catch |err| {
+        failRequester(frame, log_host, rq, .protocol_error, @errorName(err), now_ns);
+        return;
+    };
+    sendFrame(frame, entry, cluster_transport.OP_DELIVER_LOG, payload[0..len], null) catch |err| {
+        if (err == error.Backpressure or err == error.RingFull or err == error.NoFreeSlots) return;
+        sendRequesterFrameError(frame, log_host, rq, "request", err, now_ns);
+        return;
+    };
+    session.request_send_pending = false;
+    session.awaiting_response = true;
+    session.deadline_ns = now_ns +% catchUpTimeoutNs(frame);
+}
+
+fn trySendRequesterCommit(
+    frame: *Frame,
+    log_host: u8,
+    rq: *RequesterLog,
+    now_ns: u64,
+) void {
+    const session = &rq.session;
+    if (!session.active or !session.commit_pending) return;
+    const entry = linkEntry(frame, session.peer) orelse {
+        failRequester(frame, log_host, rq, .link_lost, "source link missing", now_ns);
+        return;
+    };
+    if (!catchUpPeerEligible(frame, entry)) {
+        const outcome: CatchUpOutcome = if (catchUpHostIsolated(frame, session.peer)) .isolation else .link_lost;
+        clearResponderLinkState(entry);
+        failRequester(frame, log_host, rq, outcome, "source link ineligible", now_ns);
+        return;
+    }
+    var payload: [16]u8 = undefined;
+    const len = cluster_transport.encodeDeliverLogCommit(&payload, .{
+        .host_id = log_host,
+        .seq_id = session.commit_seq,
+    }) catch |err| {
+        failRequester(frame, log_host, rq, .protocol_error, @errorName(err), now_ns);
+        return;
+    };
+    sendFrame(frame, entry, cluster_transport.OP_DELIVER_LOG_COMMIT, payload[0..len], null) catch |err| {
+        if (err == error.Backpressure or err == error.RingFull or err == error.NoFreeSlots) return;
+        sendRequesterFrameError(frame, log_host, rq, "commit", err, now_ns);
+        return;
+    };
+    session.commit_pending = false;
+    session.blocked_local = false;
+    emitCatchUpProgress(frame, log_host, rq, session.peer);
+    clearFailureDedup(rq);
+    if (session.commit_final) {
+        completeRequester(frame, log_host, rq, now_ns);
+        return;
+    }
+    session.seq_id = session.commit_seq +% 1;
+    session.awaiting_response = true;
+    session.deadline_ns = now_ns +% catchUpTimeoutNs(frame);
+}
+
+fn advanceRequester(frame: *Frame, log_host: u8, rq: *RequesterLog, now_ns: u64) void {
+    const logic = frame.logic orelse return;
+    if (rq.session.active) return;
+    if (!rq.wanted) return;
+    if (now_ns < rq.next_attempt_ns) return;
+
+    const applied = appliedSliceOf(frame, log_host);
+    if (!rq.round_started or rq.round_cursor != applied) {
+        rq.round_started = true;
+        rq.round_cursor = applied;
+        resetRequesterRound(rq);
+        if (rq.failure_emitted_cursor != applied) {
+            clearFailureDedup(rq);
+        }
+    }
+    if (rq.round_exhausted) resetRequesterRound(rq);
+
+    const peer = nextRequesterCandidate(frame, log_host, &rq.tried) orelse {
+        if (anyRequesterCandidate(frame)) {
+            // Every currently eligible candidate has been tried in this
+            // rotation round: wait on the bounded wheel backoff before
+            // starting a new round.
+            rq.round_exhausted = true;
+            rq.next_attempt_ns = now_ns +% rq.backoff_ns;
+            rq.backoff_ns = nextBackoff(rq.backoff_ns);
+        } else {
+            // No eligible source at all: a known gap is unrepairable until a
+            // peer returns. Keep the hold-off and record one deduplicated
+            // failure while bounded wheel retries continue.
+            const log = &logic.logs[log_host];
+            const outcome: CatchUpOutcome = if (log.known_high > log.applied_head)
+                .unrepairable
+            else
+                .no_candidate;
+            if (rq.last_failure != .out_of_date and
+                rq.last_failure != .isolation and
+                rq.last_failure != .link_lost)
+            {
+                rq.last_failure = outcome;
+            }
+            emitCatchUpUnrepairableFailure(frame, log_host, rq, outcome);
+            rq.next_attempt_ns = now_ns +% rq.backoff_ns;
+            rq.backoff_ns = nextBackoff(rq.backoff_ns);
+        }
+        return;
+    };
+    startRequesterSession(frame, log_host, rq, peer, now_ns);
+}
+
+fn processRequesterBuffer(
+    frame: *Frame,
+    log_host: u8,
+    rq: *RequesterLog,
+    now_ns: u64,
+) DispatchResult {
+    const logic = frame.logic orelse return .consumed;
+    const session = &rq.session;
+    const buf = rq.buffer orelse {
+        failRequester(frame, log_host, rq, .protocol_error, "missing_reassembly_buffer", now_ns);
+        return .consumed;
+    };
+
+    // Validate every complete or partial header in the buffer before any
+    // record is installed. A malformed length, unknown/non-terminal status,
+    // oversized body, or out-of-order slice terminates the request without
+    // mutating state. After an epoch reset a stale chunk whose slices do not
+    // match the restored applied frontier is discarded and re-issued.
+    var probe = session.parser;
+    var scan: usize = 0;
+    while (scan < session.buffer_len) {
+        const header = cluster_transport.decodeLogStreamHeader(buf[scan..session.buffer_len]) catch |err| switch (err) {
+            error.TruncatedStream => break,
+            else => {
+                failRequester(frame, log_host, rq, .protocol_error, @errorName(err), now_ns);
+                return .consumed;
+            },
+        };
+        if (rq.strict_after_reset and header.slice <= rq.from_state_id) {
+            discardStaleRequesterChunk(rq);
+            return .consumed;
+        }
+        probe.checkSlice(header.slice) catch |err| {
+            failRequester(frame, log_host, rq, .protocol_error, @errorName(err), now_ns);
+            return .consumed;
+        };
+        probe.last_slice = header.slice;
+        const total = header.header_len + header.body_len;
+        if (session.buffer_len - scan < total) break;
+        scan += total;
+    }
+    // A final chunk ending in an incomplete header or body is a malformed
+    // stream even when every earlier record was valid: reject before installing
+    // any record so the request fails without mutating state.
+    if (session.chunk_final and scan != session.buffer_len) {
+        failRequester(frame, log_host, rq, .protocol_error, "TruncatedStream", now_ns);
+        return .consumed;
+    }
+
+    while (session.buffer_len > 0) {
+        const header = cluster_transport.decodeLogStreamHeader(buf[0..session.buffer_len]) catch |err| switch (err) {
+            error.TruncatedStream => break,
+            else => {
+                failRequester(frame, log_host, rq, .protocol_error, @errorName(err), now_ns);
+                return .consumed;
+            },
+        };
+        const total = header.header_len + header.body_len;
+        if (session.buffer_len < total) break;
+        session.parser.checkSlice(header.slice) catch |err| {
+            failRequester(frame, log_host, rq, .protocol_error, @errorName(err), now_ns);
+            return .consumed;
+        };
+
+        const body = buf[header.header_len..total];
+        const gen_before = logic.logResetGeneration(log_host);
+        const installed = logic.installCatchUpRecord(
+            log_host,
+            header.slice,
+            @backingInt(header.status),
+            body,
+        ) catch |err| {
+            if (consensus_driver.isTransientWalError(err) or err == error.Backpressured) {
+                // Placement is backpressured: keep the record bytes at the
+                // front of the reassembly buffer and do not commit.
+                session.blocked_local = true;
+                session.deadline_ns = now_ns +% catchUpTimeoutNs(frame);
+                return .consumed;
+            }
+            if (logic.walFatal() != null) {
+                syncWalFault(frame);
+                return .death;
+            }
+            failRequester(frame, log_host, rq, .protocol_error, @errorName(err), now_ns);
+            return .consumed;
+        };
+
+        // A duplicate record on the local author's own log needs no new
+        // carrier: the record is already present and merely became applied,
+        // while building a carrier here could emit a carrier for that carrier
+        // forever when a replica catches its own log up from a mirror.
+        if (!(installed.outcome == .duplicate and log_host == ownHost(frame))) {
+            finishBatch(frame, log_host);
+        }
+        if (logic.walFatal() != null) {
+            syncWalFault(frame);
+            return .death;
+        }
+        // An applied capture_finish can reset this log's epoch mid-chunk:
+        // discard the remaining pre-reset bytes and re-issue from the
+        // restored applied frontier instead of installing stale slices.
+        if (logic.logResetGeneration(log_host) != gen_before or !rq.session.active) {
+            syncCatchUpLogResets(frame);
+            return .consumed;
+        }
+
+        session.parser.last_slice = header.slice;
+        const remaining = session.buffer_len - total;
+        if (remaining > 0) std.mem.copyForwards(u8, buf[0..remaining], buf[total..session.buffer_len]);
+        session.buffer_len = remaining;
+        rq.records += 1;
+        rq.bytes += total;
+        if (header.slice > rq.to_state_id) rq.to_state_id = header.slice;
+        rq.backoff_ns = cluster_transport.RETRY_MIN;
+
+        const applied_now = appliedSliceOf(frame, log_host);
+        if (applied_now != rq.round_cursor) {
+            rq.round_cursor = applied_now;
+            resetRequesterRound(rq);
+            if (rq.failure_emitted_cursor != applied_now) {
+                clearFailureDedup(rq);
+            }
+        }
+    }
+
+    // The chunk's bytes have been copied and every completed record installed
+    // and applied (or the incomplete tail kept for the next chunk). Commit the
+    // sequence number so the responder advances its send cursor.
+    session.blocked_local = false;
+    session.commit_pending = true;
+    session.commit_seq = session.seq_id;
+    session.commit_final = session.chunk_final;
+    session.awaiting_response = false;
+    session.deadline_ns = now_ns +% catchUpTimeoutNs(frame);
+    trySendRequesterCommit(frame, log_host, rq, now_ns);
+    return .consumed;
+}
+
+fn receiveRequesterChunk(
+    frame: *Frame,
+    log_host: u8,
+    rq: *RequesterLog,
+    seq_id: u32,
+    data: []const u8,
+    final: bool,
+    now_ns: u64,
+) DispatchResult {
+    const session = &rq.session;
+    if (seq_id != session.seq_id or !session.awaiting_response) return .consumed;
+    const buf = rq.buffer orelse {
+        failRequester(frame, log_host, rq, .protocol_error, "missing_reassembly_buffer", now_ns);
+        return .consumed;
+    };
+    if (session.buffer_len + data.len > buf.len) {
+        failRequester(frame, log_host, rq, .protocol_error, "BodyTooLong", now_ns);
+        return .consumed;
+    }
+    @memcpy(buf[session.buffer_len..][0..data.len], data);
+    session.buffer_len += data.len;
+    session.chunk_final = final;
+    session.blocked_local = false;
+    return processRequesterBuffer(frame, log_host, rq, now_ns);
+}
+
+fn requesterResponseSeqMismatch(
+    frame: *Frame,
+    log_host: u8,
+    rq: *RequesterLog,
+    now_ns: u64,
+) void {
+    // A sequence mismatch resets the active request; the next tick re-issues
+    // from the last applied cursor (the responder replaces its session on the
+    // repeated request).
+    _ = frame;
+    _ = log_host;
+    _ = now_ns;
+    rq.session = .{};
+    rq.wanted = true;
+    rq.round_exhausted = false;
+    rq.next_attempt_ns = 0;
+}
+
+fn catchUpTickHost(
+    frame: *Frame,
+    log_host: u8,
+    rq: *RequesterLog,
+    now_ns: u64,
+) void {
+    if (rq.session.active) {
+        const peer = rq.session.peer;
+        if (!catchUpRequesterEligible(frame, peer)) {
+            const outcome: CatchUpOutcome = if (catchUpHostIsolated(frame, peer)) .isolation else .link_lost;
+            failRequester(frame, log_host, rq, outcome, "source link unavailable", now_ns);
+            return;
+        }
+        if (now_ns >= rq.session.deadline_ns) {
+            failRequester(frame, log_host, rq, .timeout, "chunk wait expired", now_ns);
+            return;
+        }
+        if (rq.session.request_send_pending) {
+            trySendRequesterRequest(frame, log_host, rq, now_ns);
+            return;
+        }
+        if (rq.session.commit_pending) {
+            trySendRequesterCommit(frame, log_host, rq, now_ns);
+            return;
+        }
+        if (rq.session.blocked_local) {
+            _ = processRequesterBuffer(frame, log_host, rq, now_ns);
+            return;
+        }
+        return;
+    }
+    advanceRequester(frame, log_host, rq, now_ns);
+}
+
+/// Drives requester retries, timeouts, peer rotation, and new requests with
+/// the caller's clock. The production wheel passes `zigring.monotonicNs()`.
+pub fn catchUpTickAt(frame: *Frame, now_ns: u64) void {
+    const logic = frame.logic orelse return;
+    syncCatchUpLogResets(frame);
+    catchUpCancelIneligibleSources(frame, now_ns);
+    const req_state = frame.requester orelse return;
+    var idx: usize = 0;
+    while (idx < req_state.logs.len and idx < logic.logs.len) : (idx += 1) {
+        catchUpTickHost(frame, @intCast(idx), &req_state.logs[idx], now_ns);
+    }
+}
+
+/// A decision referencing a slice absent from the local log queues that log.
+fn triggerDecisionAbsence(frame: *Frame, host: u8, decision_state_id: u128) void {
+    const logic = frame.logic orelse return;
+    if (host >= logic.logs.len) return;
+    const log = &logic.logs[host];
+    if (log.positionOfSlice(decision_state_id) != null) return;
+    if (state.sliceOf(decision_state_id) < log.status.head) return;
+    queueCatchUpLog(frame, host);
+}
+
+/// An envelope referencing any locally absent position/slice queues its log.
+fn triggerEnvelopeAbsence(
+    frame: *Frame,
+    host: u8,
+    envelope: cluster_transport.EnvelopeView,
+) void {
+    const logic = frame.logic orelse return;
+    if (host >= logic.logs.len) return;
+    const log = &logic.logs[host];
+    var i: usize = 0;
+    while (i < envelope.no_of_decisions) : (i += 1) {
+        const slice = envelope.start_state_idx + i;
+        const pos = log.positionOfSlice(slice) orelse {
+            if (state.sliceOf(slice) >= log.status.head) queueCatchUpLog(frame, host);
+            continue;
+        };
+        _ = pos;
+    }
+}
+
+/// `OP_DELIVER_LOG_RESPONSE` is the catch-up requester entry. Responses with
+/// no matching active request are consumed; a sequence mismatch resets the
+/// active request; valid chunks are reassembled and installed before the
+/// stop-and-wait commit is sent.
+fn onDeliverLogResponseFrame(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    bytes: []const u8,
+) DispatchResult {
+    const view = cluster_transport.decodeFrame(bytes) catch return .death;
+    syncCatchUpLogResets(frame);
+    const response = cluster_transport.decodeDeliverLogResponse(view.payload) catch |err| {
+        frame.logger.logger.warn("deliver log response malformed", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = entry.host_idx,
+            .err = @errorName(err),
+        });
+        return .consumed;
+    };
+
+    const logic = frame.logic orelse return .consumed;
+    const req_state = frame.requester orelse {
+        frame.logger.logger.warn("unsolicited deliver log response ignored", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = entry.host_idx,
+            .log_host_id = response.host_id,
+            .seq_id = response.seq_id,
+        });
+        return .consumed;
+    };
+    if (response.host_id >= req_state.logs.len or response.host_id >= logic.logs.len) {
+        frame.logger.logger.warn("unsolicited deliver log response ignored", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = entry.host_idx,
+            .log_host_id = response.host_id,
+            .seq_id = response.seq_id,
+        });
+        return .consumed;
+    }
+    const log_host = response.host_id;
+    const rq = &req_state.logs[log_host];
+    const now_ns = zigring.monotonicNs();
+
+    if (!rq.session.active) {
+        frame.logger.logger.warn("unsolicited deliver log response ignored", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = entry.host_idx,
+            .log_host_id = log_host,
+            .seq_id = response.seq_id,
+        });
+        return .consumed;
+    }
+    if (rq.session.peer != entry.host_idx) {
+        frame.logger.logger.warn("deliver log response from non-source peer ignored", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = entry.host_idx,
+            .log_host_id = log_host,
+            .seq_id = response.seq_id,
+        });
+        return .consumed;
+    }
+    // Recheck the source before accepting any response: a silent, dead, or
+    // isolated link cancels the request immediately and rotates.
+    if (!catchUpPeerEligible(frame, entry)) {
+        const outcome: CatchUpOutcome = if (catchUpHostIsolated(frame, entry.host_idx)) .isolation else .link_lost;
+        clearResponderLinkState(entry);
+        failRequester(frame, log_host, rq, outcome, "source link ineligible", now_ns);
+        return .consumed;
+    }
+    if (response.seq_id != rq.session.seq_id or !rq.session.awaiting_response) {
+        if (response.seq_id != rq.session.seq_id) {
+            requesterResponseSeqMismatch(frame, log_host, rq, now_ns);
+        } else {
+            frame.logger.logger.warn("stale deliver log response ignored", .{
+                .ring_idx = frame.ring_idx,
+                .host_idx = entry.host_idx,
+                .log_host_id = log_host,
+                .seq_id = response.seq_id,
+            });
+        }
+        return .consumed;
+    }
+
+    switch (response.data) {
+        .log_data => |arm| {
+            return receiveRequesterChunk(frame, log_host, rq, response.seq_id, arm.data, arm.final, now_ns);
+        },
+        .out_of_date => |arm| {
+            rq.last_out_of_date_state_id = arm.state_id;
+            failRequester(frame, log_host, rq, .out_of_date, "out_of_date", now_ns);
+            return .consumed;
+        },
+        .delivery_failure => |arm| {
+            failRequester(frame, log_host, rq, .delivery_failure, arm.diag, now_ns);
+            return .consumed;
+        },
+    }
+}
+
+/// `OP_DELIVER_LOG_COMMIT` is the responder stop-and-wait commit path. Only a
+/// commit matching the active session's outstanding `seq_id` advances the
+/// send cursor; stale, unknown, or ineligible-session commits are consumed and
+/// ignored without stalling the link.
+fn onDeliverLogCommitFrame(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    bytes: []const u8,
+) DispatchResult {
+    const view = cluster_transport.decodeFrame(bytes) catch return .death;
+    syncCatchUpLogResets(frame);
+    const commit = cluster_transport.decodeDeliverLogCommit(view.payload) catch |err| {
+        frame.logger.logger.warn("deliver log commit malformed", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = entry.host_idx,
+            .err = @errorName(err),
+        });
+        return .consumed;
+    };
+
+    const logic = frame.logic orelse return .consumed;
+    if (!catchUpPeerEligible(frame, entry)) {
+        clearResponderLinkState(entry);
+        frame.logger.logger.warn("deliver log commit ignored: peer not eligible", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = entry.host_idx,
+            .log_host_id = commit.host_id,
+            .seq_id = commit.seq_id,
+        });
+        return .consumed;
+    }
+    if (commit.host_id >= logic.logs.len) {
+        frame.logger.logger.warn("stale deliver log commit ignored", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = entry.host_idx,
+            .log_host_id = commit.host_id,
+            .seq_id = commit.seq_id,
+        });
+        return .consumed;
+    }
+    const sessions = responderSessions(frame, entry, false) orelse {
+        frame.logger.logger.warn("stale deliver log commit ignored", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = entry.host_idx,
+            .log_host_id = commit.host_id,
+            .seq_id = commit.seq_id,
+        });
+        return .consumed;
+    };
+    const session = &sessions[commit.host_id];
+
+    if (session.active and session.pending_diag != null) {
+        return flushResponderPendingDiag(frame, entry, commit.host_id, session);
+    }
+    if (!session.active or !session.awaiting_commit or commit.seq_id != session.seq_id) {
+        frame.logger.logger.warn("stale deliver log commit ignored", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = entry.host_idx,
+            .log_host_id = commit.host_id,
+            .seq_id = commit.seq_id,
+        });
+        return .consumed;
+    }
+
+    // Matching commit: only now does the send cursor advance past the chunk.
+    session.awaiting_commit = false;
+    if (session.pending_final) {
+        session.* = .{};
+        return .consumed;
+    }
+    session.cursor_pos = session.pending_end_pos;
+    session.cursor_offset = session.pending_end_offset;
+    session.pending_final = false;
+    session.seq_id +%= 1;
+    return sendNextResponderReply(frame, entry, commit.host_id, session, true);
+}
+
+/// Snapshot transfer is deferred. A valid request gets exactly one
+/// `delivery_failure` reply with `seq_id = 0`; backpressure retries only until
+/// that reply has been submitted. An unreadable request payload is consumed
+/// with a warning rather than left at the cursor.
+fn onDeliverSnapshotFrame(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    bytes: []const u8,
+) DispatchResult {
+    const view = cluster_transport.decodeFrame(bytes) catch return .death;
+    const request = cluster_transport.decodeDeliverSnapshot(view.payload) catch |err| {
+        frame.logger.logger.warn("snapshot request malformed", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = entry.host_idx,
+            .err = @errorName(err),
+        });
+        return .consumed;
+    };
+
+    var payload: ["snapshot_transfer_deferred".len + 16]u8 = undefined;
+    const len = cluster_transport.encodeDeliverSnapshotResponse(&payload, .{
+        .host_id = request.host_id,
+        .seq_id = 0,
+        .data = .{ .delivery_failure = .{ .diag = "snapshot_transfer_deferred" } },
+    }) catch |err| {
+        frame.logger.logger.warn("snapshot deferred reply could not be encoded", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = entry.host_idx,
+            .err = @errorName(err),
+        });
+        return .consumed;
+    };
+
+    sendFrame(
+        frame,
+        entry,
+        cluster_transport.OP_DELIVER_SNAPSHOT_RESPONSE,
+        payload[0..len],
+        null,
+    ) catch |err| switch (err) {
+        error.Backpressure, error.RingFull => return .retry,
+        else => {
+            frame.logger.logger.warn("snapshot deferred reply could not be sent", .{
+                .ring_idx = frame.ring_idx,
+                .host_idx = entry.host_idx,
+                .err = @errorName(err),
+            });
+            return .consumed;
+        },
+    };
+    return .consumed;
+}
+
+/// Unexpected snapshot responses and commits are consumed and ignored with a
+/// warning, never retried. Decoding is only for the diagnostic fields; a
+/// malformed payload does not keep the frame at the cursor either.
+fn onUnexpectedSnapshotFrame(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    bytes: []const u8,
+    op: u8,
+) DispatchResult {
+    const view = cluster_transport.decodeFrame(bytes) catch |err| {
+        frame.logger.logger.warn("unexpected snapshot frame ignored", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = entry.host_idx,
+            .op_code = op,
+            .err = @errorName(err),
+        });
+        return .consumed;
+    };
+
+    switch (op) {
+        cluster_transport.OP_DELIVER_SNAPSHOT_RESPONSE => {
+            if (cluster_transport.decodeDeliverSnapshotResponse(view.payload)) |response| {
+                frame.logger.logger.warn("unexpected snapshot response ignored", .{
+                    .ring_idx = frame.ring_idx,
+                    .host_idx = entry.host_idx,
+                    .log_host_id = response.host_id,
+                    .seq_id = response.seq_id,
+                });
+            } else |err| {
+                frame.logger.logger.warn("unexpected snapshot response ignored", .{
+                    .ring_idx = frame.ring_idx,
+                    .host_idx = entry.host_idx,
+                    .err = @errorName(err),
+                });
+            }
+        },
+        cluster_transport.OP_DELIVER_SNAPSHOT_COMMIT => {
+            if (cluster_transport.decodeDeliverSnapshotCommit(view.payload)) |commit| {
+                frame.logger.logger.warn("unexpected snapshot commit ignored", .{
+                    .ring_idx = frame.ring_idx,
+                    .host_idx = entry.host_idx,
+                    .log_host_id = commit.host_id,
+                    .seq_id = commit.seq_id,
+                });
+            } else |err| {
+                frame.logger.logger.warn("unexpected snapshot commit ignored", .{
+                    .ring_idx = frame.ring_idx,
+                    .host_idx = entry.host_idx,
+                    .err = @errorName(err),
+                });
+            }
+        },
+        else => unreachable,
+    }
+    return .consumed;
 }
 
 /// A consensus frame: a record a peer authored, or its vote on a record of
@@ -3774,10 +6122,37 @@ fn onDecisionFrame(
 
     const host = ownHost(frame);
     if (host >= logic.logs.len) return .death;
+    triggerDecisionAbsence(frame, host, decision.state_id);
+    logic.clearWalBackpressure();
 
-    logic.onDecision(host, entry.host_idx, decision);
+    logic.onDecisionStrict(host, entry.host_idx, decision) catch |err| {
+        return framePersistFailure(frame, host, err);
+    };
     finishBatch(frame, host);
+    if (logic.walBackpressured()) return .retry;
+    if (logic.walFatal() != null) {
+        syncWalFault(frame);
+        return .death;
+    }
     return .consumed;
+}
+
+/// A fatal consensus WAL refusal is propagated to the snapshot/WAL serving
+/// policy: the thread stops serving instead of silently losing durability.
+fn syncWalFault(frame: *Frame) void {
+    const logic = frame.logic orelse return;
+    const err = logic.walFatal() orelse return;
+    frame.snap.onConsensusFault(frame.host(), err);
+}
+
+/// A persistence refusal from a frame handler: transient backpressure keeps
+/// the frame at the delivery cursor so it is reprocessed later; a fatal
+/// refusal stops serving and kills the link.
+fn framePersistFailure(frame: *Frame, host: u8, err: consensus_driver.PersistError) DispatchResult {
+    _ = host;
+    if (consensus_driver.isTransientWalError(err)) return .retry;
+    syncWalFault(frame);
+    return .death;
 }
 
 /// One record a peer authored, placed on this thread's replica of the author's
@@ -3793,11 +6168,8 @@ fn onDecisionFrame(
 /// `.awaiting_capture` accepts and applies replicated peer `isolate`,
 /// `capture`, `capture_compensate` and `capture_finish` records here, and a
 /// peer `capture_finish` applied through `finishBatch` ends the wait to
-/// `.operational` and opens client readiness. Replicated delivery itself is
-/// supplied by `replica-catch-up` (`OP_DELIVER_LOG`), and durable consensus WAL
-/// persistence plus `IndexLogic.recover(tails)` startup wiring remain that
-/// named prerequisite; no catch-up or WAL persistence change is implemented
-/// here.
+/// `.operational` and opens client readiness. Replicated delivery comes from
+/// live replication or `OP_DELIVER_LOG` catch-up, which feeds this same path.
 fn onRecordFrame(
     frame: *Frame,
     entry: *cluster_transport.LinkEntry,
@@ -3807,6 +6179,7 @@ fn onRecordFrame(
     const host = entry.host_idx;
     if (host >= logic.logs.len) return .death;
     const log = &logic.logs[host];
+    logic.clearWalBackpressure();
 
     // Positions are the log's own counter: a duplicate is already placed and a
     // hole means a record was missed, which only catch-up can repair. Remember
@@ -3818,44 +6191,55 @@ fn onRecordFrame(
     // state id cannot be trusted as the low-bit position there. Exact slice
     // matching catches duplicates, and a record whose dependency matches the
     // current tail continues at the next position.
-    if (log.positionOfSlice(view.state_id) != null) return .consumed;
-    var pos = state.sliceOf(view.state_id);
-    var accepted_new_epoch = false;
-    if (pos != log.status.tail and log.status.tail > 1) {
-        if (log.ring.retainedAt(log.status.tail - 1)) |previous| {
-            const same_dependency = previous.slice == view.prev_state_id;
-            // The first self-authored chain record after the restarted host's
-            // epoch rose carries the new epoch's slice whose low bits count
-            // from one, while the mirrored log positions still run from the
-            // old epoch. Its dependency is the epoch-start slice; continue it
-            // at the mirrored log's next position until finalization resets
-            // the log.
-            const new_epoch_record = state.epochOf(view.state_id) > state.epochOf(previous.slice) and
-                state.sliceOf(view.prev_state_id) == 0;
-            if ((same_dependency or new_epoch_record) and view.state_id != previous.slice) {
-                pos = log.status.tail;
-                accepted_new_epoch = new_epoch_record and !same_dependency;
-            }
+    const placement = consensus_driver.locateRecordPlacement(
+        log,
+        view.state_id,
+        view.prev_state_id,
+    );
+    if (placement.kind == .duplicate) {
+        if (logic.logs.len > max_frontier) return .death;
+        var dup_frontier: [max_frontier]u128 = undefined;
+        var dup_reader = binary.Reader.init(view.payload);
+        const dup_decoded = consensus_driver.decodeLogBody(&dup_reader, dup_frontier[0..logic.logs.len]) catch return .consumed;
+        if (dup_decoded.envelope) |envelope| {
+            triggerEnvelopeAbsence(frame, host, .{
+                .start_state_idx = envelope.start_state_idx,
+                .no_of_decisions = envelope.no_of_decisions,
+                .decisions = envelope.decisions,
+            });
+            logic.onEnvelopeStrict(host, envelope) catch |err| {
+                return framePersistFailure(frame, host, err);
+            };
         }
+        finishBatch(frame, host);
+        if (logic.walBackpressured()) return .retry;
+        if (logic.walFatal() != null) {
+            syncWalFault(frame);
+            return .death;
+        }
+        return .consumed;
     }
-    if (pos < log.status.tail) return .consumed;
-    if (pos != log.status.tail) {
-        log.noteSeen(pos);
+    if (placement.kind == .stale) return .consumed;
+    if (placement.kind == .gap) {
+        log.noteSeen(placement.position);
+        queueCatchUpLog(frame, host);
         frame.logger.logger.warn("consensus record gap", .{
             .ring_idx = frame.ring_idx,
             .host_idx = host,
-            .position = pos,
+            .position = placement.position,
             .tail = log.status.tail,
         });
         return .consumed;
     }
+    const pos = placement.position;
+    const accepted_new_epoch = placement.new_epoch;
     if (!log.canAccept()) return .retry;
     if (logic.logs.len > max_frontier) return .death;
 
     // The slice the author says this record depends on is the missing-record
     // detector: a mismatch means this replica's copy of the log diverged from
     // the author's, which no later envelope can repair.
-    if (pos > 1 and !accepted_new_epoch) {
+    if (pos > 1 and !accepted_new_epoch and !placement.seed) {
         if (log.ring.retainedAt(pos - 1)) |previous| {
             if (previous.slice != view.prev_state_id) {
                 frame.logger.logger.warn("consensus record dependency mismatch", .{
@@ -3905,6 +6289,21 @@ fn onRecordFrame(
     }
     @memcpy(buffer[0..view.payload.len], view.payload);
 
+    // The record is durable before the status slot is pushed or any vote is
+    // sent. A refusal leaves the log and status ring untouched.
+    const record_status = logic.mirroredRecordStatus(decoded.op);
+    logic.persistRecord(
+        host,
+        view.state_id,
+        pos,
+        record_status,
+        view.payload,
+    ) catch |err| {
+        frame.ctrl.freeOpBuffer(logic.consensus, buffer);
+        return framePersistFailure(frame, host, err);
+    };
+
+    if (placement.seed) log.beginEpochAt(pos);
     const pushed = log.pushSlot(frame.inflight_tick);
     log.entry(pushed.pos).* = .{
         .slice = view.state_id,
@@ -3914,17 +6313,32 @@ fn onRecordFrame(
 
     // The verdict of this replica is its vote. `Nop` and `Base` are decided by
     // their type on every replica, so nobody votes on them and their slot never
-    // waits for an envelope.
-    switch (decoded.op) {
-        .nop, .base => {
-            pushed.slot.decide(.committed);
-            log.noteDecided(pushed.pos);
-        },
-        else => sendDecision(frame, entry, view.state_id, voteOnRecord(logic, host, pos, decoded.op)),
+    // waits for an envelope. Direct terminal records (including dev immediate
+    // commits) already carry their terminal status in the persisted record.
+    if (record_status == .committed) {
+        pushed.slot.decide(.committed);
+        pushed.slot.verdict_written = true;
+        log.noteDecided(pushed.pos);
+    } else {
+        sendDecision(frame, entry, view.state_id, voteOnRecord(logic, host, pos, decoded.op));
     }
 
-    if (decoded.envelope) |envelope| logic.onEnvelope(host, envelope);
+    if (decoded.envelope) |envelope| {
+        triggerEnvelopeAbsence(frame, host, .{
+            .start_state_idx = envelope.start_state_idx,
+            .no_of_decisions = envelope.no_of_decisions,
+            .decisions = envelope.decisions,
+        });
+        logic.onEnvelopeStrict(host, envelope) catch |err| {
+            return framePersistFailure(frame, host, err);
+        };
+    }
     finishBatch(frame, host);
+    if (logic.walBackpressured()) return .retry;
+    if (logic.walFatal() != null) {
+        syncWalFault(frame);
+        return .death;
+    }
     return .consumed;
 }
 
@@ -3990,6 +6404,10 @@ fn sendDecision(
 pub fn finishBatch(frame: *Frame, host: u8) void {
     const logic = frame.logic orelse return;
     if (host >= logic.logs.len) return;
+    if (logic.walFatal() != null) {
+        syncWalFault(frame);
+        return;
+    }
     const log = &logic.logs[host];
 
     // A replica of a foreign log only applies what the author's envelopes
@@ -4027,6 +6445,8 @@ pub fn finishBatch(frame: *Frame, host: u8) void {
         if (log.applied_head >= log.status.head) {
             log.cover(@intCast(log.applied_head - log.status.head + 1));
         }
+        syncCatchUpLogResets(frame);
+        catchUpCancelIneligibleSources(frame, zigring.monotonicNs());
         answerReady(frame);
         syncClientReadiness(frame);
         return;
@@ -4045,12 +6465,19 @@ pub fn finishBatch(frame: *Frame, host: u8) void {
     if (log.applied_head != before) frame.wheel_due = true;
     if (carrier) |plan| {
         const plans = [_]consensus_driver.Plan{plan};
-        commitPlans(frame, host, &plans);
+        commitPlansStrict(frame, host, &plans) catch |err| {
+            logic.cancelCarrier(plan.position);
+            if (plan.body.len != 0) frame.ctrl.freeOpBuffer(logic.consensus, plan.body);
+            if (!consensus_driver.isTransientWalError(err)) syncWalFault(frame);
+            return;
+        };
     }
     // A self-authored `capture_finish` keeps the old positions only until its
     // decision carrier above is published; the fresh epoch then resets the
     // log so the next record starts at position one again.
     logic.flushPendingEpochReset(host);
+    syncCatchUpLogResets(frame);
+    catchUpCancelIneligibleSources(frame, zigring.monotonicNs());
     // A decision that applied this thread's own record is what frees the
     // client's answer; `recordClientOp` answers the dev path itself.
     answerReady(frame);
@@ -4071,7 +6498,10 @@ fn ensureSuccessor(frame: *Frame, host: u8) void {
     if (!log.canAccept()) return;
 
     const plans = logic.onMutation(host, .nop) catch return;
-    commitPlans(frame, host, plans.slice());
+    commitPlansStrict(frame, host, plans.slice()) catch |err| {
+        logic.freePlans(plans.slice());
+        if (!consensus_driver.isTransientWalError(err)) syncWalFault(frame);
+    };
 }
 
 /// Writes every planned record of one log and hands it to the peer links.
@@ -4081,6 +6511,18 @@ fn ensureSuccessor(frame: *Frame, host: u8) void {
 /// fails or is refused loses its hope through `onLostTask`, so the position can
 /// still reach its quorum without it.
 pub fn commitPlans(frame: *Frame, host: u8, plans: []const consensus_driver.Plan) void {
+    commitPlansStrict(frame, host, plans) catch |err| {
+        if (!consensus_driver.isTransientWalError(err)) syncWalFault(frame);
+    };
+}
+
+/// `commitPlans` with the persistence refusal surfaced, so frame handlers can
+/// return `.retry` and callers can release refused plans.
+pub fn commitPlansStrict(
+    frame: *Frame,
+    host: u8,
+    plans: []const consensus_driver.Plan,
+) consensus_driver.PersistError!void {
     const logic = frame.logic orelse return;
 
     const links = linkTable(frame);
@@ -4093,8 +6535,9 @@ pub fn commitPlans(frame: *Frame, host: u8, plans: []const consensus_driver.Plan
         }
     }
 
-    logic.commitMutation(plans, placed, frame.inflight_tick);
+    try logic.commitMutationStrict(plans, placed, frame.inflight_tick);
     for (plans) |plan| publish(frame, host, plan, links);
+    syncWalFault(frame);
 }
 
 /// One record to every up peer link. The frame carries the record's slice, the
@@ -4210,6 +6653,7 @@ fn sendFrameWith(
     envelope: ?cluster_transport.CommitEnvelope,
     record: FrameRecord,
 ) !void {
+    defer frame.ring.ring.streamedSQ(&frame.ring.sqstream);
     const seq = entry.freeSendBuffer() orelse return error.Backpressure;
     const buf = entry.sendBuffer(seq);
 
@@ -4267,6 +6711,7 @@ fn settleFrameSend(
             if (record) |placed| {
                 if (frame.logic) |logic| logic.onLostTask(placed.host, placed.position, entry.host_idx);
             }
+            syncWalFault(frame);
             killLink(frame, entry, "frame send failed");
         },
         .sent => |sent| {
@@ -4276,6 +6721,7 @@ fn settleFrameSend(
                 if (record) |placed| {
                     if (frame.logic) |logic| logic.onLostTask(placed.host, placed.position, entry.host_idx);
                 }
+                syncWalFault(frame);
                 killLink(frame, entry, "frame send failed");
                 return;
             }
@@ -4409,11 +6855,13 @@ pub fn killLinkAt(
     cancelKeepalive(frame, entry);
     if (entry.candidate_state == .parked) {
         promoteCandidate(frame, entry, reason);
+        catchUpCancelPeer(frame, entry.host_idx, .link_lost, "source link died", now_ns);
         return;
     }
     closeEntryFd(frame, entry);
     entry.state = .none;
     entry.resetConnection();
+    catchUpCancelPeer(frame, entry.host_idx, .link_lost, "source link died", now_ns);
 
     // §3.6: a death arms the lower host's retry timer. The higher host never
     // dials, so it closes and waits for the lower host to come back.
@@ -4509,6 +6957,7 @@ fn armWheelTicker(frame: *Frame) void {
             .err = @errorName(err),
         });
     };
+    ring.ring.streamedSQ(&ring.sqstream);
 }
 
 /// Arms the in-flight expiry ticker: one timeout CQE every 500 µs on this
@@ -4524,6 +6973,7 @@ pub fn armInflightTicker(frame: *Frame) void {
             .err = @errorName(err),
         });
     };
+    ring.ring.streamedSQ(&ring.sqstream);
 }
 
 /// One period of the 500 ms ticker: the connection, link-silence and session
@@ -4538,6 +6988,7 @@ pub fn onWheelTick(frame: *Frame) void {
     tickSessionWheel(frame, now);
     compensationTick(frame);
     chainTick(frame);
+    catchUpTickAt(frame, now);
     settleOperationalStartup(frame, now);
 }
 
@@ -4554,6 +7005,15 @@ pub fn sweepLinkSilence(frame: *Frame, now_ns: u64) void {
         const entry = maybe orelse continue;
         if (entry.index_idx != frame.index_idx) continue;
         entry.silent = entry.isSilentAt(now_ns, window_ns);
+    }
+    // Mark every silent link first so cancellation rotates only to a peer
+    // that is still eligible in this sweep.
+    for (table.entries) |maybe| {
+        const entry = maybe orelse continue;
+        if (entry.index_idx != frame.index_idx) continue;
+        if (entry.silent) {
+            catchUpCancelPeer(frame, entry.host_idx, .link_lost, "source link silent", now_ns);
+        }
     }
     resumeSurvivorChains(frame, now_ns);
     survivorTick(frame, now_ns);
@@ -4635,6 +7095,8 @@ pub fn onInflightTick(frame: *Frame) void {
     const logic = frame.logic orelse return;
     frame.inflight_tick +%= 1;
     const rejected = logic.expireInflight(frame.inflight_tick);
+    syncWalFault(frame);
+    if (logic.walFatal() != null) return;
     if (rejected != 0) finishBatch(frame, ownHost(frame));
 }
 
@@ -4964,6 +7426,7 @@ pub fn driveFrame(frame: *Frame, deadline_ns: u64) void {
             popped = true;
             stepCQE(frame, cqe);
         }
+        pumpPairWriters(frame);
         drainClientConns(frame);
         const now = zigring.monotonicNs();
         if (popped) {
@@ -5317,6 +7780,7 @@ pub const ReplicaFixture = struct {
         self.frame = testFrame(&self.ctrl, 1, self.logger, &self.sets);
         self.frame.logs = self.consensus.logs;
         self.frame.logic = &self.logic;
+        self.logic.attachWalContext(&self.frame.snap, &self.ctrl.rings[1], &self.logger.logger, 1);
         try self.ctrl.initClientPool(self.frame.index_idx);
         self.frame.pool = self.ctrl.clientPool(self.frame.index_idx);
         self.ctrl.setClientAccepting(self.frame.index_idx, true);
@@ -5324,6 +7788,7 @@ pub const ReplicaFixture = struct {
     }
 
     pub fn deinit(self: *ReplicaFixture) void {
+        self.frame.deinitCatchUp();
         self.logic.deinitIsolation();
         self.ctrl.deinitConsensus(&self.consensus);
         for (&self.sets) |*st| self.ctrl.deinitIndexState(st);

@@ -12,6 +12,7 @@ const resources = @import("resources.zig");
 const res_handle = @import("resources_handle.zig");
 
 const file = @import("logging.zig");
+const consensus_driver = @import("consensus_driver.zig");
 
 /// Pulls every test in this file into the binary that compiles the file
 /// under test. The argument is that file's container, which is what makes
@@ -289,4 +290,146 @@ test "structured startup and self-isolate lifecycle records match the JSONL cont
         count += 1;
     }
     try std.testing.expectEqual(@as(usize, 3), count);
+}
+
+
+test "catch-up lifecycle structured records match the JSONL contract" {
+    var cfg: config.Config = .{ .wal = .{ .shmem = .{ .shm = "shm", .dir = "wal" } } };
+    cfg.logging = .{
+        .method = .{ .json = {} },
+        .pool_capacity = 64,
+        .pool_frame_size = config.bytes(1024),
+    };
+    var lt: resources.Controller = undefined;
+    try lt.init(std.testing.allocator, &cfg);
+    defer lt.deinit();
+    const logger = try lt.getInitLogger();
+    defer lt.releaseLogger(logger);
+
+    var capture = try StderrCapture.begin();
+    defer capture.cancel();
+
+    const emitter = consensus_driver.LifecycleEmitter.init(logger, 3, 2);
+    const max_u128: u128 = 340282366920938463463374607431768211455;
+    emitter.catchUpStarted(1, 4, max_u128, 12345678901234567890);
+    emitter.catchUpStarted(2, null, 0, 0);
+    emitter.catchUpProgress(1, 4, 5, 12345, max_u128, 9999999999999999999);
+    emitter.catchUpCompleted(
+        1,
+        "caught_up",
+        5,
+        12345,
+        max_u128,
+        9999999999999999999,
+    );
+    emitter.catchUpCompleted(2, "already_caught_up", 0, 0, 7, 7);
+    emitter.catchUpFailed(1, 4, "delivery_failure", "wal_read_error");
+    emitter.catchUpFailed(2, null, "unrepairable", "known gap: all peers silent or isolated");
+
+    const text = try capture.finish();
+    defer std.testing.allocator.free(text);
+
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var count: usize = 0;
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \r");
+        if (line.len == 0) continue;
+        try std.testing.expectEqual(@as(u8, '{'), line[0]);
+        try std.testing.expectEqual(@as(u8, '}'), line[line.len - 1]);
+
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, line, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value == .object);
+        const obj = parsed.value.object;
+        try std.testing.expectEqual(@as(i64, 3), obj.get("ring_idx").?.integer);
+        try std.testing.expectEqual(@as(i64, 2), obj.get("index_idx").?.integer);
+        switch (count) {
+            0 => {
+                try std.testing.expectEqualStrings("catch_up_started", obj.get("event").?.string);
+                try std.testing.expectEqualStrings("catch_up_started", obj.get("message").?.string);
+                try std.testing.expectEqual(@as(i64, 1), obj.get("log_host_id").?.integer);
+                try std.testing.expectEqual(@as(i64, 4), obj.get("peer_host_id").?.integer);
+                try std.testing.expectEqualStrings(
+                    "340282366920938463463374607431768211455",
+                    obj.get("from_state_id").?.string,
+                );
+                try std.testing.expectEqualStrings("12345678901234567890", obj.get("to_state_id").?.string);
+                try std.testing.expectEqual(@as(i64, 0), obj.get("records").?.integer);
+                try std.testing.expectEqual(@as(i64, 0), obj.get("bytes").?.integer);
+                try std.testing.expectEqual(@as(usize, 12), obj.count());
+            },
+            1 => {
+                try std.testing.expectEqualStrings("catch_up_started", obj.get("event").?.string);
+                try std.testing.expectEqualStrings("catch_up_started", obj.get("message").?.string);
+                try std.testing.expectEqual(@as(i64, 2), obj.get("log_host_id").?.integer);
+                try std.testing.expect(obj.get("peer_host_id") == null);
+                try std.testing.expectEqualStrings("0", obj.get("from_state_id").?.string);
+                try std.testing.expectEqualStrings("0", obj.get("to_state_id").?.string);
+                try std.testing.expectEqual(@as(i64, 0), obj.get("records").?.integer);
+                try std.testing.expectEqual(@as(i64, 0), obj.get("bytes").?.integer);
+                try std.testing.expectEqual(@as(usize, 11), obj.count());
+            },
+            2 => {
+                try std.testing.expectEqualStrings("catch_up_progress", obj.get("event").?.string);
+                try std.testing.expectEqualStrings("catch_up_progress", obj.get("message").?.string);
+                try std.testing.expectEqual(@as(i64, 1), obj.get("log_host_id").?.integer);
+                try std.testing.expectEqual(@as(i64, 4), obj.get("peer_host_id").?.integer);
+                try std.testing.expectEqual(@as(i64, 5), obj.get("records").?.integer);
+                try std.testing.expectEqual(@as(i64, 12345), obj.get("bytes").?.integer);
+                try std.testing.expectEqualStrings(
+                    "340282366920938463463374607431768211455",
+                    obj.get("from_state_id").?.string,
+                );
+                try std.testing.expectEqualStrings("9999999999999999999", obj.get("to_state_id").?.string);
+                try std.testing.expectEqual(@as(usize, 12), obj.count());
+            },
+            3 => {
+                try std.testing.expectEqualStrings("catch_up_completed", obj.get("event").?.string);
+                try std.testing.expectEqualStrings("catch_up_completed", obj.get("message").?.string);
+                try std.testing.expectEqual(@as(i64, 1), obj.get("log_host_id").?.integer);
+                try std.testing.expectEqualStrings("caught_up", obj.get("outcome").?.string);
+                try std.testing.expectEqual(@as(i64, 5), obj.get("records").?.integer);
+                try std.testing.expectEqual(@as(i64, 12345), obj.get("bytes").?.integer);
+                try std.testing.expectEqualStrings(
+                    "340282366920938463463374607431768211455",
+                    obj.get("from_state_id").?.string,
+                );
+                try std.testing.expectEqualStrings("9999999999999999999", obj.get("to_state_id").?.string);
+                try std.testing.expectEqual(@as(usize, 12), obj.count());
+            },
+            4 => {
+                try std.testing.expectEqualStrings("catch_up_completed", obj.get("event").?.string);
+                try std.testing.expectEqualStrings("already_caught_up", obj.get("outcome").?.string);
+                try std.testing.expectEqual(@as(i64, 2), obj.get("log_host_id").?.integer);
+                try std.testing.expectEqual(@as(i64, 0), obj.get("records").?.integer);
+                try std.testing.expectEqual(@as(i64, 0), obj.get("bytes").?.integer);
+                try std.testing.expectEqualStrings("7", obj.get("from_state_id").?.string);
+                try std.testing.expectEqualStrings("7", obj.get("to_state_id").?.string);
+                try std.testing.expectEqual(@as(usize, 12), obj.count());
+            },
+            5 => {
+                try std.testing.expectEqualStrings("catch_up_failed", obj.get("event").?.string);
+                try std.testing.expectEqualStrings("catch_up_failed", obj.get("message").?.string);
+                try std.testing.expectEqual(@as(i64, 1), obj.get("log_host_id").?.integer);
+                try std.testing.expectEqual(@as(i64, 4), obj.get("peer_host_id").?.integer);
+                try std.testing.expectEqualStrings("delivery_failure", obj.get("outcome").?.string);
+                try std.testing.expectEqualStrings("wal_read_error", obj.get("reason").?.string);
+                try std.testing.expectEqual(@as(usize, 10), obj.count());
+            },
+            6 => {
+                try std.testing.expectEqualStrings("catch_up_failed", obj.get("event").?.string);
+                try std.testing.expectEqual(@as(i64, 2), obj.get("log_host_id").?.integer);
+                try std.testing.expect(obj.get("peer_host_id") == null);
+                try std.testing.expectEqualStrings("unrepairable", obj.get("outcome").?.string);
+                try std.testing.expectEqualStrings(
+                    "known gap: all peers silent or isolated",
+                    obj.get("reason").?.string,
+                );
+                try std.testing.expectEqual(@as(usize, 9), obj.count());
+            },
+            else => return error.UnexpectedRecord,
+        }
+        count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 7), count);
 }

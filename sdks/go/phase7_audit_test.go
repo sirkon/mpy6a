@@ -16,16 +16,15 @@ import (
 
 // TestSkipReasonsAudited is the Phase 7 meta-test for skips. Every direct
 // t.Skip/t.Skipf inside an acceptance-tagged test function must use a non-empty
-// string literal, cite the production source file that owns the missing
-// mechanism, and name the remaining out-of-scope prerequisite from
-// designs/integration-testing-followups.md: replica catch-up through
-// OP_DELIVER_LOG with durable consensus recovery through IndexLogic.recover.
-// Survivor-side isolation/capture and restart-self-isolation startup wiring are
-// wired and must not appear as missing-mechanism skips. Helper functions may
-// forward a dynamic reason; only an empty literal or a reason-less SkipNow is
-// rejected there, so helper skips are not false positives. Non-acceptance unit
-// tests still reject empty literal reasons but do not need production source
-// references.
+// string literal naming the concrete missing production mechanism and its
+// source reference. The replica-catch-up prerequisite (OP_DELIVER_LOG plus
+// durable consensus recovery through IndexLogic.recover) is now wired, so no
+// acceptance scenario is expected to skip; any new acceptance skip must update
+// this audit together with designs/integration-testing-followups.md. Helper
+// functions may forward a dynamic reason; only an empty literal or a
+// reason-less SkipNow is rejected there, so helper skips are not false
+// positives. Non-acceptance unit tests still reject empty literal reasons but
+// do not need production source references.
 func TestSkipReasonsAudited(t *testing.T) {
 	_, file, _, ok := runtime.Caller(0)
 	if !ok {
@@ -181,23 +180,11 @@ func testTakesTestingT(ft *ast.FuncType) bool {
 }
 
 func skipReasonNamesKnownMechanism(reason string) bool {
-	// Restart-self-isolation startup wiring is present; a skip that still
-	// names it as the missing mechanism is stale and must be narrowed to the
-	// remaining replica-catch-up prerequisite.
-	if strings.Contains(reason, "beginRestart") || strings.Contains(reason, "restartIsolate") {
-		return false
-	}
-	if strings.Contains(reason, "OP_DELIVER_LOG") &&
-		(strings.Contains(reason, "durable consensus") || strings.Contains(reason, "catch-up")) {
-		return true
-	}
-	for _, retired := range []string{
-		"isolation_window_ms",
-		"isolate/capture/capture_compensate/capture_finish",
-	} {
-		if strings.Contains(reason, retired) {
-			return false
-		}
-	}
+	// Every production prerequisite tracked by this suite (isolation/capture,
+	// restart self-isolation startup wiring, and replica catch-up with durable
+	// consensus recovery) is wired. A direct acceptance skip therefore names
+	// no remaining missing mechanism and fails the audit until the reason and
+	// the follow-up document are updated for the newly missing feature.
+	_ = reason
 	return false
 }

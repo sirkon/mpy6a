@@ -295,6 +295,13 @@ pub const LinkEntry = struct {
     /// The next host whose frontier the vector clock carries (§5.1).
     vc_cursor: u8 = 0,
 
+    /// Optional runtime-only state owned by the index layer (catch-up
+    /// responder sessions). Never on the wire and never snapshotted. The
+    /// destructor clears the pointer and releases the storage on link reset
+    /// and entry teardown.
+    runtime_state: ?*anyopaque = null,
+    runtime_state_deinit: ?*const fn (std.mem.Allocator, *?*anyopaque) void = null,
+
     /// Allocates the link's buffers. `window` is `cluster.reorder_window`,
     /// `inflight` is `cluster.inflight_frames`; both are validated by config.
     pub fn init(
@@ -335,10 +342,19 @@ pub const LinkEntry = struct {
     /// Returns the link's buffers. The socket is not touched: its owner closes
     /// it and clears `fd` first.
     pub fn deinit(self: *Self) void {
+        self.clearRuntimeState();
         self.reorder.deinit();
         self.allocator.free(self.send_buffers);
         self.allocator.free(self.send_busy);
         self.allocator.free(self.send_task);
+    }
+
+    /// Releases the runtime-only index-layer state attached to this link, if
+    /// any. The callback must clear the pointer; it is invoked on connection
+    /// reset and entry teardown so stale catch-up sessions never outlive the
+    /// connection that owned them.
+    pub fn clearRuntimeState(self: *Self) void {
+        if (self.runtime_state_deinit) |deinit_fn| deinit_fn(self.allocator, &self.runtime_state);
     }
 
     /// Clears the per-connection state: the reorder buffer, the counters, the
@@ -353,6 +369,7 @@ pub const LinkEntry = struct {
     /// a connection reset so a failed established link stays distinguishable
     /// from a never-established one.
     pub fn resetConnection(self: *Self) void {
+        self.clearRuntimeState();
         self.epoch +%= 1;
         self.version = VERSION;
         self.seq_abs = 0;
@@ -1632,6 +1649,209 @@ pub fn decodeDeliverSnapshotCommit(src: []const u8) PayloadError!DeliverSnapshot
     const seq_id = try r.scalar(u32);
     try r.expectEnd();
     return .{ .host_id = host_id, .seq_id = seq_id };
+}
+
+// ---------------------------------------------------------------------------
+// Self-delimiting `log_data.data` stream helpers (§3.1)
+// ---------------------------------------------------------------------------
+//
+// A `LogDelivery.log_data.data` byte stream is a concatenation of records:
+//
+//   [slice: u128le][terminal_status: u8][body_len: uvarint][body]
+//
+// These helpers are codec-side only: they do not alter the wire layout, the
+// existing payload codecs, or `CHUNK_DATA_MAX` (the per-chunk payload data
+// capacity). A record body may be larger than one chunk and is split across
+// consecutive `log_data` chunks by the sender.
+
+/// The terminal status carried by a stream record. A non-terminal (`none`) or
+/// unknown value is a protocol error; only the two terminal values are wire
+/// legal.
+pub const LogStreamStatus = enum(u8) {
+    committed = 1,
+    rejected = 2,
+};
+
+/// The largest record body a stream record may declare. Every log body fits
+/// one consensus operation buffer (`FRAME_CAP`), while a chunk carries at most
+/// `CHUNK_DATA_MAX` data bytes, so a legal body may span more than one chunk.
+pub const LOG_STREAM_BODY_MAX: usize = FRAME_CAP;
+
+/// The fixed prefix before the body-length varint: `slice: u128le` and
+/// `terminal_status: u8`.
+pub const LOG_STREAM_FIXED_HEADER: usize = 17;
+
+/// The stream helper failures. `TruncatedStream` means "need more bytes" for
+/// an incremental parser; every other tag is a protocol error and terminates
+/// the request without mutating state.
+pub const LogStreamError = error{
+    BufferTooSmall,
+    TruncatedStream,
+    CorruptLength,
+    NonCanonicalLength,
+    InvalidStatus,
+    BodyTooLong,
+    OutOfOrderSlice,
+};
+
+/// One decoded stream record. `body` borrows the source buffer.
+pub const LogStreamRecord = struct {
+    slice: u128,
+    status: LogStreamStatus,
+    body: []const u8,
+};
+
+/// One decoded record header. `body_len` is the declared body length and
+/// `header_len` is the total prefix length (fixed header + canonical varint).
+pub const LogStreamHeader = struct {
+    slice: u128,
+    status: LogStreamStatus,
+    body_len: usize,
+    header_len: usize,
+};
+
+/// The result of parsing one complete record from the front of a buffer.
+pub const DecodedLogStreamRecord = struct {
+    record: LogStreamRecord,
+    len: usize,
+};
+
+/// The result of incrementally parsing a buffer: `consumed` bytes belong to
+/// `records` complete records at the front; the rest is an incomplete record
+/// (or an unparsed tail when the output slice was full).
+pub const LogStreamParse = struct {
+    consumed: usize,
+    records: usize,
+};
+
+/// Stateful stream parser. It enforces strictly increasing slices across the
+/// records of one request; callers keep any unconsumed trailing bytes in their
+/// reassembly buffer and re-run `parse` as chunks arrive.
+pub const LogStreamParser = struct {
+    last_slice: ?u128 = null,
+
+    /// Starts a new request stream.
+    pub fn reset(self: *LogStreamParser) void {
+        self.last_slice = null;
+    }
+
+    /// Validates one record's slice against the previous emitted slice.
+    pub fn checkSlice(self: *const LogStreamParser, slice: u128) LogStreamError!void {
+        if (self.last_slice) |previous| {
+            if (slice <= previous) return error.OutOfOrderSlice;
+        }
+    }
+
+    /// Parses as many complete records as `src` holds, stopping at an
+    /// incomplete record or when `out` is full. Header errors (status, body
+    /// length, slice order) are reported as soon as the header has arrived,
+    /// even if the record body is still split across chunks.
+    pub fn parse(
+        self: *LogStreamParser,
+        src: []const u8,
+        out: []LogStreamRecord,
+    ) LogStreamError!LogStreamParse {
+        var pos: usize = 0;
+        var count: usize = 0;
+        while (pos < src.len) {
+            if (count == out.len) break;
+            const header = decodeLogStreamHeader(src[pos..]) catch |err| switch (err) {
+                error.TruncatedStream => break,
+                else => return err,
+            };
+            try self.checkSlice(header.slice);
+            const total = header.header_len + header.body_len;
+            if (src.len - pos < total) break;
+
+            out[count] = .{
+                .slice = header.slice,
+                .status = header.status,
+                .body = src[pos + header.header_len ..][0..header.body_len],
+            };
+            self.last_slice = header.slice;
+            count += 1;
+            pos += total;
+        }
+        return .{ .consumed = pos, .records = count };
+    }
+};
+
+/// Encodes one stream record into `dst`. The body length is written as a
+/// canonical minimal uvarint and a body over `LOG_STREAM_BODY_MAX` is refused.
+pub fn encodeLogStreamRecord(dst: []u8, record: LogStreamRecord) LogStreamError!usize {
+    if (record.body.len > LOG_STREAM_BODY_MAX) return error.BodyTooLong;
+
+    const length_len = binary.uvarintLen(@intCast(record.body.len));
+    const total = LOG_STREAM_FIXED_HEADER + length_len + record.body.len;
+    if (dst.len < total) return error.BufferTooSmall;
+
+    _ = binary.putU128(dst[0..16], record.slice) catch unreachable;
+    dst[16] = @backingInt(record.status);
+    _ = binary.putUvarint(dst[LOG_STREAM_FIXED_HEADER..], @intCast(record.body.len)) catch unreachable;
+    @memcpy(dst[LOG_STREAM_FIXED_HEADER + length_len ..][0..record.body.len], record.body);
+    return total;
+}
+
+/// Decodes and validates one stream record header from the front of `src`.
+/// Returns `TruncatedStream` when the fixed header or the canonical length
+/// varint has not fully arrived yet.
+pub fn decodeLogStreamHeader(src: []const u8) LogStreamError!LogStreamHeader {
+    if (src.len < LOG_STREAM_FIXED_HEADER) return error.TruncatedStream;
+
+    const slice = binary.getU128(src[0..16]) catch unreachable;
+    const status = std.enums.fromInt(LogStreamStatus, src[16]) orelse return error.InvalidStatus;
+
+    // Decode the length varint by hand so an unfinished varint can be told
+    // apart from an overflowing or malformed one.
+    var value: u64 = 0;
+    var shift: u32 = 0;
+    var length_len: usize = 0;
+    var terminated = false;
+    while (LOG_STREAM_FIXED_HEADER + length_len < src.len) {
+        if (shift >= 64) return error.CorruptLength;
+        const byte = src[LOG_STREAM_FIXED_HEADER + length_len];
+        const bits: u64 = byte & 0x7f;
+        if (shift == 63 and bits > 1) return error.CorruptLength;
+        value |= bits << @as(u6, @intCast(shift));
+        length_len += 1;
+        if (byte & 0x80 == 0) {
+            terminated = true;
+            break;
+        }
+        shift += 7;
+    }
+    if (!terminated) {
+        if (src.len - LOG_STREAM_FIXED_HEADER >= 10) return error.CorruptLength;
+        return error.TruncatedStream;
+    }
+
+    // Only the shortest varint encoding of a length is canonical.
+    if (binary.uvarintLen(value) != length_len) return error.NonCanonicalLength;
+    const body_len = std.math.cast(usize, value) orelse return error.CorruptLength;
+    if (body_len > LOG_STREAM_BODY_MAX) return error.BodyTooLong;
+
+    return .{
+        .slice = slice,
+        .status = status,
+        .body_len = body_len,
+        .header_len = LOG_STREAM_FIXED_HEADER + length_len,
+    };
+}
+
+/// Decodes one complete stream record from the front of `src`. Slice ordering
+/// is stateful across records and is enforced by `LogStreamParser`.
+pub fn decodeLogStreamRecord(src: []const u8) LogStreamError!DecodedLogStreamRecord {
+    const header = try decodeLogStreamHeader(src);
+    const total = header.header_len + header.body_len;
+    if (src.len < total) return error.TruncatedStream;
+    return .{
+        .record = .{
+            .slice = header.slice,
+            .status = header.status,
+            .body = src[header.header_len..total],
+        },
+        .len = total,
+    };
 }
 
 const expect = std.testing.expect;

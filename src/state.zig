@@ -280,6 +280,10 @@ pub const StatusSlot = struct {
     placed_tick: u64 = 0,
     confirmed: u256 = 0,
     hopes: u16 = 0,
+    /// Runtime-only marker: whether this position's terminal transition was
+    /// already made durable as a WAL `verdict` entry (or its record was
+    /// persisted directly with a terminal status). Never snapshotted.
+    verdict_written: bool = false,
 
     /// Called once per accepted position with the number of links that took
     /// the delivery task.
@@ -706,15 +710,26 @@ pub const Log = struct {
     /// Restarts the log's positions at one. Only the cursors and the slot
     /// arrays are reset; the callers free the operation buffers first.
     pub fn beginEpoch(self: *Log) void {
-        self.ring.head = 1;
-        self.ring.tail = 1;
-        self.status.head = 1;
-        self.status.tail = 1;
-        self.decided_head = 0;
-        self.applied_head = 0;
+        self.beginEpochAt(1);
+    }
+
+    /// Restarts the log's positions at `first`. Canonical recovery uses this
+    /// to line the ring up with the author's positions after a snapshot
+    /// restore; the cursors sit at `first - 1` so the first retained record is
+    /// applied at its canonical position. Callers free the operation buffers
+    /// first.
+    pub fn beginEpochAt(self: *Log, first: u64) void {
+        std.debug.assert(first >= 1);
+        const base = first - 1;
+        self.ring.head = first;
+        self.ring.tail = first;
+        self.status.head = first;
+        self.status.tail = first;
+        self.decided_head = base;
+        self.applied_head = base;
         self.pending = null;
-        self.last_covered = 0;
-        self.known_high = 0;
+        self.last_covered = base;
+        self.known_high = base;
         @memset(self.ring.slots, .{});
         @memset(self.status.slots, .{});
     }

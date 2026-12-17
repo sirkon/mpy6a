@@ -13,7 +13,41 @@ const cluster_transport = @import("cluster_transport.zig");
 const logging = @import("logging.zig");
 const replay_queue = @import("replay_queue.zig");
 const resources = @import("resources.zig");
+const snapshot = @import("snapshot.zig");
 const state = @import("state.zig");
+const wal = @import("wal.zig");
+
+/// Refusals the consensus persistence path can surface. Transient refusals
+/// (`WalFull`, slot/ring backpressure) leave the WAL and state untouched and
+/// are retried later; every other refusal is fatal and stops serving.
+pub const PersistError = wal.WalError;
+
+pub fn isTransientWalError(err: anyerror) bool {
+    return err == error.WalFull or err == error.NoFreeSlots or err == error.RingFull;
+}
+
+/// Why a catch-up installation was refused. Transient refusals
+/// (`WalFull`, `NoFreeSlots`, `RingFull`, `Backpressure`) leave the log and
+/// ring untouched so the requester can retry the chunk; protocol/validation
+/// refusals terminate the request without mutating state.
+pub const CatchUpInstallError = PersistError || ApplyError || error{
+    InvalidStatus,
+    InvalidBody,
+    ConflictingStatus,
+    ConflictingRecord,
+    Backpressured,
+    Gap,
+};
+
+/// What one catch-up installation did. `duplicate` and `stale` are no-ops;
+/// `updated` installed a terminal status on an already-present undecided
+/// position; `installed` placed a new authoritative record.
+pub const CatchUpInstallOutcome = enum { installed, duplicate, updated, stale };
+
+pub const CatchUpInstallResult = struct {
+    outcome: CatchUpInstallOutcome,
+    position: u64 = 0,
+};
 
 pub const Envelope = cluster_transport.CommitEnvelope;
 
@@ -80,17 +114,23 @@ pub fn tagOf(op: LogOp) state.LogOpTag {
 }
 
 /// One WAL record a cold start replays: the full state index and the body
-/// exactly as `encodeLogBody` wrote it.
+/// exactly as `encodeLogBody` wrote it. A tagged consensus WAL entry also
+/// carries its canonical log position and an explicit terminal status, which
+/// recovery prefers over every derived verdict.
 pub const RecoveryRecord = struct {
     slice: u128,
     body: []const u8,
+    position: ?u64 = null,
+    status: ?state.OpStatus = null,
 };
 
-/// One log's replay tail. Tails are read by the caller, which owns the bodies
-/// until `recover` copies them into ring buffers.
+/// One log's replay tail, ordered by canonical position when positions are
+/// present. Tails are read by the caller, which owns the bodies until `recover`
+/// copies them into ring buffers.
 pub const RecoveryTail = struct {
     host: u8,
     records: []const RecoveryRecord,
+    has_positions: bool = false,
 };
 
 /// One decision bit recovered from some record's envelope.
@@ -119,9 +159,133 @@ fn findDecision(sorted: []const Decision, slice: u128) ?state.OpStatus {
     return null;
 }
 
+/// Explicit-status precedence for one recovered record: explicit terminal
+/// status, then deterministic Nop/Base, then dev, then the envelope decision
+/// bits, then the unresolved-tail rejection fallback. The horizon watermark
+/// still forces anything above it to rejected.
+fn recoveryStatus(
+    record: RecoveryRecord,
+    tag: state.LogOpTag,
+    dev: bool,
+    decisions: []const Decision,
+    low: u128,
+) state.OpStatus {
+    var status: state.OpStatus = .none;
+    if (record.status) |explicit| {
+        switch (explicit) {
+            .committed => status = .committed,
+            .rejected => status = .rejected,
+            .none => {},
+        }
+    }
+    if (status == .none) {
+        if (tag == .nop or tag == .base) {
+            status = .committed;
+        } else if (dev) {
+            status = .committed;
+        } else if (findDecision(decisions, record.slice)) |known| {
+            status = known;
+        } else {
+            status = .rejected;
+        }
+    }
+    if (record.slice > low) status = .rejected;
+    return status;
+}
+
 fn tagOfRecord(body: []const u8) binary.Error!state.LogOpTag {
     if (body.len == 0) return error.CorruptInput;
     return std.enums.fromInt(state.LogOpTag, body[0]) orelse error.CorruptInput;
+}
+
+/// Locates an exact slice in the live range or still physically retained in
+/// the ring behind the covered/applied cursor. Catch-up idempotency/conflict
+/// checks must still see a recently applied position before the ring
+/// overwrites it.
+fn retainedLogPosition(log: *const state.Log, slice: u128) ?u64 {
+    if (log.positionOfSlice(slice)) |pos| return pos;
+    const low = state.sliceOf(slice);
+    if (log.ring.retainedAt(low)) |entry| {
+        if (entry.slice == slice) return low;
+    }
+    const capacity = log.ring.slots.len;
+    const first: u64 = if (log.status.tail > capacity) log.status.tail - capacity else 1;
+    var pos = first;
+    while (pos < log.status.tail) : (pos += 1) {
+        const entry = log.ring.retainedAt(pos) orelse continue;
+        if (entry.slice == slice) return pos;
+    }
+    return null;
+}
+
+pub const RecordPlacementKind = enum { duplicate, place, stale, gap };
+
+/// Where one record belongs on a log, or why it does not belong there.
+/// Shared by the live `onRecordFrame` path and catch-up installation so both
+/// use the exact same slice/position and self-authored continuation rules.
+pub const RecordPlacement = struct {
+    kind: RecordPlacementKind,
+    position: u64,
+    new_epoch: bool = false,
+    /// The log was empty and behind the record's canonical position (for
+    /// example after a snapshot restore); the caller seeds the ring there.
+    seed: bool = false,
+};
+
+/// Resolves the canonical log position of `slice` on `log`.
+///
+/// `prev_state_id` is the live frame's declared dependency when known. A
+/// catch-up stream record carries no dependency, so its continuation is
+/// inferred from the previous retained slice: either a new epoch whose first
+/// slice counts from one, or the next slice of the same epoch.
+pub fn locateRecordPlacement(
+    log: *const state.Log,
+    slice: u128,
+    prev_state_id: ?u128,
+) RecordPlacement {
+    if (log.positionOfSlice(slice)) |pos| {
+        return .{ .kind = .duplicate, .position = pos };
+    }
+
+    const tail = log.status.tail;
+    const canonical = state.sliceOf(slice);
+    var pos = canonical;
+    var new_epoch = false;
+
+    if (pos != tail and tail > 1) {
+        if (log.ring.retainedAt(tail - 1)) |previous| {
+            if (slice != previous.slice) {
+                var same_dependency = false;
+                var new_epoch_record = false;
+                if (prev_state_id) |prev| {
+                    same_dependency = previous.slice == prev;
+                    new_epoch_record = state.epochOf(slice) > state.epochOf(previous.slice) and
+                        state.sliceOf(prev) == 0;
+                } else {
+                    const next_in_epoch = std.math.add(u128, previous.slice, 1) catch 0;
+                    const new_epoch_continuation = state.epochOf(slice) > state.epochOf(previous.slice) and
+                        canonical == 1;
+                    const sequential_continuation = state.epochOf(slice) == state.epochOf(previous.slice) and
+                        slice == next_in_epoch;
+                    new_epoch_record = new_epoch_continuation or sequential_continuation;
+                }
+                if ((same_dependency or new_epoch_record) and slice != previous.slice) {
+                    pos = tail;
+                    new_epoch = new_epoch_record and !same_dependency;
+                }
+            }
+        }
+    }
+
+    if (pos < tail) return .{ .kind = .stale, .position = pos };
+    if (pos != tail) {
+        const empty = log.status.len() == 0 and log.ring.len() == 0;
+        if (empty and canonical == pos and pos >= 1) {
+            return .{ .kind = .place, .position = pos, .seed = true };
+        }
+        return .{ .kind = .gap, .position = pos };
+    }
+    return .{ .kind = .place, .position = tail, .new_epoch = new_epoch };
 }
 
 /// One chain command in the form the vote and apply paths consume. The
@@ -971,6 +1135,125 @@ pub const LifecycleEmitter = struct {
         logging.writeStructured(&self.logger.logger, "restart_self_isolate", &fields);
     }
 
+    /// Emits the requester catch-up start record. `peer_host_id` is omitted
+    /// until a source is selected.
+    pub fn catchUpStarted(
+        self: LifecycleEmitter,
+        log_host_id: u8,
+        peer_host_id: ?u8,
+        from_state_id: u128,
+        to_state_id: u128,
+    ) void {
+        var from_buf: [39]u8 = undefined;
+        var to_buf: [39]u8 = undefined;
+        var fields_buf: [10]logging.Field = undefined;
+        var n: usize = 0;
+        fields_buf[n] = .{ .name = "event", .value = .{ .string = "catch_up_started" } };
+        n += 1;
+        fields_buf[n] = .{ .name = "ring_idx", .value = .{ .uint = self.ring_idx } };
+        n += 1;
+        fields_buf[n] = .{ .name = "index_idx", .value = .{ .uint = self.index_idx } };
+        n += 1;
+        fields_buf[n] = .{ .name = "log_host_id", .value = .{ .uint = log_host_id } };
+        n += 1;
+        if (peer_host_id) |peer| {
+            fields_buf[n] = .{ .name = "peer_host_id", .value = .{ .uint = peer } };
+            n += 1;
+        }
+        fields_buf[n] = .{ .name = "from_state_id", .value = .{ .string = u128Text(&from_buf, from_state_id) } };
+        n += 1;
+        fields_buf[n] = .{ .name = "to_state_id", .value = .{ .string = u128Text(&to_buf, to_state_id) } };
+        n += 1;
+        fields_buf[n] = .{ .name = "records", .value = .{ .uint = 0 } };
+        n += 1;
+        fields_buf[n] = .{ .name = "bytes", .value = .{ .uint = 0 } };
+        n += 1;
+        logging.writeStructured(&self.logger.logger, "catch_up_started", fields_buf[0..n]);
+    }
+
+    /// Emits one progress record per committed catch-up chunk.
+    pub fn catchUpProgress(
+        self: LifecycleEmitter,
+        log_host_id: u8,
+        peer_host_id: u8,
+        records: u64,
+        bytes: u64,
+        from_state_id: u128,
+        to_state_id: u128,
+    ) void {
+        var from_buf: [39]u8 = undefined;
+        var to_buf: [39]u8 = undefined;
+        const fields = [_]logging.Field{
+            .{ .name = "event", .value = .{ .string = "catch_up_progress" } },
+            .{ .name = "ring_idx", .value = .{ .uint = self.ring_idx } },
+            .{ .name = "index_idx", .value = .{ .uint = self.index_idx } },
+            .{ .name = "log_host_id", .value = .{ .uint = log_host_id } },
+            .{ .name = "peer_host_id", .value = .{ .uint = peer_host_id } },
+            .{ .name = "records", .value = .{ .uint = records } },
+            .{ .name = "bytes", .value = .{ .uint = bytes } },
+            .{ .name = "from_state_id", .value = .{ .string = u128Text(&from_buf, from_state_id) } },
+            .{ .name = "to_state_id", .value = .{ .string = u128Text(&to_buf, to_state_id) } },
+        };
+        logging.writeStructured(&self.logger.logger, "catch_up_progress", &fields);
+    }
+
+    /// Emits the terminal catch-up completion record. `outcome` is
+    /// `caught_up` or `already_caught_up`.
+    pub fn catchUpCompleted(
+        self: LifecycleEmitter,
+        log_host_id: u8,
+        outcome: []const u8,
+        records: u64,
+        bytes: u64,
+        from_state_id: u128,
+        to_state_id: u128,
+    ) void {
+        var from_buf: [39]u8 = undefined;
+        var to_buf: [39]u8 = undefined;
+        const fields = [_]logging.Field{
+            .{ .name = "event", .value = .{ .string = "catch_up_completed" } },
+            .{ .name = "ring_idx", .value = .{ .uint = self.ring_idx } },
+            .{ .name = "index_idx", .value = .{ .uint = self.index_idx } },
+            .{ .name = "log_host_id", .value = .{ .uint = log_host_id } },
+            .{ .name = "outcome", .value = .{ .string = outcome } },
+            .{ .name = "records", .value = .{ .uint = records } },
+            .{ .name = "bytes", .value = .{ .uint = bytes } },
+            .{ .name = "from_state_id", .value = .{ .string = u128Text(&from_buf, from_state_id) } },
+            .{ .name = "to_state_id", .value = .{ .string = u128Text(&to_buf, to_state_id) } },
+        };
+        logging.writeStructured(&self.logger.logger, "catch_up_completed", &fields);
+    }
+
+    /// Emits the deduplicated catch-up failure record. The requester dedups
+    /// repeats per `(log_host, source, outcome, cursor)` before calling it.
+    pub fn catchUpFailed(
+        self: LifecycleEmitter,
+        log_host_id: u8,
+        peer_host_id: ?u8,
+        outcome: []const u8,
+        reason: []const u8,
+    ) void {
+        var fields_buf: [9]logging.Field = undefined;
+        var n: usize = 0;
+        fields_buf[n] = .{ .name = "event", .value = .{ .string = "catch_up_failed" } };
+        n += 1;
+        fields_buf[n] = .{ .name = "ring_idx", .value = .{ .uint = self.ring_idx } };
+        n += 1;
+        fields_buf[n] = .{ .name = "index_idx", .value = .{ .uint = self.index_idx } };
+        n += 1;
+        fields_buf[n] = .{ .name = "log_host_id", .value = .{ .uint = log_host_id } };
+        n += 1;
+        if (peer_host_id) |peer| {
+            fields_buf[n] = .{ .name = "peer_host_id", .value = .{ .uint = peer } };
+            n += 1;
+        }
+        fields_buf[n] = .{ .name = "outcome", .value = .{ .string = outcome } };
+        n += 1;
+        fields_buf[n] = .{ .name = "reason", .value = .{ .string = reason } };
+        n += 1;
+        logging.writeStructured(&self.logger.logger, "catch_up_failed", fields_buf[0..n]);
+    }
+
     /// Emits the completion follow-up when self-isolate finalization reaches
     /// `.operational`.
     pub fn selfIsolateCompleted(
@@ -991,6 +1274,16 @@ pub const LifecycleEmitter = struct {
     }
 };
 
+/// Runtime bridge to the index frame's ring and snapshot adoption state, so
+/// consensus WAL appends can follow the composite window and pump their
+/// flushes without the driver owning either. Never persisted.
+pub const WalContext = struct {
+    snapshots: *snapshot.State,
+    ring: *resources.RingStuff,
+    log: *logging.Logger,
+    ring_idx: u16,
+};
+
 /// The index logic of one index thread: its `F` logs and their data sets.
 pub const IndexLogic = struct {
     ctrl: *resources.Controller,
@@ -998,6 +1291,12 @@ pub const IndexLogic = struct {
     states: []*state.IndexState,
     index_idx: u16,
     logs: []state.Log,
+    /// Runtime persistence refusal state. `wal_fatal` is sticky until restart;
+    /// `wal_backpressured` records the last transient refusal. Neither is ever
+    /// persisted or sent on the wire.
+    wal_fatal: ?wal.WalError = null,
+    wal_backpressured: bool = false,
+    wal_ctx: ?WalContext = null,
     restart: Restart = .{},
     /// Per-index runtime probe state for the restarted own host. Runtime-only.
     restart_probe: RestartProbe = .{},
@@ -1005,6 +1304,10 @@ pub const IndexLogic = struct {
     /// until the finish decision carrier is written. Runtime-only; never
     /// persisted and never sent on the wire.
     pending_epoch_reset: ?u8 = null,
+    /// Runtime-only per-log reset generation, bumped by `resetLogForEpoch`.
+    /// The index layer compares it to discard stale catch-up sessions and
+    /// reassembly buffers after an epoch boundary; never persisted.
+    log_reset_gen: [256]u32 = @splat(0),
     /// Survivor-side isolation runtime state for this index thread.
     /// Runtime-only: nothing here is serialized or sent on the wire.
     isolation: IsolationRuntime = .{},
@@ -1071,6 +1374,320 @@ pub const IndexLogic = struct {
             .index_idx = index_idx,
             .logs = consensus.logs,
         };
+    }
+
+    /// Wires the index frame's ring/snapshot context. Production `index.run`
+    /// and frames with a live ring set it; unit fixtures without a ring keep
+    /// `null` and write through the controller's pair writer directly.
+    pub fn attachWalContext(
+        self: *IndexLogic,
+        snapshots: *snapshot.State,
+        ring: *resources.RingStuff,
+        log: *logging.Logger,
+        ring_idx: u16,
+    ) void {
+        self.wal_ctx = .{
+            .snapshots = snapshots,
+            .ring = ring,
+            .log = log,
+            .ring_idx = ring_idx,
+        };
+    }
+
+    pub fn walFatal(self: *const IndexLogic) ?wal.WalError {
+        return self.wal_fatal;
+    }
+
+    pub fn walBackpressured(self: *const IndexLogic) bool {
+        return self.wal_backpressured;
+    }
+
+    pub fn clearWalBackpressure(self: *IndexLogic) void {
+        self.wal_backpressured = false;
+    }
+
+    /// Converts an in-memory op status to the tagged WAL status byte.
+    fn consensusStatusOf(status: state.OpStatus) wal.ConsensusStatus {
+        return switch (status) {
+            .none => .none,
+            .committed => .committed,
+            .rejected => .rejected,
+        };
+    }
+
+    fn fateStatus(confirmed: u256, hopes: u16, q: u16) state.OpStatus {
+        const quorum_u32: u32 = q;
+        const votes: u32 = 1 + @as(u32, @popCount(confirmed));
+        if (votes >= quorum_u32) return .committed;
+        if (votes + hopes < quorum_u32) return .rejected;
+        return .none;
+    }
+
+    fn predictedStatus(before: state.OpStatus, fate: state.OpStatus) state.OpStatus {
+        return if (before != .none) before else fate;
+    }
+
+    fn notePersistError(self: *IndexLogic, err: PersistError) void {
+        if (isTransientWalError(err)) {
+            self.wal_backpressured = true;
+        } else {
+            self.wal_fatal = err;
+        }
+    }
+
+    fn snapshotHost(self: *IndexLogic, ctx: WalContext) snapshot.Host {
+        return .{
+            .ctrl = self.ctrl,
+            .ring = ctx.ring,
+            .log = ctx.log,
+            .ring_idx = ctx.ring_idx,
+            .index_idx = self.index_idx,
+            .data_sets = &.{},
+            .logs = &.{},
+        };
+    }
+
+    fn activeWindow(self: *IndexLogic, host: u8) ?*snapshot.CompositeWriter {
+        const ctx = self.wal_ctx orelse return null;
+        const window = if (ctx.snapshots.window) |*w| w else return null;
+        if (window.new.host_idx != host or window.new.index_idx != self.index_idx) return null;
+        return window;
+    }
+
+    /// The single shared persistence point for tagged consensus WAL entries:
+    /// live authoring, mirror acceptance, terminal verdicts, and (in Phase 5)
+    /// catch-up installation all append through here.
+    ///
+    /// A pair with no live writer is a cold/fixture pair with no durable WAL
+    /// attached yet and is left unpersisted. Transient refusals return the
+    /// error with no state change; fatal refusals are recorded in `wal_fatal`
+    /// and propagate so the thread stops serving.
+    pub fn persistEntry(self: *IndexLogic, host: u8, entry: wal.ConsensusEntry) PersistError!void {
+        if (self.wal_fatal) |err| return err;
+        if (host >= self.logs.len) {
+            self.wal_fatal = error.InvalidStateIdx;
+            return error.InvalidStateIdx;
+        }
+        if (entry.kind == .verdict and entry.status == .none) {
+            self.wal_fatal = error.InvalidStateIdx;
+            return error.InvalidStateIdx;
+        }
+
+        if (self.activeWindow(host)) |window| {
+            const ctx = self.wal_ctx.?;
+            const encoded = wal.encodeConsensusEntry(self.ctrl.allocator, entry) catch {
+                self.wal_fatal = error.OutOfMemory;
+                return error.OutOfMemory;
+            };
+            defer self.ctrl.allocator.free(encoded);
+            window.write(self.snapshotHost(ctx), entry.slice, encoded) catch |err| {
+                self.notePersistError(err);
+                return err;
+            };
+            self.wal_backpressured = false;
+            return;
+        }
+
+        const writer = self.ctrl.walWriterFor(host, self.index_idx) catch |err| switch (err) {
+            error.WalOpen => return,
+        };
+        _ = wal.appendConsensusEntry(self.ctrl.allocator, writer, entry, .normal) catch |err| {
+            self.notePersistError(err);
+            return err;
+        };
+        self.wal_backpressured = false;
+        if (self.wal_ctx) |ctx| {
+            snapshot.pumpWalFlush(self.snapshotHost(ctx), writer);
+        }
+    }
+
+    /// Shared persist-record helper: appends one canonical `encodeLogBody`
+    /// body with its current status to `host`'s pair WAL.
+    pub fn persistRecord(
+        self: *IndexLogic,
+        host: u8,
+        slice: u128,
+        position: u64,
+        status: wal.ConsensusStatus,
+        body: []const u8,
+    ) PersistError!void {
+        return self.persistEntry(host, .{
+            .kind = .record,
+            .slice = slice,
+            .position = position,
+            .status = status,
+            .body = body,
+        });
+    }
+
+    /// The single catch-up installation entry point used by the requester.
+    ///
+    /// Only authoritative terminal positions (`committed` or `rejected`) are
+    /// installed. The record is validated as a canonical `encodeLogBody`
+    /// body, persisted as a terminal `record` WAL entry before any placement
+    /// or apply, and placed at its canonical position (or the next tail
+    /// position for a self-authored new-epoch continuation). It never calls
+    /// `notePlaced`, creates delivery hopes, votes, or emits `OP_DECISION`:
+    /// the carried terminal status is written directly into the status slot.
+    /// The normal `applyBatch` path then applies it, including the rejected
+    /// mutating branch, foreign-log apply and restart wait reconciliation.
+    pub fn installCatchUpRecord(
+        self: *IndexLogic,
+        host: u8,
+        slice: u128,
+        terminal_status: u8,
+        body: []const u8,
+    ) CatchUpInstallError!CatchUpInstallResult {
+        if (host >= self.logs.len) return error.InvalidBody;
+        if (self.wal_fatal) |err| return err;
+
+        const status: state.OpStatus = switch (terminal_status) {
+            1 => .committed,
+            2 => .rejected,
+            else => return error.InvalidStatus,
+        };
+        const wal_status: wal.ConsensusStatus = switch (status) {
+            .committed => .committed,
+            .rejected => .rejected,
+            .none => return error.InvalidStatus,
+        };
+
+        if (body.len == 0 or body.len > cluster_transport.FRAME_CAP) return error.InvalidBody;
+        if (self.logs.len > 256) return error.InvalidBody;
+        var frontier: [256]u128 = undefined;
+        var reader = binary.Reader.init(body);
+        const decoded = decodeLogBody(&reader, frontier[0..self.logs.len]) catch return error.InvalidBody;
+        var canonical_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+        var canonical_writer = binary.Writer.init(&canonical_buf);
+        const envelope: ?Envelope = if (decoded.envelope) |e| .{
+            .start_state_idx = e.start_state_idx,
+            .no_of_decisions = e.no_of_decisions,
+            .decisions = e.decisions,
+        } else null;
+        encodeLogBody(&canonical_writer, decoded.op, envelope) catch return error.InvalidBody;
+        if (canonical_writer.pos != body.len or
+            !std.mem.eql(u8, canonical_buf[0..canonical_writer.pos], body))
+        {
+            return error.InvalidBody;
+        }
+        const kind = tagOf(decoded.op);
+        const log = &self.logs[host];
+
+        // Exact slice/position already present: verify body/status and skip
+        // duplicates or install the authoritative terminal on an undecided
+        // position. A conflicting terminal fails before any mutation.
+        if (retainedLogPosition(log, slice)) |pos| {
+            const current = log.status.retainedAt(pos) orelse return error.ConflictingStatus;
+            if (current.status != .none and current.status != status) return error.ConflictingStatus;
+            if (log.ring.retainedAt(pos)) |existing| {
+                if (existing.kind != kind) return error.ConflictingRecord;
+                if (existing.body.len != 0 and !std.mem.eql(u8, existing.body, body)) {
+                    return error.ConflictingRecord;
+                }
+            }
+            if (current.status == status) {
+                try self.applyBatch(host);
+                return .{ .outcome = .duplicate, .position = pos };
+            }
+            if (pos < log.status.head) return error.ConflictingStatus;
+            const slot = log.statusAt(pos);
+            try self.persistVerdictOnce(host, pos, slot, status);
+            slot.decide(status);
+            if (slot.status != status) return error.ConflictingStatus;
+            log.noteDecided(pos);
+            try self.applyBatch(host);
+            return .{ .outcome = .updated, .position = pos };
+        }
+
+        // A covered/applied horizon already accounts for this slice.
+        if (self.states[host].applied.len > host) {
+            if (slice <= self.states[host].applied[host]) {
+                return .{ .outcome = .stale };
+            }
+        }
+
+        const placement = locateRecordPlacement(log, slice, null);
+        switch (placement.kind) {
+            .duplicate => unreachable,
+            .stale => return .{ .outcome = .stale, .position = placement.position },
+            .gap => return error.Gap,
+            .place => {},
+        }
+        if (!log.canAccept()) return error.Backpressured;
+
+        const buffer = self.ctrl.allocOpBuffer(self.consensus) catch |err| return err;
+        if (body.len > buffer.len) {
+            self.ctrl.freeOpBuffer(self.consensus, buffer);
+            return error.InvalidBody;
+        }
+        @memcpy(buffer[0..body.len], body);
+        var owns_buffer = true;
+        errdefer if (owns_buffer) self.ctrl.freeOpBuffer(self.consensus, buffer);
+
+        // Durable before placement/apply. Existing records were handled
+        // above and are never rewritten.
+        try self.persistRecord(host, slice, placement.position, wal_status, buffer[0..body.len]);
+
+        if (placement.seed) log.beginEpochAt(placement.position);
+        const pushed = log.pushSlot(0);
+        std.debug.assert(pushed.pos == placement.position);
+        log.entry(pushed.pos).* = .{
+            .slice = slice,
+            .body = buffer[0..body.len],
+            .kind = kind,
+        };
+        owns_buffer = false;
+        pushed.slot.decide(status);
+        pushed.slot.verdict_written = true;
+        log.noteDecided(pushed.pos);
+
+        try self.applyBatch(host);
+        return .{ .outcome = .installed, .position = pushed.pos };
+    }
+
+    /// Appends one verdict entry unless the runtime-only per-slot marker says
+    /// this position's terminal transition is already durable.
+    fn persistVerdictOnce(
+        self: *IndexLogic,
+        host: u8,
+        pos: u64,
+        slot: *state.StatusSlot,
+        status: state.OpStatus,
+    ) PersistError!void {
+        if (slot.verdict_written or status == .none) return;
+        const log = &self.logs[host];
+        const slice = if (log.ring.retainedAt(pos)) |entry| entry.slice else 0;
+        try self.persistEntry(host, .{
+            .kind = .verdict,
+            .slice = slice,
+            .position = pos,
+            .status = consensusStatusOf(status),
+            .body = &.{},
+        });
+        slot.verdict_written = true;
+    }
+
+    /// The status a mirrored record is written with: deterministic `Nop`/`Base`
+    /// and dev immediate commits are terminal; ordinary records start `none`.
+    pub fn mirroredRecordStatus(self: *const IndexLogic, op: LogOp) wal.ConsensusStatus {
+        if (self.isDev()) return .committed;
+        return switch (op) {
+            .nop, .base => .committed,
+            else => .none,
+        };
+    }
+
+    /// Releases the operation buffers of plans that were refused before commit.
+    pub fn freePlans(self: *IndexLogic, plans: []const Plan) void {
+        for (plans) |plan| {
+            if (plan.body.len != 0) self.ctrl.freeOpBuffer(self.consensus, plan.body);
+        }
+    }
+
+    /// Clears a carrier whose record did not commit, so a later batch can
+    /// rebuild the same envelope instead of leaving it permanently pending.
+    pub fn cancelCarrier(self: *IndexLogic, position: u64) void {
+        if (self.carrier.position == position) self.carrier = .{};
     }
 
     fn isDev(self: *const IndexLogic) bool {
@@ -2525,9 +3142,53 @@ pub const IndexLogic = struct {
     /// Puts the planned positions on both rings. In `dev` the record applies
     /// immediately and its slot leaves the ring; otherwise the status is
     /// settled by `placed` and application waits for the decision path.
+    ///
+    /// Every plan's record entry (and any immediate terminal verdict) is made
+    /// durable before the first ring position is exposed. A refusal leaves the
+    /// logs untouched; the caller retains ownership of `plans` on failure.
     pub fn commitMutation(self: *IndexLogic, plans: []const Plan, placed: u16, tick: u64) void {
+        self.commitMutationStrict(plans, placed, tick) catch {};
+    }
+
+    pub fn commitMutationStrict(
+        self: *IndexLogic,
+        plans: []const Plan,
+        placed: u16,
+        tick: u64,
+    ) PersistError!void {
+        if (self.wal_fatal) |err| return err;
         const dev = self.isDev();
         const q = self.quorum();
+        const ordinary_fate = fateStatus(0, placed, q);
+
+        // 1. Make every record durable before exposing any position.
+        for (plans) |plan| {
+            const direct_terminal = dev or plan.kind == .nop or plan.kind == .base;
+            const status: wal.ConsensusStatus = if (direct_terminal) .committed else .none;
+            try self.persistRecord(
+                plan.host,
+                plan.slice,
+                plan.position,
+                status,
+                plan.body,
+            );
+        }
+
+        // 2. Ordinary records are appended with status `none`; an immediate
+        //    terminal transition from placement (single-replica quorum or
+        //    delivery-loss rejection) gets its separate verdict durable too.
+        if (!dev and ordinary_fate != .none) {
+            for (plans) |plan| {
+                if (plan.kind == .nop or plan.kind == .base) continue;
+                try self.persistEntry(plan.host, .{
+                    .kind = .verdict,
+                    .slice = plan.slice,
+                    .position = plan.position,
+                    .status = consensusStatusOf(ordinary_fate),
+                    .body = &.{},
+                });
+            }
+        }
 
         for (plans) |plan| {
             const log = &self.logs[plan.host];
@@ -2543,8 +3204,10 @@ pub const IndexLogic = struct {
 
             if (dev) {
                 pushed.slot.decide(.committed);
+                pushed.slot.verdict_written = true;
             } else if (plan.kind == .nop or plan.kind == .base) {
                 pushed.slot.decide(.committed);
+                pushed.slot.verdict_written = true;
             } else {
                 pushed.slot.notePlaced(placed, q);
                 if (pushed.slot.status == .none) {
@@ -2552,6 +3215,7 @@ pub const IndexLogic = struct {
                 } else if (pushed.slot.status == .rejected) {
                     log.counters.rejected_by_delivery_loss += 1;
                 }
+                if (pushed.slot.status != .none) pushed.slot.verdict_written = true;
             }
             if (plan.kind == .base) log.base_seq = plan.slice;
 
@@ -2590,6 +3254,7 @@ pub const IndexLogic = struct {
     }
 
     pub fn expireInflight(self: *IndexLogic, tick: u64) u16 {
+        if (self.wal_fatal != null) return 0;
         const own = self.ownHost();
         const log = &self.logs[own];
         const limit = self.ctrl.cfg.inflight_timeout_ticks;
@@ -2600,6 +3265,10 @@ pub const IndexLogic = struct {
             const slot = log.statusAt(pos);
             if (tick -% slot.placed_tick <= limit) break;
             if (slot.status != .none) continue;
+            self.persistVerdictOnce(own, pos, slot, .rejected) catch |err| {
+                if (isTransientWalError(err)) break;
+                return rejected;
+            };
             slot.decide(.rejected);
             log.counters.rejected_by_timeout += 1;
             log.noteDecided(pos);
@@ -3000,13 +3669,37 @@ pub const IndexLogic = struct {
         voter: u8,
         decision: cluster_transport.DecisionPayload,
     ) void {
+        self.onDecisionStrict(host, voter, decision) catch {};
+    }
+
+    pub fn onDecisionStrict(
+        self: *IndexLogic,
+        host: u8,
+        voter: u8,
+        decision: cluster_transport.DecisionPayload,
+    ) PersistError!void {
+        if (self.wal_fatal) |err| return err;
         const log = &self.logs[host];
         const pos = log.positionOfSlice(decision.state_id) orelse return;
 
         const slot = log.statusAt(pos);
         const before = slot.status;
+        const q = self.quorum();
+        var predicted = before;
         switch (decision.decision) {
-            .confirmed => slot.confirm(voter, self.quorum()),
+            .confirmed => {
+                const new_confirmed = slot.confirmed | state.mirrorBit(voter);
+                predicted = predictedStatus(before, fateStatus(new_confirmed, slot.hopes, q));
+            },
+            .rejected_update_yourself => return,
+            else => predicted = predictedStatus(before, .rejected),
+        }
+        if (before == .none and predicted != .none) {
+            try self.persistVerdictOnce(host, pos, slot, predicted);
+        }
+
+        switch (decision.decision) {
+            .confirmed => slot.confirm(voter, q),
             .rejected_update_yourself => return,
             else => slot.decide(.rejected),
         }
@@ -3042,11 +3735,28 @@ pub const IndexLogic = struct {
     /// A delivery task lost for good. The hope it represented leaves the
     /// numbers, and the position may now be out of quorum reach.
     pub fn onLostTask(self: *IndexLogic, host: u8, position: u64, voter: u8) void {
+        self.onLostTaskStrict(host, position, voter) catch {};
+    }
+
+    pub fn onLostTaskStrict(self: *IndexLogic, host: u8, position: u64, voter: u8) PersistError!void {
+        if (self.wal_fatal) |err| return err;
         const log = &self.logs[host];
         if (position < log.status.head or position >= log.status.tail) return;
 
         const slot = log.statusAt(position);
         const before = slot.status;
+        const q = self.quorum();
+        const quorum_u32: u32 = q;
+        var predicted = before;
+        const confirmed = (slot.confirmed & state.mirrorBit(voter)) != 0;
+        if (before == .none and !confirmed and slot.hopes != 0) {
+            const votes: u32 = slot.votes();
+            if (1 + votes + (slot.hopes - 1) < quorum_u32) predicted = .rejected;
+        }
+        if (before == .none and predicted != .none) {
+            try self.persistVerdictOnce(host, position, slot, predicted);
+        }
+
         const is_restart_probe = host == self.restart.host and
             self.restart.phase == .isolating and
             self.restart_probe.planned_isolate_host == host and
@@ -3056,7 +3766,7 @@ pub const IndexLogic = struct {
         {
             self.restart_probe.isolate_reject = .link_loss;
         }
-        slot.loseTask(voter, self.quorum());
+        slot.loseTask(voter, q);
         if (before == .none and slot.status == .rejected) {
             log.counters.rejected_by_delivery_loss += 1;
             log.noteDecided(position);
@@ -3072,9 +3782,37 @@ pub const IndexLogic = struct {
         host: u8,
         envelope: cluster_transport.EnvelopeView,
     ) void {
+        self.onEnvelopeStrict(host, envelope) catch {};
+    }
+
+    pub fn onEnvelopeStrict(
+        self: *IndexLogic,
+        host: u8,
+        envelope: cluster_transport.EnvelopeView,
+    ) PersistError!void {
+        if (self.wal_fatal) |err| return err;
         const log = &self.logs[host];
-        var i: usize = 0;
         const count: usize = envelope.no_of_decisions;
+
+        // First pass: make every transition's verdict durable, without
+        // mutating any status. A transient refusal mid-pass leaves the earlier
+        // markers set and the statuses untouched, so a retry skips the already
+        // written verdicts and completes the rest.
+        var p: usize = 0;
+        while (p < count) : (p += 1) {
+            const slice = envelope.start_state_idx + p;
+            const pos = log.positionOfSlice(slice) orelse {
+                if (state.sliceOf(slice) < log.status.head) continue;
+                break;
+            };
+            const bit = (envelope.decisions[p / 8] >> @intCast(p % 8)) & 1;
+            const slot = log.statusAt(pos);
+            if (slot.status == .none) {
+                try self.persistVerdictOnce(host, pos, slot, if (bit == 1) .committed else .rejected);
+            }
+        }
+
+        var i: usize = 0;
         var touched = false;
         while (i < count) : (i += 1) {
             const slice = envelope.start_state_idx + i;
@@ -3162,10 +3900,8 @@ pub const IndexLogic = struct {
     ///
     /// This is also how replicated peer `isolate`, `capture`,
     /// `capture_compensate` and `capture_finish` records reach a restarted host
-    /// in `.awaiting_capture`. The delivery of those records over
-    /// `OP_DELIVER_LOG`, and durable consensus WAL persistence plus
-    /// `IndexLogic.recover(tails)` startup wiring, remain the named
-    /// `replica-catch-up` prerequisite; no second catch-up path is added here.
+    /// in `.awaiting_capture`, whether from live replication or from
+    /// `OP_DELIVER_LOG` catch-up; no second catch-up path is added here.
     pub fn applyBatch(self: *IndexLogic, host: u8) ApplyError!void {
         try self.advanceApply(host);
         if (self.restart.phase != .idle and self.restart.phase != .operational and
@@ -3818,11 +4554,12 @@ pub const IndexLogic = struct {
     }
 
     /// The cold-start replay of section 10: every log's WAL tail is installed
-    /// into the rings, verdicts come back from the envelopes they carry, and
-    /// only records at or below the minimum horizon apply. An unresolved tail
-    /// applies as `rejected`; a tail longer than the ring window keeps the
-    /// newest positions and rejects the rest. The caller has already loaded
-    /// the pair snapshots and installed their consensus sections.
+    /// into the rings, verdicts come back from explicit tagged statuses and
+    /// the envelopes they carry, and only records at or below the minimum
+    /// horizon apply. An unresolved tail applies as `rejected`; a tail longer
+    /// than the ring window keeps the newest positions and rejects the rest.
+    /// The caller has already loaded the pair snapshots and installed their
+    /// consensus sections.
     pub fn recover(self: *IndexLogic, tails: []const RecoveryTail) ApplyError!void {
         self.recovery_pending = true;
         const dev = self.isDev();
@@ -3836,12 +4573,22 @@ pub const IndexLogic = struct {
         // positions that may live on any log.
         for (tails) |tail| {
             if (tail.host >= self.logs.len) return error.CorruptInput;
-            var previous: ?u128 = null;
+            var previous_slice: ?u128 = null;
+            var previous_position: ?u64 = null;
             for (tail.records) |record| {
-                if (previous) |p| {
-                    if (record.slice <= p) return error.CorruptInput;
+                if (tail.has_positions) {
+                    const position = record.position orelse return error.CorruptInput;
+                    if (position == 0) return error.CorruptInput;
+                    if (previous_position) |p| {
+                        if (position <= p) return error.CorruptInput;
+                    }
+                    previous_position = position;
+                } else {
+                    if (previous_slice) |p| {
+                        if (record.slice <= p) return error.CorruptInput;
+                    }
+                    previous_slice = record.slice;
                 }
-                previous = record.slice;
 
                 var r = binary.Reader.init(record.body);
                 var frontier: [256]u128 = undefined;
@@ -3862,8 +4609,26 @@ pub const IndexLogic = struct {
         std.mem.sort(Decision, decisions.items, {}, decisionLessThan);
 
         // 2. The safe watermark. `dev` has no quorum and no bases: everything
-        // it wrote is committed and applies.
-        const low = if (dev) std.math.maxInt(u128) else self.horizon();
+        // it wrote is committed and applies. A fresh clustered store with no
+        // recovered base, terminal cut, or applied horizon yet has no watermark
+        // information either; explicit terminal statuses are authoritative.
+        var low = if (dev) std.math.maxInt(u128) else self.horizon();
+        if (!dev and low == 0) {
+            var has_watermark = false;
+            for (self.logs, 0..) |*log, host| {
+                if (log.base != null) {
+                    has_watermark = true;
+                    break;
+                }
+                if (host >= self.states.len) continue;
+                const st = self.states[host];
+                if (st.terminal != 0 or (st.applied.len > host and st.applied[host] != 0)) {
+                    has_watermark = true;
+                    break;
+                }
+            }
+            if (!has_watermark) low = std.math.maxInt(u128);
+        }
         const keep = window - 1;
 
         for (tails) |tail| {
@@ -3882,10 +4647,33 @@ pub const IndexLogic = struct {
             // never enters a ring, so an undecided isolation it holds cannot
             // apply and cannot cut anything.
             const cut = if (rest.len > keep) rest.len - keep else 0;
+            const kept = rest[cut..];
 
-            for (rest[cut..]) |record| {
+            if (tail.has_positions) {
+                const first_position = kept[0].position orelse return error.CorruptInput;
+                if (first_position == 0) return error.CorruptInput;
+                var expected = first_position;
+                for (kept) |record| {
+                    const position = record.position orelse return error.CorruptInput;
+                    if (position != expected) return error.CorruptInput;
+                    expected = std.math.add(u64, expected, 1) catch return error.CorruptInput;
+                }
+                // Seed the ring at the first retained canonical position so
+                // live frames and catch-up slices line up with the author's
+                // positions after a snapshot restore. A self-authored
+                // new-epoch continuation keeps its old mirrored positions
+                // until finalization resets the log.
+                log.beginEpochAt(first_position);
+            }
+
+            for (kept) |record| {
                 const tag = tagOfRecord(record.body) catch return error.CorruptInput;
                 const pushed = log.pushSlot(0);
+                if (tail.has_positions) {
+                    if (pushed.pos != (record.position orelse return error.CorruptInput)) {
+                        return error.CorruptInput;
+                    }
+                }
                 const entry = log.entry(pushed.pos);
 
                 var copy = try self.ctrl.allocOpBuffer(self.consensus);
@@ -3896,21 +4684,9 @@ pub const IndexLogic = struct {
                 @memcpy(copy[0..record.body.len], record.body);
                 entry.* = .{ .slice = record.slice, .body = copy[0..record.body.len], .kind = tag };
 
-                var status: state.OpStatus = .none;
-                if (findDecision(decisions.items, record.slice)) |known| {
-                    status = known;
-                } else if (tag == .nop or tag == .base) {
-                    status = .committed;
-                } else if (dev) {
-                    status = .committed;
-                } else {
-                    status = .rejected;
-                }
-
-                // Nothing above the watermark applies, whatever its bit says.
-                if (record.slice > low) status = .rejected;
-
+                const status = recoveryStatus(record, tag, dev, decisions.items, low);
                 pushed.slot.decide(status);
+                if (status != .none) pushed.slot.verdict_written = true;
                 log.noteDecided(pushed.pos);
             }
         }
@@ -4415,9 +5191,7 @@ pub const IndexLogic = struct {
     ///
     /// The finish record is delivered by normal replicated peer application
     /// (the same `applyBatch`/`onBatchEnd` path as every other consensus
-    /// record). Catch-up delivery over `OP_DELIVER_LOG` and durable consensus
-    /// WAL persistence with `IndexLogic.recover(tails)` startup wiring remain
-    /// the named `replica-catch-up` prerequisite and are not implemented here.
+    /// record), whether from live replication or `OP_DELIVER_LOG` catch-up.
     pub fn restartCaptureFinish(self: *IndexLogic, lost_host: u8) void {
         if (lost_host != self.restart.host) return;
         switch (self.restart.phase) {
@@ -4435,6 +5209,13 @@ pub const IndexLogic = struct {
         }
     }
 
+    /// The runtime reset generation of `host`'s log. The index layer polls
+    /// this to notice epoch resets without the driver depending on the frame.
+    pub fn logResetGeneration(self: *const IndexLogic, host: u8) u32 {
+        if (host >= self.logs.len or host >= self.log_reset_gen.len) return 0;
+        return self.log_reset_gen[host];
+    }
+
     fn resetLogForEpoch(self: *IndexLogic, host: u8) void {
         const log = &self.logs[host];
         var pos = log.ring.head;
@@ -4444,6 +5225,7 @@ pub const IndexLogic = struct {
             entry.* = .{};
         }
         log.beginEpoch();
+        if (host < self.log_reset_gen.len) self.log_reset_gen[host] +%= 1;
     }
 };
 
@@ -4546,7 +5328,6 @@ pub fn expectOpEqual(expected: LogOp, actual: LogOp) !void {
 }
 
 const config = @import("config.zig");
-const wal = @import("wal.zig");
 
 pub const Fixture = struct {
     tmp: std.testing.TmpDir = undefined,

@@ -126,6 +126,13 @@ pub fn modeOf(wal_cfg: config.Wal) Mode {
 // Record framing
 // ============================================================================
 
+// Outer WAL frame key rule: `state_idx` is the non-decreasing chain revision,
+// not the canonical consensus slice carried inside the opaque `op` bytes. A
+// normal consensus append uses `max(writer.head, entry.slice)`; a late verdict
+// for an already-superseded slice uses the current writer head. During snapshot
+// adoption `CompositeWriter` uses `max(new.head, old.head, slice)` for both
+// writers.
+
 /// The framed length of a record carrying a `data_len`-byte op:
 /// `state_idx` (16 LE bytes) + `uvarint(data_len)` + `data_len`.
 pub fn framedLen(data_len: usize) usize {
@@ -169,6 +176,202 @@ pub fn decodeRecord(bytes: []const u8) !struct { state_idx: u128, op: []const u8
 
     const len: usize = @intCast(op_len.value);
     return .{ .state_idx = state_idx, .op = bytes[start..][0..len], .len = start + len };
+}
+
+// ============================================================================
+// Tagged consensus entries
+// ============================================================================
+
+// Pair mapping: for a consensus entry, a pair `(host_idx, index_idx)` names the
+// consensus log host in `host_idx` (`index_idx` is the index thread's own
+// index). Every index thread appends the accepted records and observed terminal
+// verdicts of every log it mirrors to that log's pair WAL inside its own
+// controller.
+
+/// The magic prefix that tags a consensus entry inside an opaque WAL op.
+pub const consensus_magic = "CLGWAL1\x00";
+/// Alias spelling for callers that prefer the constant convention of `BLOCK`.
+pub const CONSENSUS_MAGIC = consensus_magic;
+
+/// What one tagged consensus entry records.
+pub const ConsensusKind = enum(u8) {
+    /// A log record body with its current status.
+    record = 1,
+    /// A terminal verdict for an existing record position (empty body).
+    verdict = 2,
+};
+
+/// The status carried by a tagged consensus entry.
+pub const ConsensusStatus = enum(u8) {
+    none = 0,
+    committed = 1,
+    rejected = 2,
+};
+
+/// Fixed bytes before the `body_len` uvarint: magic || kind || slice ||
+/// position || status.
+const consensus_fixed_len: usize = 8 + 1 + 16 + 8 + 1;
+
+/// Upper bound on a tagged body that can still fit one WAL frame. The frame
+/// itself adds 16 bytes of state and at most a 3-byte uvarint for any op this
+/// large; the tagged header adds its own fixed bytes and a 3-byte body length.
+pub const MAX_CONSENSUS_BODY: usize = BLOCK_CONTENT - 16 - 3 - consensus_fixed_len - 3;
+
+/// One decoded tagged consensus entry. `body` borrows the op bytes it was
+/// decoded from and is the exact `encodeLogBody` body.
+pub const ConsensusEntry = struct {
+    kind: ConsensusKind,
+    slice: u128,
+    position: u64 = 0,
+    status: ConsensusStatus = .none,
+    body: []const u8 = &.{},
+};
+
+/// One opaque WAL op classified by its tag: untagged bytes are legacy data-set
+/// records and keep the existing startup replay path.
+pub const DecodedEntry = union(enum) {
+    legacy: []const u8,
+    consensus: ConsensusEntry,
+};
+
+/// The encoded length of a tagged entry carrying a `body_len`-byte body.
+pub fn consensusEntryLen(body_len: usize) usize {
+    return consensus_fixed_len + binary.uvarintLen(@as(u64, @intCast(body_len))) + body_len;
+}
+
+/// Encodes one tagged consensus entry:
+/// `magic: 8 || kind: 1 || slice: u128le || position: u64le || status: 1 ||
+/// body_len: uvarint || body`.
+///
+/// The body is copied verbatim: it is the exact `encodeLogBody` result. The
+/// caller owns the returned bytes.
+pub fn encodeConsensusEntry(allocator: std.mem.Allocator, entry: ConsensusEntry) ![]u8 {
+    const body_len: u64 = @intCast(entry.body.len);
+    const out = try allocator.alloc(u8, consensusEntryLen(entry.body.len));
+    errdefer allocator.free(out);
+
+    @memcpy(out[0..consensus_magic.len], consensus_magic);
+    out[consensus_magic.len] = @backingInt(entry.kind);
+    _ = binary.putU128(out[9..25], entry.slice) catch unreachable;
+    _ = binary.putScalar(out[25..33], entry.position) catch unreachable;
+    out[33] = @backingInt(entry.status);
+    const len_len = binary.putUvarint(out[consensus_fixed_len..], body_len) catch unreachable;
+    @memcpy(out[consensus_fixed_len + len_len ..][0..entry.body.len], entry.body);
+    return out;
+}
+
+/// Whether `op` begins with the consensus magic tag.
+pub fn isTaggedConsensus(op: []const u8) bool {
+    return op.len >= consensus_magic.len and std.mem.eql(u8, op[0..consensus_magic.len], consensus_magic);
+}
+
+/// Strict decode of one tagged consensus entry.
+///
+/// Bad magic, an unknown kind, an invalid status, a truncated header or body,
+/// an oversized body, a noncanonical body-length varint or trailing bytes after
+/// the body are all `CorruptInput`. The returned body borrows `op`.
+pub fn decodeConsensusEntry(op: []const u8) !ConsensusEntry {
+    if (!isTaggedConsensus(op)) return error.CorruptInput;
+    if (op.len < consensus_fixed_len) return error.CorruptInput;
+
+    const kind = std.enums.fromInt(ConsensusKind, op[8]) orelse return error.CorruptInput;
+    const slice = binary.getU128(op[9..25]) catch return error.CorruptInput;
+    const position = binary.getScalar(u64, op[25..33]) catch return error.CorruptInput;
+    const status = std.enums.fromInt(ConsensusStatus, op[33]) orelse return error.CorruptInput;
+
+    const body_len_raw = binary.getUvarint(op[consensus_fixed_len..]) catch return error.CorruptInput;
+    if (binary.uvarintLen(body_len_raw.value) != body_len_raw.len) return error.CorruptInput;
+    const body_len = std.math.cast(usize, body_len_raw.value) orelse return error.CorruptInput;
+    if (body_len > MAX_CONSENSUS_BODY) return error.CorruptInput;
+
+    const body_start = consensus_fixed_len + body_len_raw.len;
+    if (body_len > op.len - body_start) return error.CorruptInput;
+    if (body_start + body_len != op.len) return error.CorruptInput;
+
+    return .{
+        .kind = kind,
+        .slice = slice,
+        .position = position,
+        .status = status,
+        .body = op[body_start..][0..body_len],
+    };
+}
+
+/// Classifies one opaque WAL op. Untagged bytes are legacy data-set records;
+/// a tagged op is decoded strictly, so a malformed tagged entry propagates
+/// `CorruptInput` instead of silently falling back to legacy replay.
+pub fn decodeEntry(op: []const u8) !DecodedEntry {
+    if (!isTaggedConsensus(op)) return .{ .legacy = op };
+    return .{ .consensus = try decodeConsensusEntry(op) };
+}
+
+/// How an append chooses the outer WAL frame's `state_idx`.
+pub const ConsensusAppendMode = enum {
+    /// Normal append: `max(writer.head, entry.slice)`.
+    normal,
+    /// Late verdict for an already-superseded slice: the current writer head,
+    /// so the outer chain never moves backwards.
+    late_verdict,
+};
+
+/// The outer WAL frame key for a consensus append.
+pub fn consensusAppendState(writer: *const WalWriteFile, entry: ConsensusEntry, mode: ConsensusAppendMode) u128 {
+    return switch (mode) {
+        .normal => @max(writer.head, entry.slice),
+        .late_verdict => writer.head,
+    };
+}
+
+/// Appends one tagged consensus entry through a log host's pair writer.
+///
+/// The outer frame key follows the shared WAL chain rule; the canonical slice
+/// rides inside the tagged op. The entry's own `kind` is encoded verbatim.
+pub fn appendConsensusEntry(
+    allocator: std.mem.Allocator,
+    writer: *WalWriteFile,
+    entry: ConsensusEntry,
+    mode: ConsensusAppendMode,
+) !u128 {
+    const encoded = try encodeConsensusEntry(allocator, entry);
+    defer allocator.free(encoded);
+
+    const state_idx = consensusAppendState(writer, entry, mode);
+    try writer.write(state_idx, writer.head, encoded);
+    return state_idx;
+}
+
+/// Appends a `record` entry using `max(writer.head, entry.slice)`.
+pub fn appendConsensusRecord(
+    allocator: std.mem.Allocator,
+    writer: *WalWriteFile,
+    entry: ConsensusEntry,
+) !u128 {
+    var tagged = entry;
+    tagged.kind = .record;
+    return appendConsensusEntry(allocator, writer, tagged, .normal);
+}
+
+/// Appends a `verdict` entry using `max(writer.head, entry.slice)`.
+pub fn appendConsensusVerdict(
+    allocator: std.mem.Allocator,
+    writer: *WalWriteFile,
+    entry: ConsensusEntry,
+) !u128 {
+    var tagged = entry;
+    tagged.kind = .verdict;
+    return appendConsensusEntry(allocator, writer, tagged, .normal);
+}
+
+/// Appends a late `verdict` entry at the current writer head rather than
+/// moving the outer chain backwards for an already-superseded slice.
+pub fn appendLateConsensusVerdict(
+    allocator: std.mem.Allocator,
+    writer: *WalWriteFile,
+    entry: ConsensusEntry,
+) !u128 {
+    var tagged = entry;
+    tagged.kind = .verdict;
+    return appendConsensusEntry(allocator, writer, tagged, .late_verdict);
 }
 
 // ============================================================================

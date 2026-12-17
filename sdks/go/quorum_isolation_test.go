@@ -3,6 +3,7 @@
 package mpy6a
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -149,17 +150,209 @@ func TestQuorumIsolationLossOfQuorumRefusal(t *testing.T) {
 }
 
 // TestQuorumIsolationLossOfQuorumPostRecoveryPhantom covers the post-recovery
-// half of Phase 6 scenario 3. It stays skipped until replica catch-up/rejoin
-// through OP_DELIVER_LOG is wired.
+// half of Phase 6 scenario 3. After H2/H3 return and catch up, no compensation
+// carries the unsuccessful Create marker, and the later compensation of the
+// session with the unsuccessful Append carries only the confirmed chunks.
 func TestQuorumIsolationLossOfQuorumPostRecoveryPhantom(t *testing.T) {
-	t.Skip("loss-of-quorum post-recovery phantom assertion requires the recorded replica-catch-up prerequisite: OP_DELIVER_LOG delivery and durable consensus WAL record recovery through IndexLogic.recover(tails) are not wired; src/cluster_transport.zig defines OP_DELIVER_LOG (0x10), OP_DELIVER_LOG_RESPONSE (0x11), and OP_DELIVER_LOG_COMMIT (0x12), but src/index.zig leaves missing records at 'consensus record gap' and src/consensus_driver.zig recover(tails) has no production caller; expected after H2/H3 return and recovery no compensation with the unsuccessful Create marker payload, and a later compensation of the unsuccessful Append containing only previously confirmed chunks and not the unconfirmed tail")
+	listener, deliveries, errs := startLifecycleListener(t)
+	cfg, sup := lifecycleStartCluster(t, listener)
+	creator := lifecycleConnectCreator(t, cfg, sup, quorumIsolationHostH1)
+
+	confirmedCreate := []byte("quorum-loss-confirmed-create-chunk")
+	confirmedAppend := []byte("quorum-loss-confirmed-append-chunk")
+	session, err := creator.Create(acceptanceCompensatorName, confirmedCreate)
+	if err != nil {
+		t.Fatalf("create session while quorum is healthy: %v\n%s", err, sup.dumpLogs())
+	}
+	originalID := session.OriginalID()
+	if err := session.Append(confirmedAppend); err != nil {
+		t.Fatalf("append confirmed chunk while quorum is healthy: %v\n%s", err, sup.dumpLogs())
+	}
+
+	linkBaseline := sup.hosts[quorumIsolationHostH1].logs.mark()
+	sup.kill(t, quorumIsolationHostH2)
+	sup.kill(t, quorumIsolationHostH3)
+	quorumWaitPeerLinkDied(
+		t, cfg, sup, quorumIsolationHostH1, quorumIsolationHostH2, linkBaseline,
+	)
+	quorumWaitPeerLinkDied(
+		t, cfg, sup, quorumIsolationHostH1, quorumIsolationHostH3, linkBaseline,
+	)
+
+	operationBound := cfg.silenceWindow()
+
+	unconfirmedCreateMarker := []byte("quorum-loss-unconfirmed-create-marker")
+	createCtx, cancelCreate := context.WithTimeout(context.Background(), operationBound)
+	created, createErr := creator.CreateContext(
+		createCtx, acceptanceCompensatorName, unconfirmedCreateMarker,
+	)
+	cancelCreate()
+	if created != nil {
+		t.Fatalf("new Create during quorum loss returned a session handle\n%s", sup.dumpLogs())
+	}
+	quorumAssertOperationNotConfirmed(t, "new Create during quorum loss", createErr)
+
+	unconfirmedAppendTail := []byte("quorum-loss-unconfirmed-append-tail-marker")
+	appendCtx, cancelAppend := context.WithTimeout(context.Background(), operationBound)
+	appendErr := session.AppendContext(appendCtx, unconfirmedAppendTail)
+	cancelAppend()
+	quorumAssertOperationNotConfirmed(t, "Append during quorum loss", appendErr)
+
+	restartBaselines := make([]int, len(sup.hosts))
+	for i := range sup.hosts {
+		restartBaselines[i] = sup.hosts[i].logs.mark()
+	}
+	sup.restart(t, quorumIsolationHostH2)
+	sup.restart(t, quorumIsolationHostH3)
+	lifecycleWaitPeerLinksFrom(t, cfg, sup, restartBaselines)
+
+	// Connection loss queues the session from the recovered local state. Any
+	// compensation observed after recovery must never carry the unsuccessful
+	// Create marker or the unconfirmed Append tail.
+	if err := creator.Close(); err != nil {
+		t.Fatalf("close creator connection: %v\n%s", err, sup.dumpLogs())
+	}
+	deadline := time.Now().Add(cfg.silenceWindow())
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			t.Fatalf("no compensation for the confirmed session after quorum recovery\n%s", sup.dumpLogs())
+		}
+		delivery := lifecycleAwaitDelivery(
+			t, sup, deliveries, errs, remaining,
+			"compensation after unsuccessful Append",
+		)
+		if bytes.Contains(delivery.stored, unconfirmedCreateMarker) {
+			t.Fatalf("compensation contains the unsuccessful Create marker payload")
+		}
+		if bytes.Contains(delivery.stored, unconfirmedAppendTail) {
+			t.Fatalf("compensation contains the unconfirmed Append tail")
+		}
+		if delivery.session.OriginalID() != originalID {
+			t.Fatalf(
+				"unexpected compensation original id %x, want confirmed session %x",
+				delivery.session.OriginalID(), originalID,
+			)
+		}
+		acceptanceVerifyDelivery(
+			t, delivery, acceptanceCompensatorName, originalID, 0,
+			confirmedCreate, confirmedAppend,
+		)
+		if err := delivery.session.Close(); err != nil {
+			t.Fatalf("close delivered session: %v\n%s", err, sup.dumpLogs())
+		}
+		break
+	}
+	assertSilenceWindowNoDelivery(t, cfg, deliveries, func() string {
+		return sup.dumpLogs()
+	})
 }
 
-// TestQuorumIsolationHostReturnSelfIsolate covers Phase 6 scenario 1: return
-// of a failed host with self_isolate in a new epoch. It stays skipped until
-// production isolation, capture, and startup/self-isolate wiring exist.
+// TestQuorumIsolationHostReturnSelfIsolate covers Phase 6 scenario 1: a failed
+// host returns with self_isolate in a new epoch, catches up the finished
+// survivor chain, leaves its wait branch through normal apply/finish, and does
+// not redeliver the already compensated session.
 func TestQuorumIsolationHostReturnSelfIsolate(t *testing.T) {
-	t.Skip("return of failed host (self_isolate in new epoch) requires the recorded replica-catch-up prerequisite: replicated peer record delivery via OP_DELIVER_LOG and durable consensus WAL record recovery through IndexLogic.recover(tails) are not wired in src/index.zig and src/consensus_driver.zig; expected H1 to wait for the active chain finalization without redelivering the session, observed via isolation_start/isolation_capture_finish/isolation_finish/self_isolate structured logs and silenceWindow")
+	listener, deliveries, errs := startLifecycleListener(t)
+	cfg, sup := lifecycleStartCluster(t, listener)
+
+	const lostHost = quorumIsolationHostH1
+	creator := lifecycleConnectCreator(t, cfg, sup, lostHost)
+	createChunk := []byte("return-self-isolate-create-chunk")
+	appendChunk := []byte("return-self-isolate-append-chunk")
+
+	session, err := creator.Create(acceptanceCompensatorName, createChunk)
+	if err != nil {
+		t.Fatalf("create session on H1: %v\n%s", err, sup.dumpLogs())
+	}
+	originalID := session.OriginalID()
+	if err := session.Append(appendChunk); err != nil {
+		t.Fatalf("append chunk on H1: %v\n%s", err, sup.dumpLogs())
+	}
+	lifecycleSyncReplicasBeforeKill(t, cfg, sup, creator, lostHost)
+
+	baselines := make([]int, len(sup.hosts))
+	for i := range sup.hosts {
+		baselines[i] = sup.hosts[i].logs.mark()
+	}
+	sup.kill(t, lostHost)
+	lifecycleAssertSurvivorChainLogs(t, cfg, sup, baselines, lostHost, "capture", "1")
+
+	delivery := lifecycleAwaitDelivery(
+		t, sup, deliveries, errs, cfg.silenceWindow(),
+		"compensation after survivor capture chain",
+	)
+	acceptanceVerifyDelivery(
+		t, delivery, acceptanceCompensatorName, originalID, 0,
+		createChunk, appendChunk,
+	)
+	if err := delivery.session.Close(); err != nil {
+		t.Fatalf("close delivered session: %v\n%s", err, sup.dumpLogs())
+	}
+
+	restartBaselines := make([]int, len(sup.hosts))
+	for i := range sup.hosts {
+		restartBaselines[i] = sup.hosts[i].logs.mark()
+	}
+	sup.restart(t, lostHost)
+	// Only the restarted host opens new links; the survivors' peer links
+	// stayed up throughout (and their earlier link records precede the
+	// restart baseline).
+	linkCtx, cancelLinks := context.WithDeadline(
+		context.Background(),
+		time.Now().Add(cfg.silenceWindow()),
+	)
+	for peer := 0; peer < len(sup.hosts); peer++ {
+		if peer == lostHost {
+			continue
+		}
+		wantPeer := strconv.Itoa(peer)
+		label := fmt.Sprintf("H%d re-established peer link to H%d", lostHost+1, peer+1)
+		if _, err := sup.hosts[lostHost].logs.waitForRecord(
+			linkCtx, restartBaselines[lostHost], label,
+			func(r clusterLogRecord) bool {
+				if r.fieldString("host_idx") != wantPeer {
+					return false
+				}
+				return r.Message == "peer link established" ||
+					r.Message == "peer link up" ||
+					r.eventName() == "peer link established" ||
+					r.eventName() == "peer link up"
+			},
+		); err != nil {
+			cancelLinks()
+			t.Fatalf("%s: %v\n%s", label, err, sup.dumpLogs())
+		}
+	}
+	cancelLinks()
+
+	// The returned host catches up the finished survivor chain through normal
+	// apply/finish, observes capture_finish, and completes the wait branch.
+	waitCtx, cancelWait := context.WithDeadline(
+		context.Background(),
+		time.Now().Add(cfg.silenceWindow()+cfg.isolationWindow()),
+	)
+	_, err = sup.hosts[lostHost].logs.waitForRecord(
+		waitCtx, restartBaselines[lostHost],
+		"H1 catch-up applied survivor capture_finish",
+		func(r clusterLogRecord) bool {
+			return clusterLogRecordMatchesEvent(r, clusterLogEventCaptureFinish) &&
+				r.fieldString("lost_host_id") == strconv.Itoa(lostHost) &&
+				r.fieldString("phase") == "apply" &&
+				r.fieldString("outcome") == "applied"
+		},
+	)
+	cancelWait()
+	if err != nil {
+		t.Fatalf("H1 capture_finish after return: %v\n%s", err, sup.dumpLogs())
+	}
+	lifecycleWaitSelfIsolateComplete(
+		t, cfg, sup, lostHost, restartBaselines[lostHost],
+		"H1 self_isolate completion after return",
+	)
+	assertSilenceWindowNoDelivery(t, cfg, deliveries, func() string {
+		return sup.dumpLogs()
+	})
 }
 
 // TestQuorumIsolationHostFailureQueuedSession covers Phase 6 scenario 2: a
@@ -287,6 +480,11 @@ func TestQuorumIsolationFastRestartWithoutNeighborIsolation(t *testing.T) {
 	)
 
 	sup.kill(t, quorumIsolationHostH1)
+	// The seeded snapshot/wal pair is a manually crafted test fixture, so the
+	// dead host's battery area from the previous live tag-0 WAL would otherwise
+	// be walked as the new tag-4 file's crash chain. Drop the dead host's
+	// battery sidecars before restarting it on the seeded tag.
+	acceptanceRemoveShm(cfg.hosts[quorumIsolationHostH1].shmPath)
 	restartBaseline := sup.hosts[quorumIsolationHostH1].logs.mark()
 	sup.restart(t, quorumIsolationHostH1)
 

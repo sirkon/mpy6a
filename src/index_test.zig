@@ -106,6 +106,94 @@ fn walFlushTask(ring_slots: *slots.RingSlots, writer: *wal.WalWriteFile) ?u64 {
     return null;
 }
 
+const OwnedConsensusEntry = struct {
+    kind: wal.ConsensusKind,
+    slice: u128,
+    position: u64,
+    status: wal.ConsensusStatus,
+    body: []u8,
+
+    fn deinit(self: *OwnedConsensusEntry, allocator: std.mem.Allocator) void {
+        allocator.free(self.body);
+    }
+};
+
+fn readConsensusEntries(
+    allocator: std.mem.Allocator,
+    ctrl: *resources.Controller,
+    host: u8,
+    index: u16,
+    tag: u128,
+) ![]OwnedConsensusEntry {
+    var list: std.ArrayList(OwnedConsensusEntry) = .empty;
+    errdefer {
+        for (list.items) |*entry| entry.deinit(allocator);
+        list.deinit(allocator);
+    }
+
+    const reader = try ctrl.walOpenRead(host, index, tag);
+    defer ctrl.walCloseRead(reader);
+    const process = try reader.beginRead(allocator, .read_all);
+    defer reader.endRead(allocator, process);
+
+    var pending = try process.advance();
+    while (!process.done) {
+        if (pending) |request| {
+            const at: posix.off_t = @intCast(request.offset);
+            const res = std.os.linux.pread(reader.fd, request.dst.ptr, request.dst.len, at);
+            const errno = std.os.linux.errno(res);
+            if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
+            process.consume(res);
+            pending = null;
+        }
+        while (try process.nextRecord()) |record| {
+            switch (try wal.decodeEntry(record.op)) {
+                .legacy => {},
+                .consensus => |entry| {
+                    const body = try allocator.dupe(u8, entry.body);
+                    errdefer allocator.free(body);
+                    try list.append(allocator, .{
+                        .kind = entry.kind,
+                        .slice = entry.slice,
+                        .position = entry.position,
+                        .status = entry.status,
+                        .body = body,
+                    });
+                },
+            }
+        }
+        if (process.done) break;
+        pending = try process.advance();
+    }
+    return list.toOwnedSlice(allocator);
+}
+
+fn freeConsensusEntries(allocator: std.mem.Allocator, entries: []OwnedConsensusEntry) void {
+    for (entries) |*entry| entry.deinit(allocator);
+    allocator.free(entries);
+}
+
+fn fillWalToFull(writer: *wal.WalWriteFile) !void {
+    var big: [900]u8 = @splat(0xA5);
+    while (true) {
+        const next = writer.head + 1;
+        writer.write(next, writer.head, &big) catch |err| switch (err) {
+            error.WalFull => break,
+            else => return err,
+        };
+    }
+    // A large record may have needed two buffers while two stayed free. Fill
+    // the remaining slack with one-buffer records until even those refuse.
+    var small: [64]u8 = @splat(0x5A);
+    while (true) {
+        const next = writer.head + 1;
+        writer.write(next, writer.head, &small) catch |err| switch (err) {
+            error.WalFull => return,
+            else => return err,
+        };
+    }
+}
+
 /// Creates (or empties) the WAL file a snapshot would have handed over.
 /// Creation itself is elephant-side (`designs/wal-impl.md` §1.1), so the test
 /// stands in for it.
@@ -158,6 +246,7 @@ pub const ClientFixture = struct {
         self.logic = consensus_driver.IndexLogic.init(&self.ctrl, &self.consensus, &self.set_ptrs, 0);
         self.frame = file.testFrame(&self.ctrl, 1, self.logger, self.set_slice());
         self.frame.logic = &self.logic;
+        self.logic.attachWalContext(&self.frame.snap, &self.ctrl.rings[1], &self.logger.logger, 1);
         self.frame.pool = self.ctrl.clientPool(0);
         self.ctrl.setAccepting(0, true);
     }
@@ -168,6 +257,7 @@ pub const ClientFixture = struct {
     }
 
     pub fn deinit(self: *ClientFixture) void {
+        self.frame.deinitCatchUp();
         self.logic.deinitIsolation();
         for (self.peers[0..self.peers_len]) |*held| self.ctrl.closeSocket(held);
         self.ctrl.unregisterClientFiles(&self.ctrl.rings[1]);
@@ -7889,6 +7979,7 @@ const SurvivorFixture = struct {
         for (self.peer_fds) |fd| {
             if (fd >= 0) _ = std.os.linux.close(fd);
         }
+        self.frame.deinitCatchUp();
         self.logic.deinitIsolation();
         self.ctrl.deinitConsensus(&self.consensus);
         for (&self.sets) |*st| self.ctrl.deinitIndexState(st);
@@ -8628,6 +8719,7 @@ const WideSurvivorFixture = struct {
         for (self.peer_fds) |fd| {
             if (fd >= 0) _ = std.os.linux.close(fd);
         }
+        self.frame.deinitCatchUp();
         self.logic.deinitIsolation();
         self.ctrl.deinitConsensus(&self.consensus);
         for (&self.sets) |*st| self.ctrl.deinitIndexState(st);
@@ -10116,13 +10208,18 @@ fn writeRecoveredStartupPairs(target: *SurvivorFixture, source: *SurvivorFixture
 }
 
 /// Runs the production per-pair recovery boundary for every host pair of the
-/// target index thread and returns the aggregated durable-prior-state outcome.
+/// target index thread, gathers consensus tails and calls `recover` once, then
+/// returns the aggregated durable-prior-state outcome.
 fn recoverStartupPairs(target: *SurvivorFixture) !snapshot.RecoveryOutcome {
     target.logic.beginRecovery();
     var outcome: snapshot.RecoveryOutcome = .{};
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var tails: std.ArrayList(consensus_driver.RecoveryTail) = .empty;
+    defer tails.deinit(std.testing.allocator);
     const hosts = target.cfg.wal.hosts();
     for (0..hosts) |host| {
-        try snapshot.recoverPairIntoWithOutcome(
+        const tail = try snapshot.recoverPairIntoWithOutcomeAndTails(
             &target.ctrl,
             &target.ctrl.rings[1],
             &target.logger.logger,
@@ -10131,9 +10228,55 @@ fn recoverStartupPairs(target: *SurvivorFixture) !snapshot.RecoveryOutcome {
             &target.sets[host],
             target.consensus.logs,
             &outcome,
+            arena.allocator(),
         );
+        if (tail) |value| try tails.append(std.testing.allocator, value);
     }
+    try target.logic.recover(tails.items);
     return outcome;
+}
+
+fn encodeTestLogBody(
+    dst: []u8,
+    op: consensus_driver.LogOp,
+    envelope: ?consensus_driver.Envelope,
+) ![]u8 {
+    var w = binary.Writer.init(dst);
+    try consensus_driver.encodeLogBody(&w, op, envelope);
+    return dst[0..w.pos];
+}
+
+fn writeTaggedTestRecord(
+    writer: *wal.WalWriteFile,
+    op: consensus_driver.LogOp,
+    slice: u128,
+    position: u64,
+    status: wal.ConsensusStatus,
+    body_buf: []u8,
+) !void {
+    const body = try encodeTestLogBody(body_buf, op, null);
+    _ = try wal.appendConsensusRecord(std.testing.allocator, writer, .{
+        .kind = .record,
+        .slice = slice,
+        .position = position,
+        .status = status,
+        .body = body,
+    });
+}
+
+fn writeTaggedTestVerdict(
+    writer: *wal.WalWriteFile,
+    slice: u128,
+    position: u64,
+    status: wal.ConsensusStatus,
+) !void {
+    _ = try wal.appendConsensusVerdict(std.testing.allocator, writer, .{
+        .kind = .verdict,
+        .slice = slice,
+        .position = position,
+        .status = status,
+        .body = &.{},
+    });
 }
 
 fn latestOwnLogOp(f: *SurvivorFixture) !consensus_driver.LogOp {
@@ -11398,7 +11541,7 @@ test "restart after recovered peer mid-chain waits and finalizes on replicated f
     try target.pumpSends();
 }
 
-test "phase 5 adds no catch-up path: OP_DELIVER_LOG frames remain unhandled transport" {
+test "phase 4 every transport op and reserved code is consumed from the delivery cursor" {
     const testing = std.testing;
 
     var replica: file.ReplicaFixture = undefined;
@@ -11409,7 +11552,92 @@ test "phase 5 adds no catch-up path: OP_DELIVER_LOG frames remain unhandled tran
     defer _ = std.os.linux.close(outward[1]);
     const entry = try replica.attach(1, outward);
 
-    const transport_ops = [_]u8{
+    const ops = [_]u8{
+        cluster_transport.OP_DELIVER_LOG,
+        cluster_transport.OP_DELIVER_LOG_RESPONSE,
+        cluster_transport.OP_DELIVER_LOG_COMMIT,
+        cluster_transport.OP_DELIVER_SNAPSHOT,
+        cluster_transport.OP_DELIVER_SNAPSHOT_RESPONSE,
+        cluster_transport.OP_DELIVER_SNAPSHOT_COMMIT,
+        0x16,
+        0x17,
+        0x18,
+        0x19,
+        0x1a,
+        0x1b,
+        0x1c,
+        0x1d,
+        0x1e,
+        0x1f,
+    };
+
+    var payload: [cluster_transport.FRAME_CAP]u8 = undefined;
+    var wire: [cluster_transport.FRAME_CAP]u8 = undefined;
+    var seq_abs: u64 = 0;
+    for (ops) |op| {
+        var plen: usize = 0;
+        switch (op) {
+            cluster_transport.OP_DELIVER_LOG => plen = try cluster_transport.encodeDeliverLog(&payload, .{
+                .host_id = 1,
+                .after_state_id = 0x1234,
+            }),
+            cluster_transport.OP_DELIVER_LOG_RESPONSE => plen = try cluster_transport.encodeDeliverLogResponse(&payload, .{
+                .host_id = 1,
+                .seq_id = 0,
+                .data = .{ .log_data = .{ .data = "", .final = true } },
+            }),
+            cluster_transport.OP_DELIVER_LOG_COMMIT => plen = try cluster_transport.encodeDeliverLogCommit(&payload, .{
+                .host_id = 1,
+                .seq_id = 0,
+            }),
+            cluster_transport.OP_DELIVER_SNAPSHOT => plen = try cluster_transport.encodeDeliverSnapshot(&payload, .{
+                .host_id = 1,
+            }),
+            cluster_transport.OP_DELIVER_SNAPSHOT_RESPONSE => plen = try cluster_transport.encodeDeliverSnapshotResponse(&payload, .{
+                .host_id = 1,
+                .seq_id = 0,
+                .data = .{ .delivery_failure = .{ .diag = "unexpected" } },
+            }),
+            cluster_transport.OP_DELIVER_SNAPSHOT_COMMIT => plen = try cluster_transport.encodeDeliverSnapshotCommit(&payload, .{
+                .host_id = 1,
+                .seq_id = 0,
+            }),
+            else => plen = 0,
+        }
+
+        const len = try cluster_transport.encodeFrame(&wire, .{
+            .seq_id = @truncate(seq_abs),
+            .vector_clock_frame = .{ .host_idx = 0, .state = 0 },
+            .op_code = op,
+            .op_payload = payload[0..plen],
+        });
+        try entry.reorder.push(seq_abs, wire[0..len]);
+        file.drainFrames(&replica.frame, entry);
+        try testing.expectEqual(seq_abs + 1, entry.delivered);
+        try testing.expect(entry.reorder.peekHeadCond(entry.delivered) == null);
+        try testing.expectEqual(@as(u64, 1), replica.logic.logs[1].status.tail);
+        try testing.expectEqual(@as(u64, 0), replica.logic.logs[1].applied_head);
+        try testing.expectEqual(@as(u128, 0), replica.frame.data_sets[0].state);
+        seq_abs += 1;
+    }
+
+    // The one snapshot request submitted its deferred reply; settle the send.
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+}
+
+test "phase 4 malformed transport payloads are consumed without stalling" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+
+    const ops = [_]u8{
         cluster_transport.OP_DELIVER_LOG,
         cluster_transport.OP_DELIVER_LOG_RESPONSE,
         cluster_transport.OP_DELIVER_LOG_COMMIT,
@@ -11417,22 +11645,159 @@ test "phase 5 adds no catch-up path: OP_DELIVER_LOG frames remain unhandled tran
         cluster_transport.OP_DELIVER_SNAPSHOT_RESPONSE,
         cluster_transport.OP_DELIVER_SNAPSHOT_COMMIT,
     };
-    for (transport_ops, 0..) |op, seq| {
-        var wire: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const malformed = [_]u8{ 0xff, 0xff };
+
+    var wire: [cluster_transport.FRAME_CAP]u8 = undefined;
+    var seq_abs: u64 = 0;
+    for (ops) |op| {
         const len = try cluster_transport.encodeFrame(&wire, .{
-            .seq_id = @intCast(seq),
+            .seq_id = @truncate(seq_abs),
             .vector_clock_frame = .{ .host_idx = 0, .state = 0 },
             .op_code = op,
-            .op_payload = &.{},
+            .op_payload = &malformed,
         });
-        try testing.expectEqual(
-            file.DispatchResult.retry,
-            file.dispatchFrame(&replica.frame, entry, wire[0..len]),
-        );
-        try testing.expectEqual(cluster_transport.FrameClass.transport, cluster_transport.frameClass(op).?);
+        try entry.reorder.push(seq_abs, wire[0..len]);
+        file.drainFrames(&replica.frame, entry);
+        try testing.expectEqual(seq_abs + 1, entry.delivered);
+        try testing.expect(entry.reorder.peekHeadCond(entry.delivered) == null);
+        seq_abs += 1;
+    }
+
+    // A malformed snapshot request gets no reply and leaves the link live.
+    try testing.expectEqual(@as(u64, 0), entry.seq_abs);
+    try testing.expectEqual(cluster_transport.LinkState.up, entry.state);
+}
+
+test "phase 4 snapshot request replies once with deferred failure and retries backpressure" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+
+    var payload: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const plen = try cluster_transport.encodeDeliverSnapshot(&payload, .{ .host_id = 6 });
+    var wire: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const len = try cluster_transport.encodeFrame(&wire, .{
+        .seq_id = 0,
+        .vector_clock_frame = .{ .host_idx = 0, .state = 0 },
+        .op_code = cluster_transport.OP_DELIVER_SNAPSHOT,
+        .op_payload = payload[0..plen],
+    });
+    try entry.reorder.push(0, wire[0..len]);
+
+    // Every send buffer busy: the request stays at the cursor and returns
+    // retry without sending anything, then succeeds as soon as a buffer frees.
+    var seq: u16 = 0;
+    while (seq < entry.inflight) : (seq += 1) entry.setSendBusy(seq, true);
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(@as(u64, 0), entry.delivered);
+    try testing.expect(entry.reorder.peekHeadCond(entry.delivered) != null);
+    try testing.expectEqual(@as(u64, 0), entry.seq_abs);
+
+    seq = 0;
+    while (seq < entry.inflight) : (seq += 1) entry.setSendBusy(seq, false);
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(@as(u64, 1), entry.delivered);
+    try testing.expectEqual(@as(u64, 1), entry.seq_abs);
+
+    var reply: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const reply_len = try file.readFrame(outward[1], &reply);
+    const view = try cluster_transport.decodeFrame(reply[0..reply_len]);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_SNAPSHOT_RESPONSE, view.op_code);
+    const decoded = try cluster_transport.decodeDeliverSnapshotResponse(view.payload);
+    try testing.expectEqual(@as(u8, 6), decoded.host_id);
+    try testing.expectEqual(@as(u32, 0), decoded.seq_id);
+    switch (decoded.data) {
+        .delivery_failure => |failure| {
+            try testing.expectEqualStrings("snapshot_transfer_deferred", failure.diag);
+        },
+        else => return error.ExpectedDeliveryFailure,
+    }
+
+    // The frame was consumed at submission: draining again sends no second
+    // reply.
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(@as(u64, 1), entry.seq_abs);
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+
+    // An unreadable snapshot request payload is consumed with a warning and
+    // sends no reply at all.
+    const malformed = [_]u8{ 0xff, 0xff };
+    const bad_len = try cluster_transport.encodeFrame(&wire, .{
+        .seq_id = 1,
+        .vector_clock_frame = .{ .host_idx = 0, .state = 0 },
+        .op_code = cluster_transport.OP_DELIVER_SNAPSHOT,
+        .op_payload = &malformed,
+    });
+    try entry.reorder.push(1, wire[0..bad_len]);
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(@as(u64, 2), entry.delivered);
+    try testing.expectEqual(@as(u64, 1), entry.seq_abs);
+}
+
+test "phase 4 unexpected snapshot responses and commits are consumed with warnings" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+
+    const malformed = [_]u8{0xff};
+    var payload: [cluster_transport.FRAME_CAP]u8 = undefined;
+    var wire: [cluster_transport.FRAME_CAP]u8 = undefined;
+    var seq_abs: u64 = 0;
+
+    // Valid response and commit payloads plus malformed ones: all consumed,
+    // none answered, state untouched.
+    const variants = [_]struct { op: u8, valid: bool }{
+        .{ .op = cluster_transport.OP_DELIVER_SNAPSHOT_RESPONSE, .valid = true },
+        .{ .op = cluster_transport.OP_DELIVER_SNAPSHOT_RESPONSE, .valid = false },
+        .{ .op = cluster_transport.OP_DELIVER_SNAPSHOT_COMMIT, .valid = true },
+        .{ .op = cluster_transport.OP_DELIVER_SNAPSHOT_COMMIT, .valid = false },
+    };
+    for (variants) |variant| {
+        var plen: usize = 0;
+        if (variant.valid) {
+            plen = switch (variant.op) {
+                cluster_transport.OP_DELIVER_SNAPSHOT_RESPONSE => try cluster_transport.encodeDeliverSnapshotResponse(&payload, .{
+                    .host_id = 2,
+                    .seq_id = 3,
+                    .data = .{ .log = .{ .data = "x", .final = true } },
+                }),
+                cluster_transport.OP_DELIVER_SNAPSHOT_COMMIT => try cluster_transport.encodeDeliverSnapshotCommit(&payload, .{
+                    .host_id = 2,
+                    .seq_id = 3,
+                }),
+                else => unreachable,
+            };
+        } else {
+            @memcpy(payload[0..malformed.len], &malformed);
+            plen = malformed.len;
+        }
+
+        const len = try cluster_transport.encodeFrame(&wire, .{
+            .seq_id = @truncate(seq_abs),
+            .vector_clock_frame = .{ .host_idx = 0, .state = 0 },
+            .op_code = variant.op,
+            .op_payload = payload[0..plen],
+        });
+        try entry.reorder.push(seq_abs, wire[0..len]);
+        file.drainFrames(&replica.frame, entry);
+        try testing.expectEqual(seq_abs + 1, entry.delivered);
+        try testing.expectEqual(@as(u64, 0), entry.seq_abs);
         try testing.expectEqual(@as(u64, 1), replica.logic.logs[1].status.tail);
-        try testing.expectEqual(@as(u64, 0), replica.logic.logs[1].applied_head);
-        try testing.expectEqual(@as(u128, 0), replica.sets[0].state);
+        try testing.expectEqual(@as(u128, 0), replica.frame.data_sets[0].state);
+        seq_abs += 1;
     }
 }
 
@@ -11998,15 +12363,15 @@ test "phase 6 structured restart lifecycle event contract" {
     defer freeStartupLogRecords(records);
 
     const startup_expected = [_][]const u8{
-        "event", "ring_idx", "index_idx", "host_id", "state", "epoch",
+        "event",               "ring_idx",      "index_idx", "host_id", "state", "epoch",
         "durable_prior_state", "restart_phase",
     };
     const branch_expected = [_][]const u8{
-        "event", "ring_idx", "index_idx", "lost_host_id", "epoch",
+        "event",  "ring_idx",   "index_idx",   "lost_host_id", "epoch",
         "cutoff", "point_host", "point_slice", "branch",
     };
     const complete_expected = [_][]const u8{
-        "event", "ring_idx", "index_idx", "lost_host_id", "epoch",
+        "event",   "ring_idx",      "index_idx", "lost_host_id", "epoch",
         "outcome", "restart_phase",
     };
     var startups: usize = 0;
@@ -12048,4 +12413,3139 @@ test "phase 6 structured restart lifecycle event contract" {
     const c_i = completion_idx orelse return error.MissingCompletion;
     try testing.expect(s_i < b_i);
     try testing.expect(b_i < c_i);
+}
+
+fn pushTestRecordFrame(
+    f: *file.ReplicaFixture,
+    entry: *cluster_transport.LinkEntry,
+    seq_id: u16,
+    op: consensus_driver.LogOp,
+    slice: u128,
+    prev: u128,
+) !void {
+    _ = f;
+    var payload: [cluster_transport.FRAME_CAP]u8 = undefined;
+    var w = binary.Writer.init(&payload);
+    try consensus_driver.encodeLogBody(&w, op, null);
+    var wire: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const len = try cluster_transport.encodeFrame(&wire, .{
+        .seq_id = seq_id,
+        .vector_clock_frame = .{ .host_idx = entry.host_idx, .state = 0 },
+        .op_code = waitReplicaFrameCode(op),
+        .op_payload = payload[0..w.pos],
+        .state_id = slice,
+        .prev_state_id = prev,
+    });
+    try entry.reorder.push(seq_id, wire[0..len]);
+}
+
+test "author plan is durable before publish and retries after transient WalFull" {
+    const testing = std.testing;
+
+    var author: file.ReplicaFixture = undefined;
+    try author.init(0);
+    defer author.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try author.attach(1, outward);
+
+    const writer = try openPairWriter(&author.ctrl, 0, 0, 0);
+    try fillWalToFull(writer);
+
+    const seq = try author.logic.onMutation(0, .{
+        .create = .{ .compensator = "marker", .payload = "durable-before-publish" },
+    });
+    const plans = seq.slice();
+    const plan = plans[0];
+
+    file.commitPlans(&author.frame, 0, plans);
+    try testing.expectEqual(@as(u64, 1), author.logic.logs[0].status.tail);
+    try testing.expectEqual(@as(u128, 0), author.sets[0].state);
+    try testing.expectEqual(@as(u64, 0), entry.seq_abs);
+    try testing.expectEqual(snapshot.Serve.serving, author.frame.snap.serve);
+
+    flushSyncToFile(writer);
+    file.commitPlans(&author.frame, 0, plans);
+    try testing.expectEqual(@as(u64, 2), author.logic.logs[0].status.tail);
+    try testing.expectEqual(state.OpStatus.none, author.logic.logs[0].statusAt(1).status);
+
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    try testing.expect(file.pumpSends(&author.frame, entry, deadline));
+    var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    _ = try file.readFrame(outward[1], &frame_buf);
+    try testing.expectEqual(cluster_transport.OP_CREATE, frame_buf[21]);
+
+    file.drainWriterQuiet(&author.frame, writer);
+    const entries = try readConsensusEntries(testing.allocator, &author.ctrl, 0, 0, 0);
+    defer freeConsensusEntries(testing.allocator, entries);
+
+    var records: usize = 0;
+    var verdicts: usize = 0;
+    for (entries) |e| switch (e.kind) {
+        .record => {
+            records += 1;
+            try testing.expectEqual(plan.slice, e.slice);
+            try testing.expectEqual(plan.position, e.position);
+            try testing.expectEqual(wal.ConsensusStatus.none, e.status);
+        },
+        .verdict => verdicts += 1,
+    };
+    try testing.expectEqual(@as(usize, 1), records);
+    try testing.expectEqual(@as(usize, 0), verdicts);
+}
+
+test "mirrored record is durable before slot push and vote; Nop and Base are committed" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(1);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(0, outward);
+    const log = &replica.logic.logs[0];
+
+    const writer = try openPairWriter(&replica.ctrl, 0, 0, 0);
+    try fillWalToFull(writer);
+
+    // A record under a full WAL is refused as transient and stays at the
+    // delivery cursor: no slot pushed, no vote queued.
+    try pushTestRecordFrame(&replica, entry, 0, .{
+        .create = .{ .compensator = "marker", .payload = "mirror" },
+    }, 1, 0);
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(@as(u64, 1), log.status.tail);
+    try testing.expectEqual(@as(u64, 0), entry.seq_abs);
+    try testing.expect(replica.logic.walBackpressured());
+
+    // Flush frees WAL room; the same frame reprocesses and is accepted/voted.
+    flushSyncToFile(writer);
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(@as(u64, 2), log.status.tail);
+    try testing.expectEqual(state.OpStatus.none, log.statusAt(1).status);
+    try testing.expectEqual(@as(u64, 1), entry.seq_abs);
+
+    // Deterministic Nop and Base records are persisted committed and need no
+    // vote.
+    try pushTestRecordFrame(&replica, entry, 1, .nop, 2, 1);
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(@as(u64, 3), log.status.tail);
+    try testing.expectEqual(state.OpStatus.committed, log.statusAt(2).status);
+    try testing.expectEqual(@as(u64, 1), entry.seq_abs);
+
+    const frontier = [_]u128{ 0, 0 };
+    try pushTestRecordFrame(&replica, entry, 2, .{ .base = .{ .frontier = &frontier } }, 3, 2);
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(@as(u64, 4), log.status.tail);
+    try testing.expectEqual(state.OpStatus.committed, log.statusAt(3).status);
+    try testing.expectEqual(@as(u64, 1), entry.seq_abs);
+
+    file.drainWriterQuiet(&replica.frame, writer);
+    const entries = try readConsensusEntries(testing.allocator, &replica.ctrl, 0, 0, 0);
+    defer freeConsensusEntries(testing.allocator, entries);
+
+    var pos1: usize = 0;
+    var pos2: usize = 0;
+    var pos3: usize = 0;
+    var verdicts: usize = 0;
+    for (entries) |e| switch (e.kind) {
+        .record => switch (e.position) {
+            1 => {
+                pos1 += 1;
+                try testing.expectEqual(wal.ConsensusStatus.none, e.status);
+                try testing.expect(e.body.len != 0);
+            },
+            2 => {
+                pos2 += 1;
+                try testing.expectEqual(wal.ConsensusStatus.committed, e.status);
+            },
+            3 => {
+                pos3 += 1;
+                try testing.expectEqual(wal.ConsensusStatus.committed, e.status);
+            },
+            else => {},
+        },
+        .verdict => verdicts += 1,
+    };
+    try testing.expectEqual(@as(usize, 1), pos1);
+    try testing.expectEqual(@as(usize, 1), pos2);
+    try testing.expectEqual(@as(usize, 1), pos3);
+    try testing.expectEqual(@as(usize, 0), verdicts);
+}
+
+test "fatal WAL refusal on a mirrored record stops serving" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(1);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(0, outward);
+    const log = &replica.logic.logs[0];
+
+    const writer = try openPairWriter(&replica.ctrl, 0, 0, 0);
+    writer.fault(.IO);
+
+    try pushTestRecordFrame(&replica, entry, 0, .{
+        .create = .{ .compensator = "marker", .payload = "fatal" },
+    }, 1, 0);
+    file.drainFrames(&replica.frame, entry);
+
+    try testing.expectEqual(@as(u64, 1), log.status.tail);
+    try testing.expectEqual(@as(u64, 0), entry.seq_abs);
+    try testing.expectEqual(snapshot.Serve.stopped, replica.frame.snap.serve);
+    try testing.expectEqual(@as(?wal.WalError, error.WalFaulted), replica.logic.walFatal());
+}
+
+test "startup consensus WAL recovers committed rejected and verdict-coalesced records across hosts" {
+    const testing = std.testing;
+
+    var src_tmp = testing.tmpDir(.{});
+    defer src_tmp.cleanup();
+    const src_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{src_tmp.sub_path[0..]});
+    defer testing.allocator.free(src_dir);
+    var source: SurvivorFixture = undefined;
+    try source.init(src_dir, 0, 0, 1);
+    defer source.deinit();
+    var source_frontier = [_]u128{ 100, 100, 100 };
+    for (source.logic.logs) |*log| try source.ctrl.installBase(log, 100, &source_frontier);
+
+    var tgt_tmp = testing.tmpDir(.{});
+    defer tgt_tmp.cleanup();
+    const tgt_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tgt_tmp.sub_path[0..]});
+    defer testing.allocator.free(tgt_dir);
+    var target: SurvivorFixture = undefined;
+    try target.init(tgt_dir, 0, 0, 1);
+    defer target.deinit();
+    try writeRecoveredStartupPairs(&target, &source);
+
+    const hosts = target.cfg.wal.hosts();
+    const index_idx = target.frame.index_idx;
+    var bodies: [6][cluster_transport.FRAME_CAP]u8 = undefined;
+    {
+        const writer = try target.ctrl.walOpenWrite(0, index_idx, 0);
+        try writeTaggedTestRecord(writer, .{ .create = .{ .compensator = "marker", .payload = "five" } }, 5, 5, .committed, &bodies[0]);
+        try writeTaggedTestRecord(writer, .{ .create = .{ .compensator = "marker", .payload = "six" } }, 6, 6, .none, &bodies[1]);
+        try writeTaggedTestVerdict(writer, 6, 6, .rejected);
+        try writeTaggedTestRecord(writer, .nop, 7, 7, .none, &bodies[2]);
+        try writeTaggedTestVerdict(writer, 7, 7, .committed);
+        flushSyncToFile(writer);
+        target.ctrl.closeWalWrite(wal.areaIndex(0, index_idx, hosts), writer);
+    }
+    {
+        const writer = try target.ctrl.walOpenWrite(1, index_idx, 0);
+        try writeTaggedTestRecord(writer, .{ .create = .{ .compensator = "marker", .payload = "ten" } }, 10, 10, .committed, &bodies[3]);
+        try writeTaggedTestRecord(writer, .nop, 11, 11, .committed, &bodies[4]);
+        flushSyncToFile(writer);
+        target.ctrl.closeWalWrite(wal.areaIndex(1, index_idx, hosts), writer);
+    }
+
+    const outcome = try recoverStartupPairs(&target);
+    try testing.expect(outcome.durable_prior_state);
+
+    const log0 = &target.logic.logs[0];
+    try testing.expectEqual(@as(u64, 8), log0.status.tail);
+    try testing.expectEqual(@as(u64, 7), log0.decided_head);
+    try testing.expectEqual(@as(u64, 7), log0.applied_head);
+    try testing.expectEqual(@as(u128, 5), log0.ring.retainedAt(5).?.slice);
+    try testing.expectEqual(@as(u128, 6), log0.ring.retainedAt(6).?.slice);
+    try testing.expectEqual(@as(u128, 7), log0.ring.retainedAt(7).?.slice);
+    try testing.expectEqual(state.OpStatus.committed, log0.status.retainedAt(5).?.status);
+    try testing.expectEqual(state.OpStatus.rejected, log0.status.retainedAt(6).?.status);
+    try testing.expectEqual(state.OpStatus.committed, log0.status.retainedAt(7).?.status);
+    try testing.expect(target.sets[0].sessions.get(5) != null);
+    try testing.expect(target.sets[0].sessions.get(6) == null);
+
+    const log1 = &target.logic.logs[1];
+    try testing.expectEqual(@as(u64, 12), log1.status.tail);
+    try testing.expectEqual(@as(u64, 11), log1.applied_head);
+    try testing.expectEqual(@as(u128, 10), log1.ring.retainedAt(10).?.slice);
+    try testing.expectEqual(@as(u128, 11), log1.ring.retainedAt(11).?.slice);
+    try testing.expect(target.sets[1].sessions.get(10) != null);
+}
+
+test "snapshot rotation plus consensus WAL restores base and replays only post-snapshot records" {
+    const testing = std.testing;
+
+    var src_tmp = testing.tmpDir(.{});
+    defer src_tmp.cleanup();
+    const src_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{src_tmp.sub_path[0..]});
+    defer testing.allocator.free(src_dir);
+    var source: SurvivorFixture = undefined;
+    try source.init(src_dir, 0, 0, 1);
+    defer source.deinit();
+    var source_frontier = [_]u128{ 1000, 1000, 1000 };
+    for (source.logic.logs) |*log| try source.ctrl.installBase(log, 1000, &source_frontier);
+    source.sets[0].state = 100;
+    source.sets[0].applied[0] = 100;
+
+    var tgt_tmp = testing.tmpDir(.{});
+    defer tgt_tmp.cleanup();
+    const tgt_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tgt_tmp.sub_path[0..]});
+    defer testing.allocator.free(tgt_dir);
+    var target: SurvivorFixture = undefined;
+    try target.init(tgt_dir, 0, 0, 1);
+    defer target.deinit();
+    try writeRecoveredStartupPairs(&target, &source);
+
+    const hosts = target.cfg.wal.hosts();
+    const index_idx = target.frame.index_idx;
+    var bodies: [3][cluster_transport.FRAME_CAP]u8 = undefined;
+    {
+        const writer = try target.ctrl.walOpenWrite(0, index_idx, 100);
+        // Pre-snapshot record (slice at the restored horizon) is dropped.
+        try writeTaggedTestRecord(writer, .{ .create = .{ .compensator = "marker", .payload = "old" } }, 99, 99, .committed, &bodies[0]);
+        // Post-snapshot records: position 101 is undecided in the WAL and
+        // becomes committed through its coalesced verdict.
+        try writeTaggedTestRecord(writer, .{ .create = .{ .compensator = "marker", .payload = "new" } }, 101, 101, .none, &bodies[1]);
+        try writeTaggedTestVerdict(writer, 101, 101, .committed);
+        try writeTaggedTestRecord(writer, .nop, 102, 102, .committed, &bodies[2]);
+        flushSyncToFile(writer);
+        target.ctrl.closeWalWrite(wal.areaIndex(0, index_idx, hosts), writer);
+    }
+
+    target.logic.beginRecovery();
+    var outcome: snapshot.RecoveryOutcome = .{};
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var tails: std.ArrayList(consensus_driver.RecoveryTail) = .empty;
+    defer tails.deinit(testing.allocator);
+    for (0..hosts) |host| {
+        const tail = try snapshot.recoverPairIntoWithOutcomeAndTails(
+            &target.ctrl,
+            &target.ctrl.rings[1],
+            &target.logger.logger,
+            index_idx,
+            @intCast(host),
+            &target.sets[host],
+            target.consensus.logs,
+            &outcome,
+            arena.allocator(),
+        );
+        if (tail) |value| try tails.append(testing.allocator, value);
+    }
+    try testing.expectEqual(@as(usize, 1), tails.items.len);
+    try testing.expect(tails.items[0].has_positions);
+
+    // The companion keeps the snapshot base in the data-set state instead of
+    // assigning the WAL writer's walked head (102).
+    try testing.expectEqual(@as(u128, 100), target.sets[0].state);
+    try testing.expectEqual(@as(u64, 1), target.logic.logs[0].status.tail);
+
+    try target.logic.recover(tails.items);
+
+    try testing.expectEqual(@as(u128, 101), target.sets[0].state);
+    try testing.expectEqual(@as(u128, 102), target.sets[0].applied[0]);
+    try testing.expect(target.sets[0].sessions.get(101) != null);
+    try testing.expect(target.sets[0].sessions.get(99) == null);
+
+    const log = &target.logic.logs[0];
+    try testing.expectEqual(@as(u64, 103), log.status.tail);
+    try testing.expectEqual(@as(u64, 102), log.decided_head);
+    try testing.expectEqual(@as(u64, 102), log.applied_head);
+    // Ring positions match the author's canonical positions.
+    try testing.expectEqual(@as(u128, 101), log.ring.retainedAt(101).?.slice);
+    try testing.expectEqual(state.LogOpTag.create, log.ring.retainedAt(101).?.kind);
+    try testing.expectEqual(@as(u128, 102), log.ring.retainedAt(102).?.slice);
+    try testing.expectEqual(state.OpStatus.committed, log.status.retainedAt(101).?.status);
+    try testing.expectEqual(state.OpStatus.committed, log.status.retainedAt(102).?.status);
+
+    // Startup proceeds after recovery with the recovered state.
+    file.beginIndexStartup(&target.frame, outcome);
+    try testing.expectEqual(@as(u128, 101), target.logic.restartIsolate(0).lost_host_state_id);
+    try testing.expectEqual(@as(u64, 103), target.logic.logs[0].status.tail);
+}
+
+test "fresh clustered startup opens tag-0 pair WALs and recovers consensus entries without a registry" {
+    const testing = std.testing;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var target: SurvivorFixture = undefined;
+    try target.init(dir, 0, 0, 1);
+    var started = true;
+    defer if (started) target.deinit();
+
+    // Cold clustered startup with no snapshot/registry yet: every host pair
+    // still opens its own tag-0 pair WAL so accepted records are durable.
+    const cold_outcome = try recoverStartupPairs(&target);
+    try testing.expect(!cold_outcome.durable_prior_state);
+    const index_idx = target.frame.index_idx;
+    for (0..target.cfg.wal.hosts()) |host| {
+        const writer = try target.ctrl.walWriterFor(@intCast(host), index_idx);
+        try testing.expectEqual(@as(u128, 0), writer.head);
+        try testing.expectEqual(@as(u128, 0), writer.tag);
+    }
+
+    var bodies: [4][cluster_transport.FRAME_CAP]u8 = undefined;
+    {
+        const writer = try target.ctrl.walWriterFor(0, index_idx);
+        try writeTaggedTestRecord(writer, .{ .create = .{ .compensator = "marker", .payload = "fresh" } }, 1, 1, .none, &bodies[0]);
+        try writeTaggedTestVerdict(writer, 1, 1, .committed);
+        try writeTaggedTestRecord(writer, .nop, 2, 2, .committed, &bodies[1]);
+        // Fill a whole WAL buffer so the fixture's released battery does not
+        // stand in for the persistent file across the simulated restart.
+        var slice: u128 = 3;
+        var pos: u64 = 3;
+        while (pos <= 80) : ({
+            slice += 1;
+            pos += 1;
+        }) {
+            try writeTaggedTestRecord(writer, .nop, slice, pos, .committed, &bodies[1]);
+        }
+        flushSyncToFile(writer);
+    }
+    {
+        const writer = try target.ctrl.walWriterFor(1, index_idx);
+        try writeTaggedTestRecord(writer, .{ .create = .{ .compensator = "marker", .payload = "mirror" } }, 1, 1, .committed, &bodies[2]);
+        try writeTaggedTestRecord(writer, .nop, 2, 2, .committed, &bodies[3]);
+        var slice: u128 = 3;
+        var pos: u64 = 3;
+        while (pos <= 80) : ({
+            slice += 1;
+            pos += 1;
+        }) {
+            try writeTaggedTestRecord(writer, .nop, slice, pos, .committed, &bodies[3]);
+        }
+        flushSyncToFile(writer);
+    }
+
+    // Process restart over the same directories: the tag-0 WALs are recovered
+    // even though no snapshot/registry line exists.
+    target.deinit();
+    started = false;
+    target = undefined;
+    try target.init(dir, 0, 0, 1);
+    started = true;
+
+    const outcome = try recoverStartupPairs(&target);
+    try testing.expect(outcome.durable_prior_state);
+    try testing.expect(target.logic.logs[0].status.tail > 3);
+    try testing.expect(target.logic.logs[0].applied_head >= 2);
+    try testing.expect(target.sets[0].state >= 1);
+    try testing.expect(target.sets[0].sessions.get(1) != null);
+
+    try testing.expect(target.logic.logs[1].status.tail > 3);
+    try testing.expect(target.logic.logs[1].applied_head >= 2);
+    try testing.expect(target.sets[1].sessions.get(1) != null);
+
+    file.beginIndexStartup(&target.frame, outcome);
+    try testing.expect(target.frame.restart_armed);
+}
+
+test "startup recovery reaches a cross-log fixed point before beginIndexStartup" {
+    const testing = std.testing;
+
+    var src_tmp = testing.tmpDir(.{});
+    defer src_tmp.cleanup();
+    const src_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{src_tmp.sub_path[0..]});
+    defer testing.allocator.free(src_dir);
+    var source: SurvivorFixture = undefined;
+    try source.init(src_dir, 0, 0, 1);
+    defer source.deinit();
+    var source_frontier = [_]u128{ 100, 100, 100 };
+    for (source.logic.logs) |*log| try source.ctrl.installBase(log, 100, &source_frontier);
+
+    var tgt_tmp = testing.tmpDir(.{});
+    defer tgt_tmp.cleanup();
+    const tgt_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tgt_tmp.sub_path[0..]});
+    defer testing.allocator.free(tgt_dir);
+    var target: SurvivorFixture = undefined;
+    try target.init(tgt_dir, 0, 0, 1);
+    defer target.deinit();
+    try writeRecoveredStartupPairs(&target, &source);
+
+    const hosts = target.cfg.wal.hosts();
+    const index_idx = target.frame.index_idx;
+    var bodies: [4][cluster_transport.FRAME_CAP]u8 = undefined;
+    {
+        const writer = try target.ctrl.walOpenWrite(0, index_idx, 0);
+        try writeTaggedTestRecord(writer, .{ .isolate = .{ .host_id = 1, .lost_host_state_id = 1 } }, 1, 1, .committed, &bodies[0]);
+        try writeTaggedTestRecord(writer, .nop, 2, 2, .committed, &bodies[1]);
+        flushSyncToFile(writer);
+        target.ctrl.closeWalWrite(wal.areaIndex(0, index_idx, hosts), writer);
+    }
+    {
+        const writer = try target.ctrl.walOpenWrite(1, index_idx, 0);
+        try writeTaggedTestRecord(writer, .{ .create = .{ .compensator = "marker", .payload = "x" } }, 1, 1, .committed, &bodies[2]);
+        try writeTaggedTestRecord(writer, .nop, 2, 2, .committed, &bodies[3]);
+        flushSyncToFile(writer);
+        target.ctrl.closeWalWrite(wal.areaIndex(1, index_idx, hosts), writer);
+    }
+
+    const outcome = try recoverStartupPairs(&target);
+    try testing.expect(target.logic.chainOf(1, 0) != null);
+    try testing.expect(target.sets[1].sessions.get(1) != null);
+    try testing.expectEqual(@as(u64, 2), target.logic.logs[0].applied_head);
+    try testing.expectEqual(@as(u64, 2), target.logic.logs[1].applied_head);
+    try testing.expectEqual(@as(u64, 3), target.logic.logs[0].status.tail);
+    try testing.expectEqual(@as(u64, 3), target.logic.logs[1].status.tail);
+
+    file.beginIndexStartup(&target.frame, outcome);
+    try testing.expect(target.logic.chainOf(1, 0) != null);
+    try testing.expect(target.sets[1].sessions.get(1) != null);
+    try testing.expectEqual(@as(u64, 3), target.logic.logs[0].status.tail);
+}
+
+/// Fills the remaining slack with one-byte legacy records until even the
+/// smallest framed record is refused with `WalFull`.
+fn fillSlackFull(writer: *wal.WalWriteFile) !void {
+    const tiny = [_]u8{0};
+    while (true) {
+        const next = writer.head + 1;
+        writer.write(next, writer.head, @constCast(&tiny)) catch |err| switch (err) {
+            error.WalFull => return,
+            else => return err,
+        };
+    }
+}
+
+fn encodePhase5CatchUpBody(op: consensus_driver.LogOp, dst: []u8) ![]const u8 {
+    var w = binary.Writer.init(dst);
+    try consensus_driver.encodeLogBody(&w, op, null);
+    return dst[0..w.pos];
+}
+
+test "phase 5 catch-up rejected install creates no phantom session tail vote or decision" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+
+    var body_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const body = try encodePhase5CatchUpBody(.{
+        .create = .{ .compensator = "marker", .payload = "phantom" },
+    }, &body_buf);
+
+    const result = try replica.logic.installCatchUpRecord(1, 1, 2, body);
+    try testing.expectEqual(consensus_driver.CatchUpInstallOutcome.installed, result.outcome);
+    file.finishBatch(&replica.frame, 1);
+
+    const log = &replica.logic.logs[1];
+    try testing.expectEqual(@as(u64, 2), log.status.tail);
+    try testing.expectEqual(@as(u64, 1), log.applied_head);
+    try testing.expectEqual(state.OpStatus.rejected, log.status.retainedAt(1).?.status);
+    try testing.expectEqual(@as(u16, 0), log.status.retainedAt(1).?.hopes);
+    try testing.expectEqual(@as(u16, 0), log.status.retainedAt(1).?.votes());
+    try testing.expectEqual(@as(usize, 0), replica.sets[1].sessions.count());
+    try testing.expectEqual(@as(usize, 0), replica.sets[1].order.len());
+    try testing.expectEqual(@as(usize, 0), replica.sets[1].replay_queue.count());
+    try testing.expectEqual(@as(u128, 0), replica.sets[1].state);
+    try testing.expectEqual(@as(u128, 1), replica.sets[1].applied[1]);
+    // No vote or decision frame was sent back to the author.
+    try testing.expectEqual(@as(u64, 0), entry.seq_abs);
+    try testing.expectEqual(cluster_transport.LinkState.up, entry.state);
+}
+
+test "phase 5 catch-up restart wait commands use foreign-log apply and finish" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const terminal = try seedWaitOldEpochState(&replica.ctrl, &replica.sets[0]);
+    replica.ctrl.setClientAccepting(replica.frame.index_idx, false);
+    replica.ctrl.setPeerAccepting(replica.frame.index_idx, true);
+    replica.logic.beginRestart(0);
+
+    var view = consensus_driver.SurvivorView{};
+    view.reachable.set(0);
+    view.reachable.set(1);
+    const own_seq = (try replica.logic.onRestartTick(view, 1_000)).?;
+    const own_plan = own_seq.items[own_seq.len - 1];
+    replica.logic.commitMutation(own_seq.slice(), 1, 0);
+    const rejected_bits = [_]u8{0};
+    replica.logic.onEnvelope(0, .{
+        .start_state_idx = own_plan.slice,
+        .no_of_decisions = 1,
+        .decisions = &rejected_bits,
+    });
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .awaiting_capture), replica.logic.restartPhase());
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+
+    var bodies: [8][cluster_transport.FRAME_CAP]u8 = undefined;
+    const ops = [_]consensus_driver.LogOp{
+        .{ .isolate = .{ .host_id = 0, .lost_host_state_id = terminal } },
+        .nop,
+        .{ .capture = .{ .lost_host_id = 0, .host_id = 1, .host_state_id = 1, .n = 1, .retry_time = 0x44 } },
+        .nop,
+        .{ .capture_compensate = .{ .lost_host_id = 0, .host_id = 1, .host_state_id = 3, .n = 1 } },
+        .nop,
+        .{ .capture_finish = .{ .lost_host_id = 0, .host_id = 1, .host_state_id = 5 } },
+        .nop,
+    };
+    var i: usize = 0;
+    while (i < ops.len) : (i += 1) {
+        const body = try encodePhase5CatchUpBody(ops[i], &bodies[i]);
+        const slice: u128 = i + 1;
+        const result = try replica.logic.installCatchUpRecord(1, slice, 1, body);
+        try testing.expectEqual(consensus_driver.CatchUpInstallOutcome.installed, result.outcome);
+        file.finishBatch(&replica.frame, 1);
+    }
+
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .operational), replica.logic.restartPhase());
+    try testing.expect(replica.logic.restart_probe.finalized);
+    try testing.expect(replica.logic.chainOf(0, 0).?.finished);
+    try testing.expect(replica.ctrl.acceptsClient(replica.frame.index_idx));
+    try testing.expectEqual(@as(u64, 1), replica.logic.logs[0].status.tail);
+    try testing.expectEqual(state.atEpochStart(terminal, 1), replica.sets[0].state);
+    try testing.expectEqual(terminal, replica.sets[0].terminal);
+    try testing.expectEqual(@as(usize, 0), replica.sets[0].order.len());
+    try testing.expectEqual(@as(usize, 0), replica.sets[0].replay_queue.count());
+    try testing.expectEqual(@as(usize, 2), replica.sets[1].replay_queue.count());
+    try testing.expectEqual(@as(u64, 0), entry.seq_abs);
+}
+
+test "phase 5 catch-up WAL refusal blocks install and apply and retries cleanly" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+
+    const writer = try openPairWriter(&replica.ctrl, 1, 0, 0);
+    try fillWalToFull(writer);
+    fillSlackFull(writer) catch return error.TestUnexpectedResult;
+
+    var body_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const body = try encodePhase5CatchUpBody(.{
+        .create = .{ .compensator = "marker", .payload = "retry" },
+    }, &body_buf);
+
+    const log = &replica.logic.logs[1];
+    const free_before = replica.consensus.free_len;
+    try testing.expectError(error.WalFull, replica.logic.installCatchUpRecord(1, 1, 2, body));
+    try testing.expectEqual(@as(u64, 1), log.status.tail);
+    try testing.expectEqual(@as(u64, 0), log.applied_head);
+    try testing.expectEqual(@as(u64, 0), log.ring.len());
+    try testing.expectEqual(free_before, replica.consensus.free_len);
+    try testing.expectEqual(@as(usize, 0), replica.sets[1].sessions.count());
+    try testing.expectEqual(@as(u128, 0), replica.sets[1].applied[1]);
+    try testing.expect(replica.logic.walBackpressured());
+    try testing.expectEqual(@as(u64, 0), entry.seq_abs);
+
+    flushSyncToFile(writer);
+    const retried = try replica.logic.installCatchUpRecord(1, 1, 2, body);
+    try testing.expectEqual(consensus_driver.CatchUpInstallOutcome.installed, retried.outcome);
+    file.finishBatch(&replica.frame, 1);
+    try testing.expectEqual(@as(u64, 2), log.status.tail);
+    try testing.expectEqual(@as(u64, 1), log.applied_head);
+    try testing.expectEqual(@as(u128, 1), replica.sets[1].applied[1]);
+    try testing.expectEqual(@as(usize, 0), replica.sets[1].sessions.count());
+    try testing.expectEqual(@as(u64, 0), entry.seq_abs);
+
+    // Covered, still-retained positions keep duplicate/conflict checks.
+    const duplicate = try replica.logic.installCatchUpRecord(1, 1, 2, body);
+    try testing.expectEqual(consensus_driver.CatchUpInstallOutcome.duplicate, duplicate.outcome);
+    try testing.expectEqual(@as(u64, 1), duplicate.position);
+    try testing.expectError(error.ConflictingStatus, replica.logic.installCatchUpRecord(1, 1, 1, body));
+    try testing.expectEqual(@as(u64, 2), log.status.tail);
+    try testing.expectEqual(@as(u64, 1), log.applied_head);
+    try testing.expectEqual(@as(u128, 1), replica.sets[1].applied[1]);
+
+    flushSyncToFile(writer);
+    const entries = try readConsensusEntries(testing.allocator, &replica.ctrl, 1, 0, 0);
+    defer freeConsensusEntries(testing.allocator, entries);
+    var records: usize = 0;
+    var verdicts: usize = 0;
+    for (entries) |e| switch (e.kind) {
+        .record => {
+            records += 1;
+            try testing.expectEqual(wal.ConsensusStatus.rejected, e.status);
+        },
+        .verdict => verdicts += 1,
+    };
+    try testing.expectEqual(@as(usize, 1), records);
+    try testing.expectEqual(@as(usize, 0), verdicts);
+}
+
+// ============================================================================
+// Phase 6: catch-up responder tests
+// ============================================================================
+
+fn placeResponderRaw(
+    f: *file.ReplicaFixture,
+    host: u8,
+    slice: u128,
+    status: state.OpStatus,
+    body: []const u8,
+) !void {
+    const log = &f.logic.logs[host];
+    const pushed = log.pushSlot(0);
+    pushed.slot.status = status;
+    if (status != .none) log.noteDecided(pushed.pos);
+    const buffer = try f.ctrl.allocOpBuffer(&f.consensus);
+    @memcpy(buffer[0..body.len], body);
+    log.entry(pushed.pos).* = .{
+        .slice = slice,
+        .body = buffer[0..body.len],
+        .kind = .nop,
+    };
+}
+
+fn placeResponderOp(
+    f: *file.ReplicaFixture,
+    host: u8,
+    op: consensus_driver.LogOp,
+    slice: u128,
+    status: state.OpStatus,
+) !void {
+    var body_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    var w = binary.Writer.init(&body_buf);
+    try consensus_driver.encodeLogBody(&w, op, null);
+    try placeResponderRaw(f, host, slice, status, body_buf[0..w.pos]);
+}
+
+fn pushDeliverLogFrame(
+    entry: *cluster_transport.LinkEntry,
+    abs: u64,
+    host_id: u8,
+    after_state_id: u128,
+) !void {
+    var payload: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const plen = try cluster_transport.encodeDeliverLog(&payload, .{
+        .host_id = host_id,
+        .after_state_id = after_state_id,
+    });
+    var wire: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const len = try cluster_transport.encodeFrame(&wire, .{
+        .seq_id = @truncate(abs),
+        .vector_clock_frame = .{ .host_idx = 0, .state = 0 },
+        .op_code = cluster_transport.OP_DELIVER_LOG,
+        .op_payload = payload[0..plen],
+    });
+    try entry.reorder.push(abs, wire[0..len]);
+}
+
+fn pushDeliverCommitFrame(
+    entry: *cluster_transport.LinkEntry,
+    abs: u64,
+    host_id: u8,
+    seq_id: u32,
+) !void {
+    var payload: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const plen = try cluster_transport.encodeDeliverLogCommit(&payload, .{
+        .host_id = host_id,
+        .seq_id = seq_id,
+    });
+    var wire: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const len = try cluster_transport.encodeFrame(&wire, .{
+        .seq_id = @truncate(abs),
+        .vector_clock_frame = .{ .host_idx = 0, .state = 0 },
+        .op_code = cluster_transport.OP_DELIVER_LOG_COMMIT,
+        .op_payload = payload[0..plen],
+    });
+    try entry.reorder.push(abs, wire[0..len]);
+}
+
+const ReplyKind = enum { log_data, out_of_date, delivery_failure };
+
+const ResponderReply = struct {
+    host_id: u8,
+    seq_id: u32,
+    kind: ReplyKind,
+    data: []const u8 = &.{},
+    final: bool = false,
+    state_id: u128 = 0,
+    diag: []const u8 = "",
+    frame_len: usize = 0,
+};
+
+fn readResponderReply(fd: posix.fd_t, buf: []u8) !ResponderReply {
+    const len = try file.readFrame(fd, buf);
+    const view = try cluster_transport.decodeFrame(buf[0..len]);
+    try std.testing.expectEqual(cluster_transport.OP_DELIVER_LOG_RESPONSE, view.op_code);
+    const decoded = try cluster_transport.decodeDeliverLogResponse(view.payload);
+    var reply = ResponderReply{
+        .host_id = decoded.host_id,
+        .seq_id = decoded.seq_id,
+        .kind = .log_data,
+        .frame_len = len,
+    };
+    switch (decoded.data) {
+        .log_data => |arm| {
+            reply.kind = .log_data;
+            reply.data = arm.data;
+            reply.final = arm.final;
+        },
+        .out_of_date => |arm| {
+            reply.kind = .out_of_date;
+            reply.state_id = arm.state_id;
+        },
+        .delivery_failure => |arm| {
+            reply.kind = .delivery_failure;
+            reply.diag = arm.diag;
+        },
+    }
+    return reply;
+}
+
+fn sendAndDrainRequest(
+    f: *file.ReplicaFixture,
+    entry: *cluster_transport.LinkEntry,
+    abs: u64,
+    host_id: u8,
+    after_state_id: u128,
+) !void {
+    try pushDeliverLogFrame(entry, abs, host_id, after_state_id);
+    file.drainFrames(&f.frame, entry);
+}
+
+fn sendAndDrainCommit(
+    f: *file.ReplicaFixture,
+    entry: *cluster_transport.LinkEntry,
+    abs: u64,
+    host_id: u8,
+    seq_id: u32,
+) !void {
+    try pushDeliverCommitFrame(entry, abs, host_id, seq_id);
+    file.drainFrames(&f.frame, entry);
+}
+
+test "phase 6 responder serves resident ring records then WAL records and empty history is out_of_date 0" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+    const log_host: u8 = 1;
+
+    // A fresh responder with no ring and no WAL has no history at all.
+    var response_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    try sendAndDrainRequest(&replica, entry, 0, log_host, 0);
+    try testing.expect(file.pumpSends(&replica.frame, entry, zigring.monotonicNs() + 5 * std.time.ns_per_s));
+    var reply = try readResponderReply(outward[1], &response_buf);
+    try testing.expectEqual(@as(u8, log_host), reply.host_id);
+    try testing.expectEqual(@as(u32, 0), reply.seq_id);
+    try testing.expectEqual(ReplyKind.out_of_date, reply.kind);
+    try testing.expectEqual(@as(u128, 0), reply.state_id);
+
+    // Resident ring records, terminal and with always-due payloads.
+    try placeResponderOp(&replica, log_host, .{
+        .create = .{ .compensator = "marker", .payload = "ring-one" },
+    }, 1, .committed);
+    try placeResponderOp(&replica, log_host, .{
+        .create = .{ .compensator = "marker", .payload = "ring-two" },
+    }, 2, .rejected);
+
+    try sendAndDrainRequest(&replica, entry, entry.delivered, log_host, 0);
+    try testing.expect(file.pumpSends(&replica.frame, entry, zigring.monotonicNs() + 5 * std.time.ns_per_s));
+    reply = try readResponderReply(outward[1], &response_buf);
+    try testing.expectEqual(ReplyKind.log_data, reply.kind);
+    try testing.expectEqual(@as(u32, 0), reply.seq_id);
+    try testing.expect(reply.final);
+    try testing.expect(reply.frame_len <= cluster_transport.FRAME_CAP);
+    var records: [4]cluster_transport.LogStreamRecord = undefined;
+    var parser = cluster_transport.LogStreamParser{};
+    const parsed = try parser.parse(reply.data, &records);
+    try testing.expectEqual(@as(usize, 2), parsed.records);
+    try testing.expectEqual(@as(u128, 1), records[0].slice);
+    try testing.expectEqual(cluster_transport.LogStreamStatus.committed, records[0].status);
+    try testing.expectEqual(@as(u128, 2), records[1].slice);
+    try testing.expectEqual(cluster_transport.LogStreamStatus.rejected, records[1].status);
+    try testing.expectEqualStrings("ring-one", blk: {
+        var r = binary.Reader.init(records[0].body);
+        const decoded = try consensus_driver.decodeLogBody(&r, &.{});
+        break :blk switch (decoded.op) {
+            .create => |v| v.payload,
+            else => unreachable,
+        };
+    });
+
+    // Commit the final chunk to close the session, then an already caught-up
+    // request gets an empty log_data final at seq 0.
+    try sendAndDrainCommit(&replica, entry, entry.delivered, log_host, 0);
+    try testing.expect(file.pumpSends(&replica.frame, entry, zigring.monotonicNs() + 5 * std.time.ns_per_s));
+    try sendAndDrainRequest(&replica, entry, entry.delivered, log_host, 2);
+    try testing.expect(file.pumpSends(&replica.frame, entry, zigring.monotonicNs() + 5 * std.time.ns_per_s));
+    reply = try readResponderReply(outward[1], &response_buf);
+    try testing.expectEqual(ReplyKind.log_data, reply.kind);
+    try testing.expectEqual(@as(u32, 0), reply.seq_id);
+    try testing.expect(reply.final);
+    try testing.expectEqual(@as(usize, 0), reply.data.len);
+    try sendAndDrainCommit(&replica, entry, entry.delivered, log_host, 0);
+    try testing.expect(file.pumpSends(&replica.frame, entry, zigring.monotonicNs() + 5 * std.time.ns_per_s));
+
+    // WAL source: write the same records durably, then clear the in-memory
+    // ring so the responder must read the pair WAL.
+    const writer = try openPairWriter(&replica.ctrl, log_host, 0, 0);
+    var body_bufs: [2][cluster_transport.FRAME_CAP]u8 = undefined;
+    try writeTaggedTestRecord(writer, .{
+        .create = .{ .compensator = "marker", .payload = "wal-one" },
+    }, 1, 1, .committed, &body_bufs[0]);
+    try writeTaggedTestRecord(writer, .{
+        .create = .{ .compensator = "marker", .payload = "wal-two" },
+    }, 2, 2, .rejected, &body_bufs[1]);
+    flushSyncToFile(writer);
+    const log = &replica.logic.logs[log_host];
+    log.ring.head = 1;
+    log.ring.tail = 1;
+    log.status.head = 1;
+    log.status.tail = 1;
+    @memset(log.ring.slots, .{});
+    @memset(log.status.slots, .{});
+
+    try sendAndDrainRequest(&replica, entry, entry.delivered, log_host, 0);
+    try testing.expect(file.pumpSends(&replica.frame, entry, zigring.monotonicNs() + 5 * std.time.ns_per_s));
+    reply = try readResponderReply(outward[1], &response_buf);
+    try testing.expectEqual(ReplyKind.log_data, reply.kind);
+    try testing.expectEqual(@as(u32, 0), reply.seq_id);
+    try testing.expect(reply.final);
+    parser = .{};
+    const parsed_wal = try parser.parse(reply.data, &records);
+    try testing.expectEqual(@as(usize, 2), parsed_wal.records);
+    try testing.expectEqual(@as(u128, 1), records[0].slice);
+    try testing.expectEqual(cluster_transport.LogStreamStatus.committed, records[0].status);
+    try testing.expectEqual(@as(u128, 2), records[1].slice);
+    try testing.expectEqual(cluster_transport.LogStreamStatus.rejected, records[1].status);
+}
+
+test "phase 6 responder reports the snapshot floor via out_of_date" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+    const log_host: u8 = 1;
+
+    const writer = try openPairWriter(&replica.ctrl, log_host, 0, 100);
+    _ = writer;
+    const snap_path = try wal.snapshotPath(testing.allocator, "snapdir", log_host, 0, 100);
+    defer testing.allocator.free(snap_path);
+    const wal_path = try wal.walPath(testing.allocator, "waldir", log_host, 0, 100);
+    defer testing.allocator.free(wal_path);
+    try replica.ctrl.rewriteRegistry(0, .{
+        .host_idx = log_host,
+        .snapshot_path = @constCast(snap_path),
+        .wal_path = @constCast(wal_path),
+        .state = 100,
+    });
+
+    var response_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    try sendAndDrainRequest(&replica, entry, 0, log_host, 99);
+    try testing.expect(file.pumpSends(&replica.frame, entry, zigring.monotonicNs() + 5 * std.time.ns_per_s));
+    var reply = try readResponderReply(outward[1], &response_buf);
+    try testing.expectEqual(ReplyKind.out_of_date, reply.kind);
+    try testing.expectEqual(@as(u128, 100), reply.state_id);
+
+    // At the floor with no post-snapshot records the responder reports
+    // caught-up with an empty final stream.
+    try sendAndDrainRequest(&replica, entry, entry.delivered, log_host, 100);
+    try testing.expect(file.pumpSends(&replica.frame, entry, zigring.monotonicNs() + 5 * std.time.ns_per_s));
+    reply = try readResponderReply(outward[1], &response_buf);
+    try testing.expectEqual(ReplyKind.log_data, reply.kind);
+    try testing.expect(reply.final);
+    try testing.expectEqual(@as(usize, 0), reply.data.len);
+}
+
+test "phase 6 responder chunks at CHUNK_DATA_MAX and within FRAME_CAP with final true" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+    const log_host: u8 = 1;
+
+    var body: [4050]u8 = undefined;
+    @memset(&body, 0xAB);
+    try placeResponderRaw(&replica, log_host, 1, .committed, &body);
+
+    var response_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    try sendAndDrainRequest(&replica, entry, 0, log_host, 0);
+    try testing.expect(file.pumpSends(&replica.frame, entry, zigring.monotonicNs() + 5 * std.time.ns_per_s));
+    var reply = try readResponderReply(outward[1], &response_buf);
+    try testing.expectEqual(ReplyKind.log_data, reply.kind);
+    try testing.expectEqual(@as(u32, 0), reply.seq_id);
+    try testing.expect(!reply.final);
+    try testing.expectEqual(cluster_transport.CHUNK_DATA_MAX, reply.data.len);
+    try testing.expect(reply.frame_len <= cluster_transport.FRAME_CAP);
+
+    var assembled: [4600]u8 = undefined;
+    var assembled_len: usize = 0;
+    @memcpy(assembled[assembled_len..][0..reply.data.len], reply.data);
+    assembled_len += reply.data.len;
+
+    try sendAndDrainCommit(&replica, entry, entry.delivered, log_host, 0);
+    try testing.expect(file.pumpSends(&replica.frame, entry, zigring.monotonicNs() + 5 * std.time.ns_per_s));
+    reply = try readResponderReply(outward[1], &response_buf);
+    try testing.expectEqual(ReplyKind.log_data, reply.kind);
+    try testing.expectEqual(@as(u32, 1), reply.seq_id);
+    try testing.expect(reply.final);
+    try testing.expect(reply.data.len > 0 and reply.data.len <= cluster_transport.CHUNK_DATA_MAX);
+    try testing.expect(reply.frame_len <= cluster_transport.FRAME_CAP);
+    @memcpy(assembled[assembled_len..][0..reply.data.len], reply.data);
+    assembled_len += reply.data.len;
+
+    var parser = cluster_transport.LogStreamParser{};
+    var records: [2]cluster_transport.LogStreamRecord = undefined;
+    const parsed = try parser.parse(assembled[0..assembled_len], &records);
+    try testing.expectEqual(@as(usize, 1), parsed.records);
+    try testing.expectEqual(@as(u128, 1), records[0].slice);
+    try testing.expectEqual(@as(usize, 4050), records[0].body.len);
+    try testing.expectEqualSlices(u8, &body, records[0].body);
+    try testing.expectEqual(@as(usize, assembled_len), parsed.consumed);
+
+    try sendAndDrainCommit(&replica, entry, entry.delivered, log_host, 1);
+    try testing.expect(file.pumpSends(&replica.frame, entry, zigring.monotonicNs() + 5 * std.time.ns_per_s));
+    try testing.expectEqual(@as(u64, 2), entry.seq_abs);
+}
+
+test "phase 6 responder stops at an undecided tail after tail chunks and never blesses it" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+    const log_host: u8 = 1;
+
+    try placeResponderOp(&replica, log_host, .nop, 1, .committed);
+    try placeResponderRaw(&replica, log_host, 2, .none, "undecided");
+
+    var response_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    try sendAndDrainRequest(&replica, entry, 0, log_host, 0);
+    try testing.expect(file.pumpSends(&replica.frame, entry, zigring.monotonicNs() + 5 * std.time.ns_per_s));
+    var reply = try readResponderReply(outward[1], &response_buf);
+    try testing.expectEqual(ReplyKind.log_data, reply.kind);
+    try testing.expectEqual(@as(u32, 0), reply.seq_id);
+    try testing.expect(!reply.final);
+    var parser = cluster_transport.LogStreamParser{};
+    var records: [2]cluster_transport.LogStreamRecord = undefined;
+    const parsed = try parser.parse(reply.data, &records);
+    try testing.expectEqual(@as(usize, 1), parsed.records);
+    try testing.expectEqual(@as(u128, 1), records[0].slice);
+
+    try sendAndDrainCommit(&replica, entry, entry.delivered, log_host, 0);
+    try testing.expect(file.pumpSends(&replica.frame, entry, zigring.monotonicNs() + 5 * std.time.ns_per_s));
+    reply = try readResponderReply(outward[1], &response_buf);
+    try testing.expectEqual(ReplyKind.delivery_failure, reply.kind);
+    try testing.expectEqual(@as(u32, 1), reply.seq_id);
+    try testing.expectEqualStrings("undecided_tail", reply.diag);
+
+    // Terminating failure has no commit; a later commit is stale and ignored.
+    const before = entry.seq_abs;
+    try sendAndDrainCommit(&replica, entry, entry.delivered, log_host, 1);
+    try testing.expectEqual(before, entry.seq_abs);
+}
+
+test "phase 6 responder repeated request resets seq 0, stale commits ignored, cursor advances only after commit" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+    const log_host: u8 = 1;
+
+    var body_a: [5000]u8 = undefined;
+    @memset(&body_a, 0x11);
+    // Two records whose combined stream exceeds one chunk.
+    try placeResponderRaw(&replica, log_host, 1, .committed, body_a[0..2600]);
+    try placeResponderRaw(&replica, log_host, 2, .committed, body_a[0..2600]);
+
+    var response_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    try sendAndDrainRequest(&replica, entry, 0, log_host, 0);
+    try testing.expect(file.pumpSends(&replica.frame, entry, zigring.monotonicNs() + 5 * std.time.ns_per_s));
+    var reply = try readResponderReply(outward[1], &response_buf);
+    try testing.expectEqual(ReplyKind.log_data, reply.kind);
+    try testing.expectEqual(@as(u32, 0), reply.seq_id);
+    try testing.expect(!reply.final);
+
+    // A stale commit must not advance the cursor or send anything.
+    const sends_before = entry.seq_abs;
+    try sendAndDrainCommit(&replica, entry, entry.delivered, log_host, 1);
+    try testing.expectEqual(sends_before, entry.seq_abs);
+
+    // A repeated request replaces the session and restarts at seq 0 from the
+    // requested cursor.
+    try sendAndDrainRequest(&replica, entry, entry.delivered, log_host, 0);
+    try testing.expect(file.pumpSends(&replica.frame, entry, zigring.monotonicNs() + 5 * std.time.ns_per_s));
+    reply = try readResponderReply(outward[1], &response_buf);
+    try testing.expectEqual(ReplyKind.log_data, reply.kind);
+    try testing.expectEqual(@as(u32, 0), reply.seq_id);
+    try testing.expect(!reply.final);
+
+    // The matching commit advances to seq 1.
+    try sendAndDrainCommit(&replica, entry, entry.delivered, log_host, 0);
+    try testing.expect(file.pumpSends(&replica.frame, entry, zigring.monotonicNs() + 5 * std.time.ns_per_s));
+    reply = try readResponderReply(outward[1], &response_buf);
+    try testing.expectEqual(ReplyKind.log_data, reply.kind);
+    try testing.expectEqual(@as(u32, 1), reply.seq_id);
+    try testing.expect(reply.final);
+
+    // Committing the final chunk closes the session; another commit is stale.
+    try sendAndDrainCommit(&replica, entry, entry.delivered, log_host, 1);
+    try testing.expect(file.pumpSends(&replica.frame, entry, zigring.monotonicNs() + 5 * std.time.ns_per_s));
+    const final_sends = entry.seq_abs;
+    try sendAndDrainCommit(&replica, entry, entry.delivered, log_host, 1);
+    try testing.expectEqual(final_sends, entry.seq_abs);
+}
+
+test "phase 6 responder does not serve ineligible silent or isolated peers" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+    const log_host: u8 = 1;
+
+    try placeResponderOp(&replica, log_host, .nop, 1, .committed);
+
+    // Silent link.
+    entry.silent = true;
+    try sendAndDrainRequest(&replica, entry, 0, log_host, 0);
+    try testing.expectEqual(@as(u64, 0), entry.seq_abs);
+    try testing.expectEqual(@as(u64, 1), entry.delivered);
+    entry.silent = false;
+
+    // Non-up link.
+    entry.state = .none;
+    try sendAndDrainRequest(&replica, entry, entry.delivered, log_host, 0);
+    try testing.expectEqual(@as(u64, 0), entry.seq_abs);
+    entry.state = .up;
+
+    // Host isolated by the cluster isolation registry.
+    const registry = &replica.logic.logs[0].registry;
+    const got = try registry.getOrPut(.{ .host = 1, .epoch = 0 });
+    got.value_ptr.* = .{
+        .host = 1,
+        .epoch = 0,
+        .slice = 0,
+        .decided = true,
+    };
+    try sendAndDrainRequest(&replica, entry, entry.delivered, log_host, 0);
+    try testing.expectEqual(@as(u64, 0), entry.seq_abs);
+    try testing.expectEqual(cluster_transport.LinkState.up, entry.state);
+}
+
+test "phase 6 responder serves a returning host whose isolation raised its epoch" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+    const log_host: u8 = 1;
+
+    try placeResponderOp(&replica, log_host, .nop, 1, .committed);
+
+    // The old epoch's isolation record names host 1, while its recovered
+    // state has advanced to the new epoch waiting for chain finalization.
+    const registry = &replica.logic.logs[0].registry;
+    const got = try registry.getOrPut(.{ .host = 1, .epoch = 0 });
+    got.value_ptr.* = .{
+        .host = 1,
+        .epoch = 0,
+        .slice = 0,
+        .decided = true,
+    };
+    replica.sets[1].state = state.atEpochStart(replica.sets[1].state, 1);
+
+    try sendAndDrainRequest(&replica, entry, 0, log_host, 0);
+    try testing.expect(file.pumpSends(&replica.frame, entry, zigring.monotonicNs() + 5 * std.time.ns_per_s));
+    var response_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const reply = try readResponderReply(outward[1], &response_buf);
+    try testing.expectEqual(ReplyKind.log_data, reply.kind);
+    try testing.expectEqual(@as(u32, 0), reply.seq_id);
+}
+
+test "phase 6 responder WAL read error and send pressure diagnose without stalling the link" {
+    const testing = std.testing;
+
+    // WAL read error: the pair writer supplies the WAL tag, but the leaf file
+    // is gone when the request reads it.
+    {
+        var replica: file.ReplicaFixture = undefined;
+        try replica.init(0);
+        defer replica.deinit();
+
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const entry = try replica.attach(1, outward);
+        const log_host: u8 = 1;
+
+        const writer = try openPairWriter(&replica.ctrl, log_host, 0, 0);
+        _ = writer;
+        try replica.ctrl.delete(log_host, 0, 0);
+
+        var response_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+        try sendAndDrainRequest(&replica, entry, 0, log_host, 0);
+        try testing.expect(file.pumpSends(&replica.frame, entry, zigring.monotonicNs() + 5 * std.time.ns_per_s));
+        const reply = try readResponderReply(outward[1], &response_buf);
+        try testing.expectEqual(ReplyKind.delivery_failure, reply.kind);
+        try testing.expectEqualStrings("wal_read_error", reply.diag);
+        try testing.expectEqual(@as(u64, 1), entry.delivered);
+        try testing.expectEqual(cluster_transport.LinkState.up, entry.state);
+    }
+
+    // Send pressure: all send buffers busy first, then after a buffer frees
+    // the responder emits a diagnostic failure instead of leaving the frame
+    // at the delivery cursor.
+    {
+        var replica: file.ReplicaFixture = undefined;
+        try replica.init(0);
+        defer replica.deinit();
+
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const entry = try replica.attach(1, outward);
+        const log_host: u8 = 1;
+
+        try placeResponderOp(&replica, log_host, .nop, 1, .committed);
+
+        var seq: u16 = 0;
+        while (seq < entry.inflight) : (seq += 1) entry.setSendBusy(seq, true);
+        try sendAndDrainRequest(&replica, entry, 0, log_host, 0);
+        try testing.expectEqual(@as(u64, 0), entry.delivered);
+        try testing.expectEqual(@as(u64, 0), entry.seq_abs);
+        seq = 0;
+        while (seq < entry.inflight) : (seq += 1) entry.setSendBusy(seq, false);
+
+        file.drainFrames(&replica.frame, entry);
+        try testing.expectEqual(@as(u64, 1), entry.delivered);
+        try testing.expectEqual(@as(u64, 1), entry.seq_abs);
+        try testing.expect(file.pumpSends(&replica.frame, entry, zigring.monotonicNs() + 5 * std.time.ns_per_s));
+        var response_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+        const reply = try readResponderReply(outward[1], &response_buf);
+        try testing.expectEqual(ReplyKind.delivery_failure, reply.kind);
+        try testing.expectEqualStrings("send_pressure", reply.diag);
+        try testing.expectEqual(cluster_transport.LinkState.up, entry.state);
+    }
+}
+
+// ============================================================================
+// Phase 7: catch-up requester reassembly, triggers, selection, scheduling
+// ============================================================================
+
+const SentCatchFrame = struct {
+    op: u8,
+    host_id: u8 = 0,
+    seq_id: u32 = 0,
+    after_state_id: u128 = 0,
+};
+
+fn readSentCatchFrame(fd: posix.fd_t, buf: []u8) !SentCatchFrame {
+    const len = try file.readFrame(fd, buf);
+    const view = try cluster_transport.decodeFrame(buf[0..len]);
+    switch (view.op_code) {
+        cluster_transport.OP_DELIVER_LOG => {
+            const decoded = try cluster_transport.decodeDeliverLog(view.payload);
+            return .{
+                .op = view.op_code,
+                .host_id = decoded.host_id,
+                .after_state_id = decoded.after_state_id,
+            };
+        },
+        cluster_transport.OP_DELIVER_LOG_COMMIT => {
+            const decoded = try cluster_transport.decodeDeliverLogCommit(view.payload);
+            return .{
+                .op = view.op_code,
+                .host_id = decoded.host_id,
+                .seq_id = decoded.seq_id,
+            };
+        },
+        else => return .{ .op = view.op_code },
+    }
+}
+
+fn pushDeliverResponseFrame(
+    entry: *cluster_transport.LinkEntry,
+    abs: u64,
+    host_id: u8,
+    seq_id: u32,
+    delivery: cluster_transport.LogDelivery,
+) !void {
+    var payload: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const plen = try cluster_transport.encodeDeliverLogResponse(&payload, .{
+        .host_id = host_id,
+        .seq_id = seq_id,
+        .data = delivery,
+    });
+    var wire: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const len = try cluster_transport.encodeFrame(&wire, .{
+        .seq_id = @truncate(abs),
+        .vector_clock_frame = .{ .host_idx = 0, .state = 0 },
+        .op_code = cluster_transport.OP_DELIVER_LOG_RESPONSE,
+        .op_payload = payload[0..plen],
+    });
+    try entry.reorder.push(abs, wire[0..len]);
+}
+
+fn pushDeliverCommitInboundFrame(
+    entry: *cluster_transport.LinkEntry,
+    abs: u64,
+    host_id: u8,
+    seq_id: u32,
+) !void {
+    var payload: [32]u8 = undefined;
+    const plen = try cluster_transport.encodeDeliverLogCommit(&payload, .{
+        .host_id = host_id,
+        .seq_id = seq_id,
+    });
+    var wire: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const len = try cluster_transport.encodeFrame(&wire, .{
+        .seq_id = @truncate(abs),
+        .vector_clock_frame = .{ .host_idx = 0, .state = 0 },
+        .op_code = cluster_transport.OP_DELIVER_LOG_COMMIT,
+        .op_payload = payload[0..plen],
+    });
+    try entry.reorder.push(abs, wire[0..len]);
+}
+
+fn pushDecisionInboundFrame(
+    entry: *cluster_transport.LinkEntry,
+    abs: u64,
+    state_id: u128,
+    decision: cluster_transport.DecisionKind,
+) !void {
+    var payload: [32]u8 = undefined;
+    const plen = try cluster_transport.encodeDecision(&payload, .{
+        .state_id = state_id,
+        .decision = decision,
+    });
+    var wire: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const len = try cluster_transport.encodeFrame(&wire, .{
+        .seq_id = @truncate(abs),
+        .vector_clock_frame = .{ .host_idx = 0, .state = 0 },
+        .op_code = cluster_transport.OP_DECISION,
+        .op_payload = payload[0..plen],
+    });
+    try entry.reorder.push(abs, wire[0..len]);
+}
+
+fn appendStreamNop(
+    stream: []u8,
+    pos: *usize,
+    slice: u128,
+    status: cluster_transport.LogStreamStatus,
+) !void {
+    var body_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const body = try encodePhase5CatchUpBody(.nop, &body_buf);
+    const n = try cluster_transport.encodeLogStreamRecord(stream[pos.*..], .{
+        .slice = slice,
+        .status = status,
+        .body = body,
+    });
+    pos.* += n;
+}
+
+test "phase 7 requester reassembles split headers and bodies with stop-and-wait commit order" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+    const log_host: u8 = 1;
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    file.queueCatchUpLog(&replica.frame, log_host);
+    file.catchUpTickAt(&replica.frame, 1_000_000_000);
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+    var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const request = try readSentCatchFrame(outward[1], &frame_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_LOG, request.op);
+    try testing.expectEqual(log_host, request.host_id);
+    try testing.expectEqual(@as(u128, 0), request.after_state_id);
+
+    var body1_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const body1 = try encodePhase5CatchUpBody(.nop, &body1_buf);
+    var body2_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const body2 = try encodePhase5CatchUpBody(.{
+        .create = .{ .compensator = "marker", .payload = "rejected-body" },
+    }, &body2_buf);
+
+    var rec1_buf: [cluster_transport.LOG_STREAM_BODY_MAX + 32]u8 = undefined;
+    const rec1_len = try cluster_transport.encodeLogStreamRecord(&rec1_buf, .{
+        .slice = 1,
+        .status = .committed,
+        .body = body1,
+    });
+    var rec2_buf: [cluster_transport.LOG_STREAM_BODY_MAX + 32]u8 = undefined;
+    const rec2_len = try cluster_transport.encodeLogStreamRecord(&rec2_buf, .{
+        .slice = 2,
+        .status = .rejected,
+        .body = body2,
+    });
+
+    var stream: [cluster_transport.CHUNK_DATA_MAX * 2]u8 = undefined;
+    @memcpy(stream[0..rec1_len], rec1_buf[0..rec1_len]);
+    @memcpy(stream[rec1_len..][0..rec2_len], rec2_buf[0..rec2_len]);
+    const total = rec1_len + rec2_len;
+
+    const rec2_header_len = blk: {
+        const hdr = try cluster_transport.decodeLogStreamHeader(rec2_buf[0..rec2_len]);
+        break :blk hdr.header_len;
+    };
+    const split0: usize = 5; // inside record 1's fixed header
+    const split1: usize = rec1_len + rec2_header_len / 2; // inside record 2's header
+    const split2: usize = rec1_len + rec2_header_len + body2.len / 2; // inside record 2's body
+
+    const log = &replica.logic.logs[log_host];
+
+    // Chunk 0: partial header only. No record can be placed, but the chunk is
+    // consumed and committed at seq 0.
+    try pushDeliverResponseFrame(entry, 0, log_host, 0, .{ .log_data = .{
+        .data = stream[0..split0],
+        .final = false,
+    } });
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(@as(u64, 0), log.applied_head);
+    try testing.expectEqual(@as(u64, 1), log.status.tail);
+    try testing.expectEqual(@as(u64, 2), entry.seq_abs);
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+    const commit0 = try readSentCatchFrame(outward[1], &frame_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_LOG_COMMIT, commit0.op);
+    try testing.expectEqual(log_host, commit0.host_id);
+    try testing.expectEqual(@as(u32, 0), commit0.seq_id);
+
+    // Chunk 1: finishes record 1 and starts record 2's header. Record 1 is
+    // placed and applied, committed at seq 1; record 2 is not yet complete.
+    try pushDeliverResponseFrame(entry, 1, log_host, 1, .{ .log_data = .{
+        .data = stream[split0..split1],
+        .final = false,
+    } });
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(@as(u64, 1), log.applied_head);
+    try testing.expectEqual(@as(u64, 2), log.status.tail);
+    try testing.expectEqual(@as(u64, 3), entry.seq_abs);
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+    const commit1 = try readSentCatchFrame(outward[1], &frame_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_LOG_COMMIT, commit1.op);
+    try testing.expectEqual(@as(u32, 1), commit1.seq_id);
+
+    // Chunk 2: finishes the header and half the body of record 2. Still only
+    // record 1 is applied, and the partial body stays in the reassembly buffer.
+    try pushDeliverResponseFrame(entry, 2, log_host, 2, .{ .log_data = .{
+        .data = stream[split1..split2],
+        .final = false,
+    } });
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(@as(u64, 1), log.applied_head);
+    try testing.expectEqual(@as(u64, 2), log.status.tail);
+    try testing.expectEqual(@as(u64, 4), entry.seq_abs);
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+    const commit2 = try readSentCatchFrame(outward[1], &frame_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_LOG_COMMIT, commit2.op);
+    try testing.expectEqual(@as(u32, 2), commit2.seq_id);
+
+    // Chunk 3: finishes record 2 with final=true. The rejected record applies
+    // through the rejected branch without mutating data-set state; commit 3
+    // closes the request.
+    try pushDeliverResponseFrame(entry, 3, log_host, 3, .{ .log_data = .{
+        .data = stream[split2..total],
+        .final = true,
+    } });
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(@as(u64, 2), log.applied_head);
+    try testing.expectEqual(@as(u64, 3), log.status.tail);
+    try testing.expectEqual(state.OpStatus.rejected, log.status.retainedAt(2).?.status);
+    try testing.expectEqual(@as(usize, 0), replica.sets[log_host].sessions.count());
+    try testing.expectEqual(@as(u128, 2), replica.sets[log_host].applied[log_host]);
+    try testing.expectEqual(@as(u64, 5), entry.seq_abs);
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+    const commit3 = try readSentCatchFrame(outward[1], &frame_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_LOG_COMMIT, commit3.op);
+    try testing.expectEqual(@as(u32, 3), commit3.seq_id);
+
+    const rq = &replica.frame.requester.?.logs[log_host];
+    try testing.expect(!rq.session.active);
+    try testing.expect(!rq.wanted);
+    try testing.expect(rq.completed);
+    try testing.expectEqual(@as(u64, 2), rq.records);
+    try testing.expectEqual(@as(u128, 0), rq.from_state_id);
+    try testing.expectEqual(@as(u128, 2), rq.to_state_id);
+}
+
+test "phase 7 requester withholds commit while placement is backpressured and retries from applied cursor" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+    const log_host: u8 = 1;
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    file.queueCatchUpLog(&replica.frame, log_host);
+    file.catchUpTickAt(&replica.frame, 1_000_000_000);
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+    var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    _ = try readSentCatchFrame(outward[1], &frame_buf);
+
+    const writer = try openPairWriter(&replica.ctrl, log_host, 0, 0);
+    try fillWalToFull(writer);
+    fillSlackFull(writer) catch return error.TestUnexpectedResult;
+
+    var body_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const body = try encodePhase5CatchUpBody(.nop, &body_buf);
+    var stream: [cluster_transport.LOG_STREAM_BODY_MAX + 32]u8 = undefined;
+    const stream_len = try cluster_transport.encodeLogStreamRecord(&stream, .{
+        .slice = 1,
+        .status = .committed,
+        .body = body,
+    });
+
+    try pushDeliverResponseFrame(entry, 0, log_host, 0, .{ .log_data = .{
+        .data = stream[0..stream_len],
+        .final = true,
+    } });
+    file.drainFrames(&replica.frame, entry);
+    const log = &replica.logic.logs[log_host];
+    const rq = &replica.frame.requester.?.logs[log_host];
+    try testing.expectEqual(@as(u64, 1), log.status.tail);
+    try testing.expectEqual(@as(u64, 0), log.applied_head);
+    try testing.expectEqual(@as(u64, 1), entry.seq_abs);
+    try testing.expect(rq.session.active);
+    try testing.expect(rq.session.blocked_local);
+    try testing.expect(!rq.session.commit_pending);
+    try testing.expectEqual(@as(usize, 0), replica.sets[log_host].sessions.count());
+
+    // Free the WAL, then retry on the requester pass: placement succeeds and
+    // only now does the commit go out.
+    flushSyncToFile(writer);
+    file.catchUpTickAt(&replica.frame, zigring.monotonicNs());
+    try testing.expectEqual(@as(u64, 2), log.status.tail);
+    try testing.expectEqual(@as(u64, 1), log.applied_head);
+    try testing.expectEqual(@as(u64, 2), entry.seq_abs);
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+    const commit = try readSentCatchFrame(outward[1], &frame_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_LOG_COMMIT, commit.op);
+    try testing.expectEqual(@as(u32, 0), commit.seq_id);
+    try testing.expect(!rq.session.active);
+    try testing.expect(rq.completed);
+}
+
+test "phase 7 requester skips duplicate and already applied records" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+    const log_host: u8 = 1;
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+
+    var create_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const create_body = try encodePhase5CatchUpBody(.{
+        .create = .{ .compensator = "marker", .payload = "once" },
+    }, &create_buf);
+    var nop_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const nop_body = try encodePhase5CatchUpBody(.nop, &nop_buf);
+
+    var first_stream: [cluster_transport.LOG_STREAM_BODY_MAX + 64]u8 = undefined;
+    var first_len: usize = 0;
+    const r1 = try cluster_transport.encodeLogStreamRecord(first_stream[first_len..], .{
+        .slice = 1,
+        .status = .committed,
+        .body = create_body,
+    });
+    first_len += r1;
+    const r2 = try cluster_transport.encodeLogStreamRecord(first_stream[first_len..], .{
+        .slice = 2,
+        .status = .committed,
+        .body = nop_body,
+    });
+    first_len += r2;
+
+    file.queueCatchUpLog(&replica.frame, log_host);
+    file.catchUpTickAt(&replica.frame, 1_000_000_000);
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+    _ = try readSentCatchFrame(outward[1], &frame_buf);
+    try pushDeliverResponseFrame(entry, 0, log_host, 0, .{ .log_data = .{
+        .data = first_stream[0..first_len],
+        .final = true,
+    } });
+    file.drainFrames(&replica.frame, entry);
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+    const commit0 = try readSentCatchFrame(outward[1], &frame_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_LOG_COMMIT, commit0.op);
+    try testing.expectEqual(@as(u64, 2), replica.logic.logs[log_host].applied_head);
+    try testing.expectEqual(@as(usize, 1), replica.sets[log_host].sessions.count());
+
+    // A later request starts from the applied frontier (slice 2). A responder
+    // that resends the already applied slice 1 as a duplicate is skipped; the
+    // new slice 3 still installs.
+    file.queueCatchUpLog(&replica.frame, log_host);
+    file.catchUpTickAt(&replica.frame, 2_000_000_000);
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+    const request = try readSentCatchFrame(outward[1], &frame_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_LOG, request.op);
+    try testing.expectEqual(@as(u128, 2), request.after_state_id);
+
+    var second_stream: [cluster_transport.LOG_STREAM_BODY_MAX + 128]u8 = undefined;
+    var second_len: usize = 0;
+    const d1 = try cluster_transport.encodeLogStreamRecord(second_stream[second_len..], .{
+        .slice = 1,
+        .status = .committed,
+        .body = create_body,
+    });
+    second_len += d1;
+    const d2 = try cluster_transport.encodeLogStreamRecord(second_stream[second_len..], .{
+        .slice = 3,
+        .status = .committed,
+        .body = nop_body,
+    });
+    second_len += d2;
+    try pushDeliverResponseFrame(entry, 1, log_host, 0, .{ .log_data = .{
+        .data = second_stream[0..second_len],
+        .final = true,
+    } });
+    file.drainFrames(&replica.frame, entry);
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+    const commit1 = try readSentCatchFrame(outward[1], &frame_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_LOG_COMMIT, commit1.op);
+    try testing.expectEqual(@as(u32, 0), commit1.seq_id);
+    try testing.expectEqual(@as(u64, 4), replica.logic.logs[log_host].status.tail);
+    try testing.expectEqual(@as(u64, 3), replica.logic.logs[log_host].applied_head);
+    try testing.expectEqual(@as(usize, 1), replica.sets[log_host].sessions.count());
+}
+
+test "phase 7 requester consumes stale responses and commits and resets on sequence mismatch" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+    const log_host: u8 = 1;
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+
+    // No active request: an unsolicited response is consumed and ignored.
+    try pushDeliverResponseFrame(entry, 0, log_host, 0, .{ .log_data = .{
+        .data = "",
+        .final = true,
+    } });
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(@as(u64, 1), entry.delivered);
+    try testing.expectEqual(@as(u64, 0), entry.seq_abs);
+    try testing.expectEqual(@as(u64, 1), replica.logic.logs[log_host].status.tail);
+
+    file.queueCatchUpLog(&replica.frame, log_host);
+    file.catchUpTickAt(&replica.frame, 1_000_000_000);
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+    _ = try readSentCatchFrame(outward[1], &frame_buf);
+    const rq = &replica.frame.requester.?.logs[log_host];
+    try testing.expect(rq.session.active);
+    try testing.expectEqual(@as(u32, 0), rq.session.seq_id);
+
+    // A response with the wrong sequence number resets the active request.
+    try pushDeliverResponseFrame(entry, 1, log_host, 1, .{ .log_data = .{
+        .data = "",
+        .final = true,
+    } });
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(@as(u64, 2), entry.delivered);
+    try testing.expect(!rq.session.active);
+    try testing.expect(rq.wanted);
+    try testing.expectEqual(@as(u64, 1), entry.seq_abs);
+    try testing.expectEqual(@as(u64, 1), replica.logic.logs[log_host].status.tail);
+
+    // A stale inbound commit for the responder path is also consumed without
+    // stalling or answering.
+    try pushDeliverCommitInboundFrame(entry, 2, log_host, 0);
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(@as(u64, 3), entry.delivered);
+    try testing.expectEqual(@as(u64, 1), entry.seq_abs);
+
+    // The next requester pass re-issues from seq 0.
+    file.catchUpTickAt(&replica.frame, 1_000_000_001);
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+    const retry = try readSentCatchFrame(outward[1], &frame_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_LOG, retry.op);
+    try testing.expectEqual(log_host, retry.host_id);
+    try testing.expect(rq.session.active);
+    try testing.expectEqual(@as(u32, 0), rq.session.seq_id);
+}
+
+test "phase 7 peer rotation prefers author then ascending host_id and handles out_of_date and delivery_failure" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: WideSurvivorFixture = undefined;
+    try f.init(dir, 0, 0, 1);
+    defer f.deinit();
+    const now = zigring.monotonicNs();
+    const e1 = try f.attachHealthy(1, now);
+    const e2 = try f.attachHealthy(2, now);
+    const e3 = try f.attachHealthy(3, now);
+
+    var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const log_host: u8 = 3;
+    file.queueCatchUpLog(&f.frame, log_host);
+    file.catchUpTickAt(&f.frame, now);
+
+    // Author (host 3) is preferred first.
+    try testing.expect(file.pumpSends(&f.frame, e3, now + 5 * std.time.ns_per_s));
+    const first = try readSentCatchFrame(f.peer_fds[3], &frame_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_LOG, first.op);
+    try testing.expectEqual(@as(u8, log_host), first.host_id);
+    try testing.expectEqual(@as(u128, 0), first.after_state_id);
+
+    // out_of_date from the author rotates to the lowest other host (1).
+    try pushDeliverResponseFrame(e3, 0, log_host, 0, .{ .out_of_date = .{ .state_id = 50 } });
+    file.drainFrames(&f.frame, e3);
+    const rq = &f.frame.requester.?.logs[log_host];
+    try testing.expectEqual(@as(u128, 50), rq.last_out_of_date_state_id);
+    try testing.expectEqual(@as(?u8, 1), rq.last_peer);
+    try testing.expectEqual(@as(u32, 0), rq.failure_events);
+    try testing.expect(!rq.all_out_of_date);
+    try testing.expect(file.pumpSends(&f.frame, e1, now + 5 * std.time.ns_per_s));
+    const second = try readSentCatchFrame(f.peer_fds[1], &frame_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_LOG, second.op);
+    try testing.expectEqual(log_host, second.host_id);
+
+    // delivery_failure from host 1 rotates to host 2.
+    try pushDeliverResponseFrame(e1, 0, log_host, 0, .{ .delivery_failure = .{ .diag = "wal_read_error" } });
+    file.drainFrames(&f.frame, e1);
+    try testing.expectEqual(file.CatchUpOutcome.delivery_failure, rq.last_failure);
+    try testing.expectEqual(@as(?u8, 2), rq.last_peer);
+    try testing.expect(file.pumpSends(&f.frame, e2, now + 5 * std.time.ns_per_s));
+    const third = try readSentCatchFrame(f.peer_fds[2], &frame_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_LOG, third.op);
+    try testing.expectEqual(log_host, third.host_id);
+
+    // out_of_date from host 2 exhausts the eligible set. Host 1 failed with
+    // delivery_failure, so this is not an all-out_of_date failure, and the
+    // requester enters bounded backoff instead of sending immediately.
+    try pushDeliverResponseFrame(e2, 0, log_host, 0, .{ .out_of_date = .{ .state_id = 50 } });
+    file.drainFrames(&f.frame, e2);
+    try testing.expect(rq.round_exhausted);
+    try testing.expect(!rq.all_out_of_date);
+    try testing.expectEqual(@as(u32, 1), rq.failure_events);
+    try testing.expect(rq.next_attempt_ns > zigring.monotonicNs() - std.time.s_per_day);
+    try testing.expect(rq.backoff_ns >= cluster_transport.RETRY_MIN);
+    try testing.expect(rq.backoff_ns <= cluster_transport.RETRY_MAX);
+    try testing.expectEqual(@as(u64, 1), e1.seq_abs);
+    try testing.expectEqual(@as(u64, 1), e2.seq_abs);
+    try testing.expectEqual(@as(u64, 1), e3.seq_abs);
+
+    // When the author has no link, the other eligible hosts are considered in
+    // ascending host_id order starting at the lowest.
+    file.queueCatchUpLog(&f.frame, 4);
+    file.catchUpTickAt(&f.frame, zigring.monotonicNs());
+    try testing.expect(file.pumpSends(&f.frame, e1, now + 5 * std.time.ns_per_s));
+    const fourth = try readSentCatchFrame(f.peer_fds[1], &frame_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_LOG, fourth.op);
+    try testing.expectEqual(@as(u8, 4), fourth.host_id);
+}
+
+test "phase 7 requester backoff grows within RETRY_MIN and RETRY_MAX on wheel ticks" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+    const log_host: u8 = 1;
+    const timeout_ns: u64 = @intCast(@max(replica.cfg.cluster.?.handshake_timeout.value(), 0));
+    try testing.expect(timeout_ns > 0);
+
+    file.queueCatchUpLog(&replica.frame, log_host);
+    var start_now: u64 = 1_000_000_000;
+    file.catchUpTickAt(&replica.frame, start_now);
+    const rq = &replica.frame.requester.?.logs[log_host];
+    try testing.expect(rq.session.active);
+    try testing.expectEqual(cluster_transport.RETRY_MIN, rq.backoff_ns);
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+
+    var delay = cluster_transport.RETRY_MIN;
+    var iter: usize = 0;
+    while (iter < 7) : (iter += 1) {
+        const expire_at = start_now + timeout_ns + 1;
+        file.catchUpTickAt(&replica.frame, expire_at);
+        try testing.expectEqual(file.CatchUpOutcome.timeout, rq.last_failure);
+        try testing.expect(!rq.session.active);
+        try testing.expect(rq.round_exhausted);
+        try testing.expectEqual(expire_at + delay, rq.next_attempt_ns);
+        delay = file.nextBackoff(delay);
+        try testing.expectEqual(delay, rq.backoff_ns);
+        try testing.expect(delay >= cluster_transport.RETRY_MIN);
+        try testing.expect(delay <= cluster_transport.RETRY_MAX);
+
+        const sends_before = entry.seq_abs;
+        if (delay > 0) {
+            file.catchUpTickAt(&replica.frame, rq.next_attempt_ns - 1);
+            try testing.expectEqual(sends_before, entry.seq_abs);
+        }
+        const retry_at = rq.next_attempt_ns;
+        file.catchUpTickAt(&replica.frame, retry_at);
+        try testing.expect(rq.session.active);
+        try testing.expectEqual(sends_before + 1, entry.seq_abs);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        start_now = retry_at;
+    }
+    try testing.expectEqual(cluster_transport.RETRY_MAX, delay);
+}
+
+test "phase 7 triggers queue on link-up, gap observation, post-recovery lag and local absence" {
+    const testing = std.testing;
+
+    // Link-up queues every replicated log and the wheel pass sends each.
+    {
+        var replica: file.ReplicaFixture = undefined;
+        try replica.init(0);
+        defer replica.deinit();
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const entry = try replica.attach(1, outward);
+        const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+        file.catchUpOnLinkUp(&replica.frame, 1);
+        const req_state = replica.frame.requester orelse return error.MissingRequester;
+        try testing.expect(req_state.logs[0].wanted);
+        try testing.expect(req_state.logs[1].wanted);
+        try testing.expectEqual(@as(u64, 0), entry.seq_abs);
+
+        file.catchUpTickAt(&replica.frame, 1_000_000_000);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+        const a = try readSentCatchFrame(outward[1], &frame_buf);
+        const b = try readSentCatchFrame(outward[1], &frame_buf);
+        try testing.expect(a.op == cluster_transport.OP_DELIVER_LOG and b.op == cluster_transport.OP_DELIVER_LOG);
+        try testing.expect(a.host_id != b.host_id);
+    }
+
+    // Gap observation keeps noteSeen and queues the observed log.
+    {
+        var replica: file.ReplicaFixture = undefined;
+        try replica.init(1);
+        defer replica.deinit();
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const entry = try replica.attach(0, outward);
+        try placeResponderOp(&replica, 0, .nop, 1, .committed);
+        try pushTestRecordFrame(&replica, entry, 0, .nop, 3, 0);
+        file.drainFrames(&replica.frame, entry);
+        try testing.expect(replica.logic.logs[0].known_high >= 3);
+        const req_state = replica.frame.requester orelse return error.MissingRequester;
+        try testing.expect(req_state.logs[0].wanted);
+    }
+
+    // Post-recovery lag queues when the applied frontier is behind the
+    // recovered/observed frontier.
+    {
+        var replica: file.ReplicaFixture = undefined;
+        try replica.init(0);
+        defer replica.deinit();
+        try placeResponderOp(&replica, 1, .nop, 1, .committed);
+        file.beginIndexStartup(&replica.frame, .{});
+        const req_state = replica.frame.requester orelse return error.MissingRequester;
+        try testing.expect(req_state.logs[1].wanted);
+        try testing.expect(!req_state.logs[0].wanted);
+    }
+
+    // Decision referencing a locally absent slice queues the log.
+    {
+        var replica: file.ReplicaFixture = undefined;
+        try replica.init(0);
+        defer replica.deinit();
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const entry = try replica.attach(1, outward);
+        try pushDecisionInboundFrame(entry, 0, 5, .confirmed);
+        file.drainFrames(&replica.frame, entry);
+        const req_state = replica.frame.requester orelse return error.MissingRequester;
+        try testing.expect(req_state.logs[0].wanted);
+    }
+
+    // Envelope referencing a locally absent slice queues the foreign log.
+    {
+        var replica: file.ReplicaFixture = undefined;
+        try replica.init(1);
+        defer replica.deinit();
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const entry = try replica.attach(0, outward);
+        const bits = [_]u8{1};
+        var payload: [cluster_transport.FRAME_CAP]u8 = undefined;
+        var w = binary.Writer.init(&payload);
+        try consensus_driver.encodeLogBody(&w, .nop, .{
+            .start_state_idx = 5,
+            .no_of_decisions = 1,
+            .decisions = &bits,
+        });
+        var wire: [cluster_transport.FRAME_CAP]u8 = undefined;
+        const len = try cluster_transport.encodeFrame(&wire, .{
+            .seq_id = 0,
+            .vector_clock_frame = .{ .host_idx = 0, .state = 0 },
+            .op_code = cluster_transport.OP_NOP,
+            .op_payload = payload[0..w.pos],
+            .state_id = 1,
+            .prev_state_id = 0,
+        });
+        try entry.reorder.push(0, wire[0..len]);
+        file.drainFrames(&replica.frame, entry);
+        const req_state = replica.frame.requester orelse return error.MissingRequester;
+        try testing.expect(req_state.logs[0].wanted);
+    }
+}
+
+test "phase 7 concurrent distinct log hosts multiplex on one peer link" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+
+    file.queueCatchUpLog(&replica.frame, 0);
+    file.queueCatchUpLog(&replica.frame, 1);
+    file.catchUpTickAt(&replica.frame, 1_000_000_000);
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+    const req_a = try readSentCatchFrame(outward[1], &frame_buf);
+    const req_b = try readSentCatchFrame(outward[1], &frame_buf);
+    try testing.expect(req_a.op == cluster_transport.OP_DELIVER_LOG);
+    try testing.expect(req_b.op == cluster_transport.OP_DELIVER_LOG);
+    try testing.expect(req_a.host_id != req_b.host_id);
+
+    const rt = replica.frame.requester orelse return error.MissingRequester;
+    try testing.expect(rt.logs[0].session.active);
+    try testing.expect(rt.logs[1].session.active);
+    try testing.expectEqual(@as(u32, 0), rt.logs[0].session.seq_id);
+    try testing.expectEqual(@as(u32, 0), rt.logs[1].session.seq_id);
+    try testing.expectEqual(@as(u8, 1), rt.logs[0].session.peer);
+    try testing.expectEqual(@as(u8, 1), rt.logs[1].session.peer);
+
+    // Complete log 1 first; log 0 stays independently in flight.
+    try pushDeliverResponseFrame(entry, 0, 1, 0, .{ .log_data = .{ .data = "", .final = true } });
+    file.drainFrames(&replica.frame, entry);
+    try testing.expect(!rt.logs[1].session.active);
+    try testing.expect(rt.logs[1].completed);
+    try testing.expect(rt.logs[0].session.active);
+    try testing.expect(rt.logs[0].session.awaiting_response);
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+    const commit1 = try readSentCatchFrame(outward[1], &frame_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_LOG_COMMIT, commit1.op);
+    try testing.expectEqual(@as(u8, 1), commit1.host_id);
+    try testing.expectEqual(@as(u32, 0), commit1.seq_id);
+
+    try pushDeliverResponseFrame(entry, 1, 0, 0, .{ .log_data = .{ .data = "", .final = true } });
+    file.drainFrames(&replica.frame, entry);
+    try testing.expect(!rt.logs[0].session.active);
+    try testing.expect(rt.logs[0].completed);
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+    const commit0 = try readSentCatchFrame(outward[1], &frame_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_LOG_COMMIT, commit0.op);
+    try testing.expectEqual(@as(u8, 0), commit0.host_id);
+    try testing.expectEqual(@as(u32, 0), commit0.seq_id);
+}
+
+test "phase 7 malformed stream fails without state mutation and rotates" {
+    const testing = std.testing;
+
+    const Variant = enum { invalid_status, oversized_body, corrupt_length, out_of_order_slice, truncated_final };
+    const variants = [_]Variant{ .invalid_status, .oversized_body, .corrupt_length, .out_of_order_slice, .truncated_final };
+
+    for (variants) |variant| {
+        var replica: file.ReplicaFixture = undefined;
+        try replica.init(0);
+        defer replica.deinit();
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const entry = try replica.attach(1, outward);
+        const log_host: u8 = 1;
+        const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+        file.queueCatchUpLog(&replica.frame, log_host);
+        file.catchUpTickAt(&replica.frame, 1_000_000_000);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+        _ = try readSentCatchFrame(outward[1], &frame_buf);
+
+        var stream: [512]u8 = undefined;
+        var len: usize = 0;
+        switch (variant) {
+            .invalid_status => {
+                // A valid first record followed by a non-terminal status: the
+                // whole buffer is validated before anything installs.
+                try appendStreamNop(&stream, &len, 1, .committed);
+                const at = len;
+                @memset(stream[at..][0..16], 0);
+                stream[at + 16] = 0; // none is not a terminal stream status
+                stream[at + 17] = 0;
+                len += 18;
+            },
+            .oversized_body => {
+                const at = len;
+                @memset(stream[at..][0..16], 0);
+                stream[at] = 2;
+                stream[at + 16] = 1; // committed
+                // uvarint 5000 (> LOG_STREAM_BODY_MAX)
+                stream[at + 17] = 0x88;
+                stream[at + 18] = 0x27;
+                len += 19;
+            },
+            .corrupt_length => {
+                const at = len;
+                @memset(stream[at..][0..16], 0);
+                stream[at] = 2;
+                stream[at + 16] = 1;
+                // Ten continuation bytes: corrupt/overflowing varint.
+                @memset(stream[at + 17 .. at + 27], 0x80);
+                len += 27;
+            },
+            .out_of_order_slice => {
+                try appendStreamNop(&stream, &len, 2, .committed);
+                try appendStreamNop(&stream, &len, 1, .committed);
+            },
+            .truncated_final => {
+                // A valid complete first record followed by an incomplete
+                // header on the final chunk: reject before installing anything.
+                try appendStreamNop(&stream, &len, 1, .committed);
+                @memset(stream[len..][0..10], 0);
+                len += 10;
+            },
+        }
+
+        try pushDeliverResponseFrame(entry, 0, log_host, 0, .{ .log_data = .{
+            .data = stream[0..len],
+            .final = true,
+        } });
+        file.drainFrames(&replica.frame, entry);
+
+        const log = &replica.logic.logs[log_host];
+        const rq = &replica.frame.requester.?.logs[log_host];
+        try testing.expectEqual(@as(u64, 1), log.status.tail);
+        try testing.expectEqual(@as(u64, 0), log.applied_head);
+        try testing.expectEqual(@as(usize, 0), replica.sets[log_host].sessions.count());
+        try testing.expectEqual(@as(u128, 0), replica.sets[log_host].applied[log_host]);
+        try testing.expectEqual(@as(u64, 1), entry.seq_abs);
+        try testing.expectEqual(file.CatchUpOutcome.protocol_error, rq.last_failure);
+        try testing.expect(!rq.session.active);
+        try testing.expect(rq.wanted);
+    }
+}
+
+test "phase 7 all candidates out_of_date emits one deduplicated failure and no convergence" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: SurvivorFixture = undefined;
+    try f.init(dir, 0, 0, 1);
+    defer f.deinit();
+    const now = zigring.monotonicNs();
+    const e1 = try f.attachHealthy(1, now);
+    const e2 = try f.attachHealthy(2, now);
+    var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+
+    var capture = try StartupLogCapture.begin();
+    const log_host: u8 = 2; // author 2, then other eligible host 1
+    file.queueCatchUpLog(&f.frame, log_host);
+    file.catchUpTickAt(&f.frame, now);
+    try testing.expect(file.pumpSends(&f.frame, e2, now + 5 * std.time.ns_per_s));
+    const req2 = try readSentCatchFrame(f.peer_fds[2], &frame_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_LOG, req2.op);
+    try testing.expectEqual(log_host, req2.host_id);
+
+    try pushDeliverResponseFrame(e2, 0, log_host, 0, .{ .out_of_date = .{ .state_id = 77 } });
+    file.drainFrames(&f.frame, e2);
+    const rq = &f.frame.requester.?.logs[log_host];
+    try testing.expectEqual(@as(u32, 0), rq.failure_events);
+    try testing.expect(!rq.all_out_of_date);
+    try testing.expectEqual(@as(?u8, 1), rq.last_peer);
+
+    try testing.expect(file.pumpSends(&f.frame, e1, now + 5 * std.time.ns_per_s));
+    const req1 = try readSentCatchFrame(f.peer_fds[1], &frame_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_LOG, req1.op);
+    try pushDeliverResponseFrame(e1, 0, log_host, 0, .{ .out_of_date = .{ .state_id = 77 } });
+    file.drainFrames(&f.frame, e1);
+    try testing.expect(rq.all_out_of_date);
+    try testing.expectEqual(@as(u32, 1), rq.failure_events);
+    try testing.expectEqual(@as(u128, 77), rq.last_out_of_date_state_id);
+    try testing.expect(rq.wanted);
+    try testing.expect(!rq.completed);
+    try testing.expectEqual(@as(u64, 0), f.logic.logs[log_host].status.tail - 1);
+    try testing.expectEqual(@as(u64, 0), f.logic.logs[log_host].applied_head);
+
+    // Retrying on a later wheel pass re-asks all candidates; the same failure
+    // at the same cursor is deduplicated.
+    const retry_at = rq.next_attempt_ns;
+    file.catchUpTickAt(&f.frame, retry_at);
+    try testing.expect(file.pumpSends(&f.frame, e2, now + 5 * std.time.ns_per_s));
+    const retry_req = try readSentCatchFrame(f.peer_fds[2], &frame_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_LOG, retry_req.op);
+    try pushDeliverResponseFrame(e2, e2.delivered, log_host, 0, .{ .out_of_date = .{ .state_id = 77 } });
+    file.drainFrames(&f.frame, e2);
+    try pushDeliverResponseFrame(e1, e1.delivered, log_host, 0, .{ .out_of_date = .{ .state_id = 77 } });
+    try testing.expect(file.pumpSends(&f.frame, e1, now + 5 * std.time.ns_per_s));
+    _ = try readSentCatchFrame(f.peer_fds[1], &frame_buf);
+    file.drainFrames(&f.frame, e1);
+    try testing.expectEqual(@as(u32, 1), rq.failure_events);
+
+    const text = try capture.finish();
+    defer testing.allocator.free(text);
+    const records = try parseStartupLogRecords(text);
+    defer freeStartupLogRecords(records);
+    var failed_events: usize = 0;
+    var completed_events: usize = 0;
+    for (records) |*record| {
+        const event = record.eventName() orelse continue;
+        if (std.mem.eql(u8, event, "catch_up_failed")) {
+            try testing.expectEqualStrings("out_of_date", record.text("outcome") orelse return error.MissingOutcome);
+            try testing.expectEqual(@as(u64, log_host), record.number("log_host_id") orelse return error.MissingLogHost);
+            failed_events += 1;
+        } else if (std.mem.eql(u8, event, "catch_up_completed")) {
+            completed_events += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), failed_events);
+    try testing.expectEqual(@as(usize, 0), completed_events);
+}
+
+
+// ============================================================================
+// Phase 8: isolation, capture, restart, and epoch-reset interaction
+// ============================================================================
+
+test "phase 8 catch-up stays active during every restart phase and peer gate stays open" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+    const log_host: u8 = 1;
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const phases = [_]consensus_driver.RestartPhase{
+        .isolating,
+        .awaiting_capture,
+        .finalizing,
+        .awaiting_finalize,
+    };
+    var i: usize = 0;
+    while (i < phases.len) : (i += 1) {
+        replica.logic.restart = .{ .phase = phases[i], .host = 0, .epoch = 1 };
+        replica.logic.restart_probe.reset();
+        replica.ctrl.setClientAccepting(replica.frame.index_idx, false);
+        replica.ctrl.setPeerAccepting(replica.frame.index_idx, true);
+
+        try testing.expect(file.backgroundSuppressed(&replica.frame));
+        try testing.expect(!file.clientReady(&replica.frame));
+        try testing.expect(replica.ctrl.acceptsPeer(replica.frame.index_idx));
+
+        file.queueCatchUpLog(&replica.frame, log_host);
+        file.catchUpTickAt(&replica.frame, 1_000_000_000 + @as(u64, i) * 1_000_000);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        const request = try readSentCatchFrame(outward[1], &frame_buf);
+        try testing.expectEqual(cluster_transport.OP_DELIVER_LOG, request.op);
+        try testing.expectEqual(log_host, request.host_id);
+
+        const rq = &replica.frame.requester.?.logs[log_host];
+        try testing.expect(rq.session.active);
+        try testing.expectEqual(@as(u8, 1), rq.session.peer);
+        try testing.expectEqual(@as(u32, 0), rq.session.seq_id);
+
+        const abs = entry.delivered;
+        try pushDeliverResponseFrame(entry, abs, log_host, 0, .{ .log_data = .{
+            .data = "",
+            .final = true,
+        } });
+        file.drainFrames(&replica.frame, entry);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        const commit = try readSentCatchFrame(outward[1], &frame_buf);
+        try testing.expectEqual(cluster_transport.OP_DELIVER_LOG_COMMIT, commit.op);
+        try testing.expectEqual(@as(u32, 0), commit.seq_id);
+        try testing.expect(rq.completed);
+        try testing.expect(!rq.wanted);
+    }
+    try testing.expect(replica.ctrl.acceptsPeer(replica.frame.index_idx));
+    try testing.expect(!replica.ctrl.acceptsClient(replica.frame.index_idx));
+}
+
+test "phase 8 catch-up returns a waiting host from awaiting_capture through normal apply and finish" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const terminal = try seedWaitOldEpochState(&replica.ctrl, &replica.sets[0]);
+    replica.ctrl.setClientAccepting(replica.frame.index_idx, false);
+    replica.ctrl.setPeerAccepting(replica.frame.index_idx, true);
+    replica.logic.beginRestart(0);
+
+    var view = consensus_driver.SurvivorView{};
+    view.reachable.set(0);
+    view.reachable.set(1);
+    const own_seq = (try replica.logic.onRestartTick(view, 1_000)).?;
+    const own_plan = own_seq.items[own_seq.len - 1];
+    replica.logic.commitMutation(own_seq.slice(), 1, 0);
+    const rejected_bits = [_]u8{0};
+    replica.logic.onEnvelope(0, .{
+        .start_state_idx = own_plan.slice,
+        .no_of_decisions = 1,
+        .decisions = &rejected_bits,
+    });
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .awaiting_capture), replica.logic.restartPhase());
+    try testing.expect(!replica.logic.clientReady());
+    try testing.expect(file.backgroundSuppressed(&replica.frame));
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+    const log_host: u8 = 1;
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+
+    file.queueCatchUpLog(&replica.frame, log_host);
+    file.catchUpTickAt(&replica.frame, 1_000_000_000);
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+    const request = try readSentCatchFrame(outward[1], &frame_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_LOG, request.op);
+    try testing.expectEqual(log_host, request.host_id);
+    try testing.expectEqual(@as(u128, 0), request.after_state_id);
+
+    const ops = [_]consensus_driver.LogOp{
+        .{ .isolate = .{ .host_id = 0, .lost_host_state_id = terminal } },
+        .nop,
+        .{ .capture = .{ .lost_host_id = 0, .host_id = 1, .host_state_id = 1, .n = 1, .retry_time = 0x44 } },
+        .nop,
+        .{ .capture_compensate = .{ .lost_host_id = 0, .host_id = 1, .host_state_id = 3, .n = 1 } },
+        .nop,
+        .{ .capture_finish = .{ .lost_host_id = 0, .host_id = 1, .host_state_id = 5 } },
+        .nop,
+    };
+    var bodies: [8][cluster_transport.FRAME_CAP]u8 = undefined;
+    var stream: [cluster_transport.CHUNK_DATA_MAX]u8 = undefined;
+    var stream_len: usize = 0;
+    var idx: usize = 0;
+    while (idx < ops.len) : (idx += 1) {
+        const body = try encodePhase5CatchUpBody(ops[idx], &bodies[idx]);
+        const n = try cluster_transport.encodeLogStreamRecord(stream[stream_len..], .{
+            .slice = idx + 1,
+            .status = .committed,
+            .body = body,
+        });
+        stream_len += n;
+    }
+
+    try pushDeliverResponseFrame(entry, 0, log_host, 0, .{ .log_data = .{
+        .data = stream[0..stream_len],
+        .final = true,
+    } });
+    file.drainFrames(&replica.frame, entry);
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+    const commit = try readSentCatchFrame(outward[1], &frame_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_LOG_COMMIT, commit.op);
+    try testing.expectEqual(@as(u32, 0), commit.seq_id);
+
+    try testing.expectEqual(@as(?consensus_driver.RestartPhase, .operational), replica.logic.restartPhase());
+    try testing.expect(replica.logic.restart_probe.finalized);
+    try testing.expect(replica.ctrl.acceptsClient(replica.frame.index_idx));
+    try testing.expect(replica.ctrl.acceptsPeer(replica.frame.index_idx));
+    try testing.expect(replica.logic.chainOf(0, 0).?.finished);
+    try testing.expectEqual(@as(u64, 1), replica.logic.logs[0].status.tail);
+    try testing.expectEqual(state.atEpochStart(terminal, 1), replica.sets[0].state);
+}
+
+test "phase 8 link silence death and isolation cancel the active request and rotate peers" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var f: WideSurvivorFixture = undefined;
+    try f.init(dir, 0, 0, 1);
+    defer f.deinit();
+    const now: u64 = 10_000_000_000;
+    const window_ns: u64 = @intCast(f.cfg.isolation_window_ms.value());
+    const sweep_at = now + window_ns;
+    const e1 = try f.attachHealthy(1, sweep_at);
+    const e2 = try f.attachHealthy(2, sweep_at);
+    const e3 = try f.attachHealthy(3, 0);
+    const e4 = try f.attachHealthy(4, sweep_at);
+    const log_host: u8 = 3;
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+
+    // A known gap keeps the survivor target held so the sweep cancels only
+    // the catch-up request.
+    f.logic.logs[log_host].noteSeen(1);
+    file.queueCatchUpLog(&f.frame, log_host);
+    file.catchUpTickAt(&f.frame, now);
+    try testing.expect(file.pumpSends(&f.frame, e3, deadline));
+    const first = try readSentCatchFrame(f.peer_fds[3], &frame_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_LOG, first.op);
+    const rq = &f.frame.requester.?.logs[log_host];
+    try testing.expectEqual(@as(u8, 3), rq.session.peer);
+
+    // Silence: the sweep marks the link silent, cancels the request and
+    // rotates to the lowest eligible peer; a stale response is rejected.
+    file.sweepLinkSilence(&f.frame, sweep_at);
+    try testing.expect(e3.silent);
+    try testing.expectEqual(@as(u8, 1), rq.session.peer);
+    try testing.expectEqual(@as(u32, 0), rq.session.seq_id);
+    try testing.expectEqual(file.CatchUpOutcome.link_lost, rq.last_failure);
+    try testing.expect(file.pumpSends(&f.frame, e1, deadline));
+    const rotated = try readSentCatchFrame(f.peer_fds[1], &frame_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_LOG, rotated.op);
+    try pushDeliverResponseFrame(e3, e3.delivered, log_host, 0, .{ .log_data = .{
+        .data = "",
+        .final = true,
+    } });
+    file.drainFrames(&f.frame, e3);
+    try testing.expectEqual(@as(u8, 1), rq.session.peer);
+    try testing.expectEqual(@as(u64, 1), f.logic.logs[log_host].status.tail);
+
+    // Link death: killing the source rotates to the next healthy host.
+    file.killLinkAt(&f.frame, e1, "test death", sweep_at + 1);
+    try testing.expectEqual(@as(u8, 2), rq.session.peer);
+    try testing.expectEqual(file.CatchUpOutcome.link_lost, rq.last_failure);
+    try testing.expect(file.pumpSends(&f.frame, e2, deadline));
+    const after_death = try readSentCatchFrame(f.peer_fds[2], &frame_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_LOG, after_death.op);
+    try pushDeliverResponseFrame(e1, e1.delivered, log_host, 0, .{ .log_data = .{
+        .data = "",
+        .final = true,
+    } });
+    file.drainFrames(&f.frame, e1);
+    try testing.expectEqual(@as(u8, 2), rq.session.peer);
+
+    // Create a responder session on the link that is about to be isolated.
+    try f.place(4, .nop, 1, .committed);
+    try pushDeliverLogFrame(e2, e2.delivered, 4, 0);
+    file.drainFrames(&f.frame, e2);
+    try testing.expect(e2.runtime_state != null);
+
+    // Isolation: the registry marks the source isolated; the next apply pass
+    // cancels the request, clears that link's responder session and rotates.
+    const registry = &f.logic.logs[0].registry;
+    const got = try registry.getOrPut(.{ .host = 2, .epoch = 0 });
+    got.value_ptr.* = .{
+        .host = 2,
+        .epoch = 0,
+        .slice = 0,
+        .decided = true,
+    };
+    file.finishBatch(&f.frame, 0);
+    try testing.expectEqual(@as(u8, 4), rq.session.peer);
+    try testing.expectEqual(file.CatchUpOutcome.isolation, rq.last_failure);
+    try testing.expect(e2.runtime_state == null);
+    try testing.expect(file.pumpSends(&f.frame, e4, deadline));
+    const after_isolation = try readSentCatchFrame(f.peer_fds[4], &frame_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_LOG, after_isolation.op);
+    try pushDeliverResponseFrame(e2, e2.delivered, log_host, 0, .{ .log_data = .{
+        .data = "",
+        .final = true,
+    } });
+    file.drainFrames(&f.frame, e2);
+    try testing.expectEqual(@as(u8, 4), rq.session.peer);
+    try testing.expectEqual(@as(u64, 1), f.logic.logs[log_host].status.tail);
+}
+
+test "phase 8 isolation holds on a repairable gap, closes via catch-up, and holds unrepairable" {
+    const testing = std.testing;
+
+    // Repairable: a healthy peer serves the gap through the catch-up requester
+    // and the survivor proposes the cutoff only after the applied frontier
+    // reaches the known high water mark.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+        defer testing.allocator.free(dir);
+        var f: SurvivorFixture = undefined;
+        try f.init(dir, 0, 0, 1);
+        defer f.deinit();
+        const window_ns: u64 = @intCast(f.cfg.isolation_window_ms.value());
+        const now: u64 = 10_000_000_000;
+        const e1 = try f.attachHealthy(1, now);
+        _ = try f.attachFailed(2, now - window_ns);
+        f.logic.logs[2].noteSeen(1);
+
+        file.sweepLinkSilence(&f.frame, now);
+        const pending = &f.logic.isolation.targets.items[0];
+        try testing.expectEqual(consensus_driver.SurvivorRole.initiator, pending.role);
+        try testing.expectEqual(@as(?u128, null), pending.cutoff);
+        try testing.expect(!f.logic.replicaReadyForIsolation(2));
+        try testing.expectEqual(@as(?consensus_driver.Isolate, null), f.logic.proposedIsolation(2));
+        try testing.expectEqual(@as(u64, 1), f.logic.logs[0].status.tail);
+
+        const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+        var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+        file.queueCatchUpLog(&f.frame, 2);
+        file.catchUpTickAt(&f.frame, now + 1);
+        try testing.expect(file.pumpSends(&f.frame, e1, deadline));
+        const request = try readSentCatchFrame(f.peer_fds[1], &frame_buf);
+        try testing.expectEqual(cluster_transport.OP_DELIVER_LOG, request.op);
+        try testing.expectEqual(@as(u8, 2), request.host_id);
+
+        var body1_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+        const body1 = try encodePhase5CatchUpBody(.{
+            .create = .{ .compensator = "marker", .payload = "gap" },
+        }, &body1_buf);
+        var body2_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+        const body2 = try encodePhase5CatchUpBody(.nop, &body2_buf);
+        var stream: [cluster_transport.LOG_STREAM_BODY_MAX * 2]u8 = undefined;
+        var stream_len: usize = 0;
+        stream_len += try cluster_transport.encodeLogStreamRecord(stream[stream_len..], .{
+            .slice = 1,
+            .status = .committed,
+            .body = body1,
+        });
+        stream_len += try cluster_transport.encodeLogStreamRecord(stream[stream_len..], .{
+            .slice = 2,
+            .status = .committed,
+            .body = body2,
+        });
+        try pushDeliverResponseFrame(e1, e1.delivered, 2, 0, .{ .log_data = .{
+            .data = stream[0..stream_len],
+            .final = true,
+        } });
+        file.drainFrames(&f.frame, e1);
+        try testing.expectEqual(@as(u128, 1), f.sets[2].state);
+        try testing.expect(f.logic.replicaReadyForIsolation(2));
+        const proposal = f.logic.proposedIsolation(2) orelse return error.MissingProposal;
+        try testing.expectEqual(@as(u128, 1), proposal.lost_host_state_id);
+
+        file.sweepLinkSilence(&f.frame, now + 2);
+        try testing.expectEqual(@as(u64, 2), f.logic.logs[0].status.tail);
+        const record = try isolateRecordOf(f.logic.logs[0].entry(1));
+        try testing.expectEqual(@as(u8, 2), record.host_id);
+        try testing.expectEqual(@as(u128, 1), record.lost_host_state_id);
+        try f.pumpSends();
+    }
+
+    // Unrepairable: every other eligible source is silent or isolated. The
+    // hold-off stays without a stale cutoff and one deduplicated failure is
+    // recorded across retries.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+        defer testing.allocator.free(dir);
+        var f: SurvivorFixture = undefined;
+        try f.init(dir, 0, 0, 1);
+        defer f.deinit();
+        const window_ns: u64 = @intCast(f.cfg.isolation_window_ms.value());
+        const now: u64 = 10_000_000_000;
+        _ = try f.attachHealthy(1, now);
+        _ = try f.attachFailed(2, now - window_ns);
+        f.logic.logs[2].noteSeen(1);
+        const registry = &f.logic.logs[0].registry;
+        const got = try registry.getOrPut(.{ .host = 1, .epoch = 0 });
+        got.value_ptr.* = .{ .host = 1, .epoch = 0, .slice = 0, .decided = true };
+
+        var capture = try StartupLogCapture.begin();
+        defer capture.cancel();
+
+        file.sweepLinkSilence(&f.frame, now);
+        try testing.expect(!f.logic.replicaReadyForIsolation(2));
+        try testing.expectEqual(@as(?consensus_driver.Isolate, null), f.logic.proposedIsolation(2));
+        const pending = &f.logic.isolation.targets.items[0];
+        try testing.expectEqual(@as(?u128, null), pending.cutoff);
+        try testing.expectEqual(@as(?u64, null), pending.isolate_position);
+
+        file.queueCatchUpLog(&f.frame, 2);
+        file.catchUpTickAt(&f.frame, now + 1);
+        const rq = &f.frame.requester.?.logs[2];
+        try testing.expectEqual(file.CatchUpOutcome.unrepairable, rq.last_failure);
+        try testing.expectEqual(@as(u32, 1), rq.failure_events);
+        const retry_at = rq.next_attempt_ns;
+        file.catchUpTickAt(&f.frame, retry_at);
+        try testing.expectEqual(@as(u32, 1), rq.failure_events);
+        try testing.expectEqual(@as(?u128, null), pending.cutoff);
+        try testing.expectEqual(@as(?u64, null), pending.isolate_position);
+        try testing.expectEqual(@as(u64, 1), f.logic.logs[0].status.tail);
+
+        const text = try capture.finish();
+        defer testing.allocator.free(text);
+        const records = try parseStartupLogRecords(text);
+        defer freeStartupLogRecords(records);
+        var failed_events: usize = 0;
+        for (records) |*record| {
+            if (record.eventName()) |name| {
+                if (!std.mem.eql(u8, name, "catch_up_failed")) continue;
+                try testing.expectEqualStrings("unrepairable", record.text("outcome") orelse return error.MissingOutcome);
+                try testing.expectEqual(@as(u64, 2), record.number("log_host_id") orelse return error.MissingLogHost);
+                failed_events += 1;
+            }
+        }
+        try testing.expectEqual(@as(usize, 1), failed_events);
+    }
+}
+
+test "phase 8 epoch reset cancels requester and responder sessions and reissues from the frontier" {
+    const testing = std.testing;
+
+    // Requester: an active request is canceled by resetLogForEpoch, stale
+    // chunks are discarded, and the next request starts at the restored
+    // applied frontier.
+    {
+        var replica: file.ReplicaFixture = undefined;
+        try replica.init(0);
+        defer replica.deinit();
+
+        const log_host: u8 = 1;
+        var nop_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+        const nop_body = try encodePhase5CatchUpBody(.nop, &nop_buf);
+        _ = try replica.logic.installCatchUpRecord(log_host, 1, 1, nop_body);
+        try testing.expectEqual(@as(u128, 1), replica.sets[log_host].applied[log_host]);
+
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const entry = try replica.attach(1, outward);
+        const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+        var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+
+        file.queueCatchUpLog(&replica.frame, log_host);
+        file.catchUpTickAt(&replica.frame, 1_000_000_000);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        const request = try readSentCatchFrame(outward[1], &frame_buf);
+        try testing.expectEqual(@as(u128, 1), request.after_state_id);
+        const rq = &replica.frame.requester.?.logs[log_host];
+        try testing.expect(rq.session.active);
+
+        // Epoch reset through the normal finishBatch flush path.
+        replica.logic.pending_epoch_reset = log_host;
+        file.finishBatch(&replica.frame, log_host);
+        try testing.expectEqual(@as(u64, 1), replica.logic.logs[log_host].status.tail);
+        try testing.expectEqual(@as(u64, 0), replica.logic.logs[log_host].applied_head);
+        try testing.expectEqual(@as(u128, 1), replica.sets[log_host].applied[log_host]);
+        try testing.expect(!rq.session.active);
+        try testing.expectEqual(@as(usize, 0), rq.session.buffer_len);
+        try testing.expectEqual(@as(?u128, null), rq.session.parser.last_slice);
+        try testing.expect(rq.strict_after_reset);
+        try testing.expect(rq.wanted);
+
+        // A stale response arriving before re-issue is ignored.
+        var stale_buf: [cluster_transport.LOG_STREAM_BODY_MAX + 64]u8 = undefined;
+        const stale_len = try cluster_transport.encodeLogStreamRecord(&stale_buf, .{
+            .slice = 1,
+            .status = .committed,
+            .body = nop_body,
+        });
+        try pushDeliverResponseFrame(entry, entry.delivered, log_host, 0, .{ .log_data = .{
+            .data = stale_buf[0..stale_len],
+            .final = true,
+        } });
+        file.drainFrames(&replica.frame, entry);
+        try testing.expectEqual(@as(u64, 1), replica.logic.logs[log_host].status.tail);
+        try testing.expect(!rq.session.active);
+
+        // The next pass re-issues from the restored applied frontier.
+        file.catchUpTickAt(&replica.frame, 1_000_000_001);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        const reissued = try readSentCatchFrame(outward[1], &frame_buf);
+        try testing.expectEqual(cluster_transport.OP_DELIVER_LOG, reissued.op);
+        try testing.expectEqual(@as(u128, 1), reissued.after_state_id);
+        try testing.expect(rq.session.active);
+        try testing.expectEqual(@as(u32, 0), rq.session.seq_id);
+
+        // A stale slice from before the reset is discarded even when its
+        // sequence number matches the re-issued request.
+        try pushDeliverResponseFrame(entry, entry.delivered, log_host, 0, .{ .log_data = .{
+            .data = stale_buf[0..stale_len],
+            .final = true,
+        } });
+        file.drainFrames(&replica.frame, entry);
+        try testing.expectEqual(@as(u64, 1), replica.logic.logs[log_host].status.tail);
+        try testing.expectEqual(@as(u64, 0), replica.logic.logs[log_host].applied_head);
+        try testing.expectEqual(@as(u128, 1), replica.sets[log_host].applied[log_host]);
+        try testing.expect(!rq.session.active);
+        try testing.expectEqual(@as(usize, 0), rq.session.buffer_len);
+        try testing.expect(rq.strict_after_reset);
+        try testing.expect(rq.wanted);
+
+        file.catchUpTickAt(&replica.frame, 1_000_000_002);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        const reissued_again = try readSentCatchFrame(outward[1], &frame_buf);
+        try testing.expectEqual(cluster_transport.OP_DELIVER_LOG, reissued_again.op);
+        try testing.expectEqual(@as(u128, 1), reissued_again.after_state_id);
+    }
+
+    // Responder: resetLogForEpoch clears sessions for that log on every link;
+    // a stale commit no longer advances the send cursor.
+    {
+        var replica: file.ReplicaFixture = undefined;
+        try replica.init(0);
+        defer replica.deinit();
+
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const entry = try replica.attach(1, outward);
+        const log_host: u8 = 1;
+        const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+        var body_a: [5000]u8 = undefined;
+        @memset(&body_a, 0x11);
+        try placeResponderRaw(&replica, log_host, 1, .committed, body_a[0..2600]);
+        try placeResponderRaw(&replica, log_host, 2, .committed, body_a[0..2600]);
+
+        var response_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+        try sendAndDrainRequest(&replica, entry, 0, log_host, 0);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        const reply = try readResponderReply(outward[1], &response_buf);
+        try testing.expectEqual(ReplyKind.log_data, reply.kind);
+        try testing.expectEqual(@as(u32, 0), reply.seq_id);
+        try testing.expect(!reply.final);
+        try testing.expect(entry.runtime_state != null);
+        const sends_after_response = entry.seq_abs;
+
+        replica.logic.pending_epoch_reset = log_host;
+        replica.logic.flushPendingEpochReset(log_host);
+        try testing.expectEqual(@as(u64, 1), replica.logic.logs[log_host].status.tail);
+        file.catchUpTickAt(&replica.frame, 1_000_000_000);
+        try testing.expectEqual(@as(u64, 1), replica.logic.logs[log_host].status.tail);
+
+        try sendAndDrainCommit(&replica, entry, entry.delivered, log_host, 0);
+        try testing.expectEqual(sends_after_response, entry.seq_abs);
+    }
+}
+
+
+// ============================================================================
+// Phase 9: structured lifecycle logging and deduplication
+// ============================================================================
+
+fn countCatchUpEvents(records: []const StartupLogRecord, event: []const u8) usize {
+    var count: usize = 0;
+    for (records) |*record| {
+        const name = record.eventName() orelse continue;
+        if (std.mem.eql(u8, name, event)) count += 1;
+    }
+    return count;
+}
+
+fn findCatchUpEvent(
+    records: []const StartupLogRecord,
+    event: []const u8,
+    nth: usize,
+) ?*const StartupLogRecord {
+    var count: usize = 0;
+    for (records) |*record| {
+        const name = record.eventName() orelse continue;
+        if (!std.mem.eql(u8, name, event)) continue;
+        if (count == nth) return record;
+        count += 1;
+    }
+    return null;
+}
+
+test "phase 9 requester lifecycle start progress completion shapes and both outcomes" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+    replica.logic.lifecycle = consensus_driver.LifecycleEmitter.init(replica.logger, 1, 0);
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+    const log_host: u8 = 1;
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+
+    var body_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const nop_body = try encodePhase5CatchUpBody(.nop, &body_buf);
+    var stream: [cluster_transport.LOG_STREAM_BODY_MAX * 2 + 128]u8 = undefined;
+    var stream_len: usize = 0;
+    const rec1_len = try cluster_transport.encodeLogStreamRecord(stream[stream_len..], .{
+        .slice = 1,
+        .status = .committed,
+        .body = nop_body,
+    });
+    stream_len += rec1_len;
+    const rec2_len = try cluster_transport.encodeLogStreamRecord(stream[stream_len..], .{
+        .slice = 2,
+        .status = .committed,
+        .body = nop_body,
+    });
+    stream_len += rec2_len;
+
+    var capture = try StartupLogCapture.begin();
+    defer capture.cancel();
+
+    // Request 1: two non-empty chunks, each committed with stop-and-wait.
+    file.queueCatchUpLog(&replica.frame, log_host);
+    file.catchUpTickAt(&replica.frame, 1_000_000_000);
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+    const req1 = try readSentCatchFrame(outward[1], &frame_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_LOG, req1.op);
+
+    try pushDeliverResponseFrame(entry, 0, log_host, 0, .{ .log_data = .{
+        .data = stream[0..rec1_len],
+        .final = false,
+    } });
+    file.drainFrames(&replica.frame, entry);
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+    const commit0 = try readSentCatchFrame(outward[1], &frame_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_LOG_COMMIT, commit0.op);
+    try testing.expectEqual(@as(u32, 0), commit0.seq_id);
+
+    try pushDeliverResponseFrame(entry, 1, log_host, 1, .{ .log_data = .{
+        .data = stream[rec1_len..stream_len],
+        .final = true,
+    } });
+    file.drainFrames(&replica.frame, entry);
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+    const commit1 = try readSentCatchFrame(outward[1], &frame_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_LOG_COMMIT, commit1.op);
+    try testing.expectEqual(@as(u32, 1), commit1.seq_id);
+    try testing.expectEqual(@as(u128, 2), replica.sets[log_host].applied[log_host]);
+
+    // Request 2: already caught up gets an immediate empty final chunk.
+    file.queueCatchUpLog(&replica.frame, log_host);
+    file.catchUpTickAt(&replica.frame, 2_000_000_000);
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+    const req2 = try readSentCatchFrame(outward[1], &frame_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_LOG, req2.op);
+    try testing.expectEqual(@as(u128, 2), req2.after_state_id);
+
+    try pushDeliverResponseFrame(entry, 2, log_host, 0, .{ .log_data = .{
+        .data = "",
+        .final = true,
+    } });
+    file.drainFrames(&replica.frame, entry);
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+    const commit2 = try readSentCatchFrame(outward[1], &frame_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_LOG_COMMIT, commit2.op);
+
+    const text = try capture.finish();
+    defer testing.allocator.free(text);
+    const records = try parseStartupLogRecords(text);
+    defer freeStartupLogRecords(records);
+
+    try testing.expectEqual(@as(usize, 2), countCatchUpEvents(records, "catch_up_started"));
+    try testing.expectEqual(@as(usize, 3), countCatchUpEvents(records, "catch_up_progress"));
+    try testing.expectEqual(@as(usize, 2), countCatchUpEvents(records, "catch_up_completed"));
+    try testing.expectEqual(@as(usize, 0), countCatchUpEvents(records, "catch_up_failed"));
+
+    const started1 = findCatchUpEvent(records, "catch_up_started", 0) orelse return error.MissingEvent;
+    try testing.expectEqualStrings("catch_up_started", started1.text("message") orelse return error.MissingMessage);
+    try testing.expectEqual(@as(u64, 1), started1.number("ring_idx") orelse return error.MissingField);
+    try testing.expectEqual(@as(u64, 0), started1.number("index_idx") orelse return error.MissingField);
+    try testing.expectEqual(@as(u64, log_host), started1.number("log_host_id") orelse return error.MissingField);
+    try testing.expectEqual(@as(u64, 1), started1.number("peer_host_id") orelse return error.MissingField);
+    try testing.expectEqualStrings("0", started1.text("from_state_id") orelse return error.MissingField);
+    try testing.expectEqualStrings("0", started1.text("to_state_id") orelse return error.MissingField);
+    try testing.expectEqual(@as(u64, 0), started1.number("records") orelse return error.MissingField);
+    try testing.expectEqual(@as(u64, 0), started1.number("bytes") orelse return error.MissingField);
+
+    const progress1 = findCatchUpEvent(records, "catch_up_progress", 0) orelse return error.MissingEvent;
+    try testing.expectEqualStrings("catch_up_progress", progress1.text("message") orelse return error.MissingMessage);
+    try testing.expectEqual(@as(u64, 1), progress1.number("peer_host_id") orelse return error.MissingField);
+    try testing.expectEqual(@as(u64, 1), progress1.number("records") orelse return error.MissingField);
+    try testing.expectEqual(@as(u64, rec1_len), progress1.number("bytes") orelse return error.MissingField);
+    try testing.expectEqualStrings("0", progress1.text("from_state_id") orelse return error.MissingField);
+    try testing.expectEqualStrings("1", progress1.text("to_state_id") orelse return error.MissingField);
+
+    const progress2 = findCatchUpEvent(records, "catch_up_progress", 1) orelse return error.MissingEvent;
+    try testing.expectEqual(@as(u64, 2), progress2.number("records") orelse return error.MissingField);
+    try testing.expectEqual(@as(u64, rec1_len + rec2_len), progress2.number("bytes") orelse return error.MissingField);
+    try testing.expectEqualStrings("2", progress2.text("to_state_id") orelse return error.MissingField);
+
+    const completed1 = findCatchUpEvent(records, "catch_up_completed", 0) orelse return error.MissingEvent;
+    try testing.expectEqualStrings("catch_up_completed", completed1.text("message") orelse return error.MissingMessage);
+    try testing.expectEqualStrings("caught_up", completed1.text("outcome") orelse return error.MissingField);
+    try testing.expectEqual(@as(u64, 2), completed1.number("records") orelse return error.MissingField);
+    try testing.expectEqual(@as(u64, rec1_len + rec2_len), completed1.number("bytes") orelse return error.MissingField);
+    try testing.expectEqualStrings("0", completed1.text("from_state_id") orelse return error.MissingField);
+    try testing.expectEqualStrings("2", completed1.text("to_state_id") orelse return error.MissingField);
+    try testing.expect(completed1.field("peer_host_id") == null);
+
+    const started2 = findCatchUpEvent(records, "catch_up_started", 1) orelse return error.MissingEvent;
+    try testing.expectEqualStrings("2", started2.text("from_state_id") orelse return error.MissingField);
+    try testing.expectEqualStrings("2", started2.text("to_state_id") orelse return error.MissingField);
+
+    const progress3 = findCatchUpEvent(records, "catch_up_progress", 2) orelse return error.MissingEvent;
+    try testing.expectEqual(@as(u64, 0), progress3.number("records") orelse return error.MissingField);
+    try testing.expectEqual(@as(u64, 0), progress3.number("bytes") orelse return error.MissingField);
+    try testing.expectEqualStrings("2", progress3.text("from_state_id") orelse return error.MissingField);
+    try testing.expectEqualStrings("2", progress3.text("to_state_id") orelse return error.MissingField);
+
+    const completed2 = findCatchUpEvent(records, "catch_up_completed", 1) orelse return error.MissingEvent;
+    try testing.expectEqualStrings("already_caught_up", completed2.text("outcome") orelse return error.MissingField);
+    try testing.expectEqual(@as(u64, 0), completed2.number("records") orelse return error.MissingField);
+    try testing.expectEqual(@as(u64, 0), completed2.number("bytes") orelse return error.MissingField);
+    try testing.expectEqualStrings("2", completed2.text("from_state_id") orelse return error.MissingField);
+    try testing.expectEqualStrings("2", completed2.text("to_state_id") orelse return error.MissingField);
+}
+
+test "phase 9 failure dedup suppresses wheel retries and re-emits on source cursor progress completion change" {
+    const testing = std.testing;
+
+    // Source change: timeout on peer 2 then peer 1 emits one failure each.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+        defer testing.allocator.free(dir);
+        var f: WideSurvivorFixture = undefined;
+        try f.init(dir, 0, 0, 1);
+        defer f.deinit();
+        const now: u64 = 10_000_000_000;
+        const timeout_ns: u64 = @intCast(@max(f.cfg.cluster.?.handshake_timeout.value(), 0));
+        const e1 = try f.attachHealthy(1, now);
+        const e2 = try f.attachHealthy(2, now);
+        var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+        const log_host: u8 = 2;
+        const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+        var capture = try StartupLogCapture.begin();
+        defer capture.cancel();
+
+        file.queueCatchUpLog(&f.frame, log_host);
+        file.catchUpTickAt(&f.frame, now);
+        try testing.expect(file.pumpSends(&f.frame, e2, deadline));
+        _ = try readSentCatchFrame(f.peer_fds[2], &frame_buf);
+
+        const expire1 = now + timeout_ns + 1;
+        file.catchUpTickAt(&f.frame, expire1);
+        try testing.expect(file.pumpSends(&f.frame, e1, deadline));
+        const rotated = try readSentCatchFrame(f.peer_fds[1], &frame_buf);
+        try testing.expectEqual(log_host, rotated.host_id);
+
+        const expire2 = expire1 + timeout_ns + 1;
+        file.catchUpTickAt(&f.frame, expire2);
+
+        const text = try capture.finish();
+        defer testing.allocator.free(text);
+        const records = try parseStartupLogRecords(text);
+        defer freeStartupLogRecords(records);
+        try testing.expectEqual(@as(usize, 2), countCatchUpEvents(records, "catch_up_failed"));
+        const fail1 = findCatchUpEvent(records, "catch_up_failed", 0) orelse return error.MissingEvent;
+        try testing.expectEqual(@as(u64, 2), fail1.number("peer_host_id") orelse return error.MissingField);
+        try testing.expectEqualStrings("timeout", fail1.text("outcome") orelse return error.MissingField);
+        try testing.expectEqual(@as(u64, log_host), fail1.number("log_host_id") orelse return error.MissingField);
+        const fail2 = findCatchUpEvent(records, "catch_up_failed", 1) orelse return error.MissingEvent;
+        try testing.expectEqual(@as(u64, 1), fail2.number("peer_host_id") orelse return error.MissingField);
+        try testing.expectEqualStrings("timeout", fail2.text("outcome") orelse return error.MissingField);
+    }
+
+    // Cursor change: an applied frontier change re-emits the same failure.
+    {
+        var replica: file.ReplicaFixture = undefined;
+        try replica.init(0);
+        defer replica.deinit();
+        replica.logic.lifecycle = consensus_driver.LifecycleEmitter.init(replica.logger, 1, 0);
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const entry = try replica.attach(1, outward);
+        const log_host: u8 = 1;
+        const timeout_ns: u64 = @intCast(@max(replica.cfg.cluster.?.handshake_timeout.value(), 0));
+        const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+        var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+
+        var capture = try StartupLogCapture.begin();
+        defer capture.cancel();
+
+        file.queueCatchUpLog(&replica.frame, log_host);
+        file.catchUpTickAt(&replica.frame, 1_000_000_000);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        _ = try readSentCatchFrame(outward[1], &frame_buf);
+        const rq = &replica.frame.requester.?.logs[log_host];
+        file.catchUpTickAt(&replica.frame, 1_000_000_000 + timeout_ns + 1);
+        try testing.expectEqual(@as(u32, 1), rq.failure_events);
+
+        var nop_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+        const nop_body = try encodePhase5CatchUpBody(.nop, &nop_buf);
+        _ = try replica.logic.installCatchUpRecord(log_host, 1, 1, nop_body);
+        file.finishBatch(&replica.frame, log_host);
+        try testing.expectEqual(@as(u128, 1), replica.sets[log_host].applied[log_host]);
+
+        const retry_at = rq.next_attempt_ns;
+        file.catchUpTickAt(&replica.frame, retry_at);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        const retry = try readSentCatchFrame(outward[1], &frame_buf);
+        try testing.expectEqual(@as(u128, 1), retry.after_state_id);
+        file.catchUpTickAt(&replica.frame, retry_at + timeout_ns + 1);
+        try testing.expectEqual(@as(u32, 2), rq.failure_events);
+
+        const text = try capture.finish();
+        defer testing.allocator.free(text);
+        const records = try parseStartupLogRecords(text);
+        defer freeStartupLogRecords(records);
+        try testing.expectEqual(@as(usize, 2), countCatchUpEvents(records, "catch_up_failed"));
+    }
+
+    // Identical retries are suppressed; progress re-emits the same failure
+    // even when the applied cursor has not moved.
+    {
+        var replica: file.ReplicaFixture = undefined;
+        try replica.init(0);
+        defer replica.deinit();
+        replica.logic.lifecycle = consensus_driver.LifecycleEmitter.init(replica.logger, 1, 0);
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const entry = try replica.attach(1, outward);
+        const log_host: u8 = 1;
+        const timeout_ns: u64 = @intCast(@max(replica.cfg.cluster.?.handshake_timeout.value(), 0));
+        const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+        var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+
+        var capture = try StartupLogCapture.begin();
+        defer capture.cancel();
+
+        file.queueCatchUpLog(&replica.frame, log_host);
+        file.catchUpTickAt(&replica.frame, 1_000_000_000);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        _ = try readSentCatchFrame(outward[1], &frame_buf);
+        const rq = &replica.frame.requester.?.logs[log_host];
+        file.catchUpTickAt(&replica.frame, 1_000_000_000 + timeout_ns + 1);
+        try testing.expectEqual(@as(u32, 1), rq.failure_events);
+
+        // Same source, outcome and cursor across a wheel retry: suppressed.
+        const retry_at = rq.next_attempt_ns;
+        file.catchUpTickAt(&replica.frame, retry_at);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        _ = try readSentCatchFrame(outward[1], &frame_buf);
+        const expire2 = retry_at + timeout_ns + 1;
+        file.catchUpTickAt(&replica.frame, expire2);
+        try testing.expectEqual(@as(u32, 1), rq.failure_events);
+
+        // A committed partial chunk emits progress (no record installed yet)
+        // and clears the failure dedup mark for the next timeout.
+        const retry_at2 = rq.next_attempt_ns;
+        file.catchUpTickAt(&replica.frame, retry_at2);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        _ = try readSentCatchFrame(outward[1], &frame_buf);
+        var partial_buf: [cluster_transport.LOG_STREAM_BODY_MAX + 32]u8 = undefined;
+        var nop_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+        const nop_body = try encodePhase5CatchUpBody(.nop, &nop_buf);
+        _ = try cluster_transport.encodeLogStreamRecord(&partial_buf, .{
+            .slice = 1,
+            .status = .committed,
+            .body = nop_body,
+        });
+        try pushDeliverResponseFrame(entry, 0, log_host, 0, .{ .log_data = .{
+            .data = partial_buf[0..5],
+            .final = false,
+        } });
+        file.drainFrames(&replica.frame, entry);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        _ = try readSentCatchFrame(outward[1], &frame_buf);
+        file.catchUpTickAt(&replica.frame, rq.session.deadline_ns + 1);
+        try testing.expectEqual(@as(u32, 2), rq.failure_events);
+
+        const text = try capture.finish();
+        defer testing.allocator.free(text);
+        const records = try parseStartupLogRecords(text);
+        defer freeStartupLogRecords(records);
+        try testing.expectEqual(@as(usize, 2), countCatchUpEvents(records, "catch_up_failed"));
+        try testing.expectEqual(@as(usize, 1), countCatchUpEvents(records, "catch_up_progress"));
+    }
+
+    // Completion clears the dedup mark: the same failure on the next request
+    // at the same cursor and source emits again.
+    {
+        var replica: file.ReplicaFixture = undefined;
+        try replica.init(0);
+        defer replica.deinit();
+        replica.logic.lifecycle = consensus_driver.LifecycleEmitter.init(replica.logger, 1, 0);
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const entry = try replica.attach(1, outward);
+        const log_host: u8 = 1;
+        const timeout_ns: u64 = @intCast(@max(replica.cfg.cluster.?.handshake_timeout.value(), 0));
+        const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+        var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+
+        var capture = try StartupLogCapture.begin();
+        defer capture.cancel();
+
+        file.queueCatchUpLog(&replica.frame, log_host);
+        file.catchUpTickAt(&replica.frame, 1_000_000_000);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        _ = try readSentCatchFrame(outward[1], &frame_buf);
+        const rq = &replica.frame.requester.?.logs[log_host];
+        file.catchUpTickAt(&replica.frame, 1_000_000_000 + timeout_ns + 1);
+        try testing.expectEqual(@as(u32, 1), rq.failure_events);
+
+        const retry_at = rq.next_attempt_ns;
+        file.catchUpTickAt(&replica.frame, retry_at);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        _ = try readSentCatchFrame(outward[1], &frame_buf);
+        try pushDeliverResponseFrame(entry, 0, log_host, 0, .{ .log_data = .{
+            .data = "",
+            .final = true,
+        } });
+        file.drainFrames(&replica.frame, entry);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        _ = try readSentCatchFrame(outward[1], &frame_buf);
+        try testing.expect(rq.completed);
+
+        file.queueCatchUpLog(&replica.frame, log_host);
+        const next_at = retry_at + timeout_ns + 2;
+        file.catchUpTickAt(&replica.frame, next_at);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        _ = try readSentCatchFrame(outward[1], &frame_buf);
+        file.catchUpTickAt(&replica.frame, next_at + timeout_ns + 1);
+        try testing.expectEqual(@as(u32, 2), rq.failure_events);
+
+        const text = try capture.finish();
+        defer testing.allocator.free(text);
+        const records = try parseStartupLogRecords(text);
+        defer freeStartupLogRecords(records);
+        try testing.expectEqual(@as(usize, 2), countCatchUpEvents(records, "catch_up_failed"));
+        try testing.expectEqual(@as(usize, 1), countCatchUpEvents(records, "catch_up_completed"));
+    }
+}
+
+test "phase 9 responder failure logs once and maps to requester failure diagnostic without duplicate events" {
+    const testing = std.testing;
+
+    // Responder side: WAL read failure logs once and replies with
+    // delivery_failure{diag = "wal_read_error"}.
+    {
+        var replica: file.ReplicaFixture = undefined;
+        try replica.init(0);
+        defer replica.deinit();
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const entry = try replica.attach(1, outward);
+        const log_host: u8 = 1;
+
+        const writer = try openPairWriter(&replica.ctrl, log_host, 0, 0);
+        _ = writer;
+        try replica.ctrl.delete(log_host, 0, 0);
+
+        var capture = try StartupLogCapture.begin();
+        defer capture.cancel();
+
+        try sendAndDrainRequest(&replica, entry, 0, log_host, 0);
+        try testing.expect(file.pumpSends(&replica.frame, entry, zigring.monotonicNs() + 5 * std.time.ns_per_s));
+        var response_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+        const reply = try readResponderReply(outward[1], &response_buf);
+        try testing.expectEqual(ReplyKind.delivery_failure, reply.kind);
+        try testing.expectEqualStrings("wal_read_error", reply.diag);
+
+        const text = try capture.finish();
+        defer testing.allocator.free(text);
+        const records = try parseStartupLogRecords(text);
+        defer freeStartupLogRecords(records);
+        var wal_errors: usize = 0;
+        for (records) |*record| {
+            const message = record.text("message") orelse continue;
+            if (std.mem.eql(u8, message, "wal read failed")) wal_errors += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), wal_errors);
+        try testing.expectEqual(@as(usize, 0), countCatchUpEvents(records, "catch_up_failed"));
+    }
+
+    // Requester side: the diagnostic maps to one catch_up_failed event with
+    // no duplicate lifecycle records.
+    {
+        var replica: file.ReplicaFixture = undefined;
+        try replica.init(0);
+        defer replica.deinit();
+        replica.logic.lifecycle = consensus_driver.LifecycleEmitter.init(replica.logger, 1, 0);
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const entry = try replica.attach(1, outward);
+        const log_host: u8 = 1;
+        const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+        var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+
+        var capture = try StartupLogCapture.begin();
+        defer capture.cancel();
+
+        file.queueCatchUpLog(&replica.frame, log_host);
+        file.catchUpTickAt(&replica.frame, 1_000_000_000);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        _ = try readSentCatchFrame(outward[1], &frame_buf);
+        try pushDeliverResponseFrame(entry, 0, log_host, 0, .{ .delivery_failure = .{
+            .diag = "wal_read_error",
+        } });
+        file.drainFrames(&replica.frame, entry);
+
+        const text = try capture.finish();
+        defer testing.allocator.free(text);
+        const records = try parseStartupLogRecords(text);
+        defer freeStartupLogRecords(records);
+        try testing.expectEqual(@as(usize, 1), countCatchUpEvents(records, "catch_up_started"));
+        try testing.expectEqual(@as(usize, 1), countCatchUpEvents(records, "catch_up_failed"));
+        try testing.expectEqual(@as(usize, 0), countCatchUpEvents(records, "catch_up_completed"));
+        const failed = findCatchUpEvent(records, "catch_up_failed", 0) orelse return error.MissingEvent;
+        try testing.expectEqual(@as(u64, log_host), failed.number("log_host_id") orelse return error.MissingField);
+        try testing.expectEqual(@as(u64, 1), failed.number("peer_host_id") orelse return error.MissingField);
+        try testing.expectEqualStrings("delivery_failure", failed.text("outcome") orelse return error.MissingField);
+        try testing.expectEqualStrings("wal_read_error", failed.text("reason") orelse return error.MissingField);
+        try testing.expectEqualStrings("catch_up_failed", failed.text("message") orelse return error.MissingMessage);
+    }
 }

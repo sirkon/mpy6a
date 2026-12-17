@@ -120,6 +120,47 @@ pub fn readFileBytes(allocator: std.mem.Allocator, path: [:0]const u8) ![]u8 {
     return bytes[0..got];
 }
 
+pub const WalClassSummary = struct {
+    branch: file.ReplayBranch,
+    records: usize,
+};
+
+/// Reads one current pair WAL and classifies every opaque op through the
+/// snapshot's replay branch helper.
+pub fn classifyCurrentWal(
+    ctrl: *resources.Controller,
+    host: u8,
+    index: u16,
+    tag: u128,
+) !WalClassSummary {
+    const reader = try ctrl.walOpenRead(host, index, tag);
+    defer ctrl.walCloseRead(reader);
+
+    const process = try reader.beginRead(std.testing.allocator, .read_all);
+    defer reader.endRead(std.testing.allocator, process);
+
+    var class = file.PairWalClass{};
+    var records: usize = 0;
+    var pending = try process.advance();
+    while (!process.done) {
+        if (pending) |request| {
+            const at: posix.off_t = @intCast(request.offset);
+            const res = std.os.linux.pread(reader.fd, request.dst.ptr, request.dst.len, at);
+            const errno = std.os.linux.errno(res);
+            if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
+            process.consume(res);
+            pending = null;
+        }
+        while (try process.nextRecord()) |record| {
+            try class.observe(record.op);
+            records += 1;
+        }
+        if (process.done) break;
+        pending = try process.advance();
+    }
+    return .{ .branch = class.branch(), .records = records };
+}
+
 pub fn writeFileBytes(path: []const u8, bytes: []const u8) !void {
     const path_z = try std.testing.allocator.dupeSentinel(u8, path, 0);
     defer std.testing.allocator.free(path_z);
@@ -654,9 +695,13 @@ test "the handler pass marks, clones, adopts, composites and re-dispatches the d
     try testing.expectEqual(@intFromPtr(temp.data.ptr), @intFromPtr(window.new.data.ptr));
     try testing.expectEqual(@intFromPtr(temp.headers.ptr), @intFromPtr(window.new.headers.ptr));
 
-    // A write through the composite lands on both sides, new first.
+    // A write through the composite lands on both sides, new first. The outer
+    // key stays non-decreasing across the adoption window: the old side's
+    // walked head (1100 records from tag 0x100) is above the slice, so both
+    // writers advance to `max(new.head, old.head, slice)`.
     var op: [1006]u8 = undefined;
     for (&op, 0..) |*byte, i| byte.* = @truncate(i *% 17 +% 3);
+    const adoption_key = @max(@max(window.new.head, window.old.head), @as(u128, 0x103));
     try window.write(host, 0x103, &op);
     const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
     while (!window.quiet()) {
@@ -667,8 +712,8 @@ test "the handler pass marks, clones, adopts, composites and re-dispatches the d
             std.atomic.spinLoopHint();
         }
     }
-    try testing.expectEqual(@as(u128, 0x103), window.new.head);
-    try testing.expectEqual(@as(u128, 0x103), window.old.head);
+    try testing.expectEqual(adoption_key, window.new.head);
+    try testing.expectEqual(adoption_key, window.old.head);
 
     const old_dir = try ctrl.indexDirPath(0);
     defer testing.allocator.free(old_dir);
@@ -970,6 +1015,107 @@ test "a composite event completes only when both sides' flushes cover it" {
     try testing.expectEqual(@as(u64, 2048), rest.last_end.?);
     try testing.expectEqual(@as(usize, 0), composite.pending.items.len);
     try testing.expect(composite.quiet());
+}
+
+test "the composite adoption window keys both writers ahead of the old head or slice" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = try file.testConfig(dir, 1, 1, .{});
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+    try ctrl.initRing(1, 1);
+    defer ctrl.rings[1].deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer file.dropTestLogger(&ctrl, logger);
+
+    // The new side starts at the clone state; the old side's head is higher.
+    const old = try openPairWriter(&ctrl, 0, 0, 0x200);
+    const k = try ctrl.snapshot_slots.acquire();
+    const new = try adoptWindowWriter(&ctrl, 0, 0, k, 0x100, 0x100);
+    defer {
+        std.debug.assert(new.isQuiet());
+        ctrl.closeWalWrite(null, new);
+        ctrl.snapshot_slots.release(k);
+    }
+
+    const host = file.testHost(&ctrl, 1, logger, &.{});
+    var composite = file.CompositeWriter{
+        .new = new,
+        .old = old,
+        .allocator = testing.allocator,
+    };
+    defer composite.pending.deinit(testing.allocator);
+
+    var op: [16]u8 = @splat(0x5a);
+    try composite.write(host, 0x101, &op);
+    try testing.expectEqual(@as(u128, 0x200), new.head);
+    try testing.expectEqual(@as(u128, 0x200), old.head);
+
+    try composite.write(host, 0x201, &op);
+    try testing.expectEqual(@as(u128, 0x201), new.head);
+    try testing.expectEqual(@as(u128, 0x201), old.head);
+
+    // A lower slice never moves either chain backwards.
+    try composite.write(host, 0x150, &op);
+    try testing.expectEqual(@as(u128, 0x201), new.head);
+    try testing.expectEqual(@as(u128, 0x201), old.head);
+}
+
+test "the composite adoption window keys both writers ahead of the new head or slice" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = try file.testConfig(dir, 1, 1, .{});
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+    try ctrl.initRing(1, 1);
+    defer ctrl.rings[1].deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer file.dropTestLogger(&ctrl, logger);
+
+    // The new side accepted an event the old side refused: new.head leads.
+    const old = try openPairWriter(&ctrl, 0, 0, 0x100);
+    const k = try ctrl.snapshot_slots.acquire();
+    const new = try adoptWindowWriter(&ctrl, 0, 0, k, 0x105, 0x105);
+    defer {
+        std.debug.assert(new.isQuiet());
+        ctrl.closeWalWrite(null, new);
+        ctrl.snapshot_slots.release(k);
+    }
+
+    const host = file.testHost(&ctrl, 1, logger, &.{});
+    var composite = file.CompositeWriter{
+        .new = new,
+        .old = old,
+        .allocator = testing.allocator,
+    };
+    defer composite.pending.deinit(testing.allocator);
+
+    var op: [16]u8 = @splat(0x5a);
+    try composite.write(host, 0x101, &op);
+    try testing.expectEqual(@as(u128, 0x105), new.head);
+    try testing.expectEqual(@as(u128, 0x105), old.head);
+
+    try composite.write(host, 0x106, &op);
+    try testing.expectEqual(@as(u128, 0x106), new.head);
+    try testing.expectEqual(@as(u128, 0x106), old.head);
+
+    try composite.write(host, 0x102, &op);
+    try testing.expectEqual(@as(u128, 0x106), new.head);
+    try testing.expectEqual(@as(u128, 0x106), old.head);
 }
 
 test "the composite checks each side's ring resources before writing" {
@@ -1558,6 +1704,57 @@ test "startup recovers a snapshotted pair: snapshot, walked head and replay" {
     const after_registry = try f.ctrl.readWholeFile(registry_path);
     defer allocator.free(after_registry);
     try std.testing.expectEqualSlices(u8, before_registry, after_registry);
+}
+
+test "a pair WAL with mixed legacy and tagged entries selects consensus replay" {
+    var f: file.StartupPlain = undefined;
+    try f.init();
+    defer f.deinit();
+
+    const host: u8 = 0;
+    const index: u16 = 0;
+    const tag: u128 = 0x100;
+    const writer = try openPairWriter(&f.ctrl, host, index, tag);
+
+    var legacy_a = file.postOp(0x41);
+    var legacy_b = file.postOp(0x42);
+    try writer.write(0x101, writer.head, &legacy_a);
+
+    const body = "record-body";
+    const outer = try wal.appendConsensusRecord(std.testing.allocator, writer, .{
+        .kind = .record,
+        .slice = 0x102,
+        .position = 1,
+        .status = .committed,
+        .body = body,
+    });
+    try std.testing.expectEqual(@as(u128, 0x102), outer);
+
+    try writer.write(0x103, writer.head, &legacy_b);
+
+    const summary = try classifyCurrentWal(&f.ctrl, host, index, tag);
+    try std.testing.expectEqual(@as(usize, 3), summary.records);
+    try std.testing.expectEqual(file.ReplayBranch.consensus, summary.branch);
+}
+
+test "untagged legacy WAL entries stay on the legacy replay path" {
+    var f: file.StartupPlain = undefined;
+    try f.init();
+    defer f.deinit();
+
+    const host: u8 = 0;
+    const index: u16 = 0;
+    const tag: u128 = 0x200;
+    const writer = try openPairWriter(&f.ctrl, host, index, tag);
+
+    var op_a = file.postOp(0x51);
+    var op_b = file.postOp(0x52);
+    try writer.write(0x201, writer.head, &op_a);
+    try writer.write(0x202, writer.head, &op_b);
+
+    const summary = try classifyCurrentWal(&f.ctrl, host, index, tag);
+    try std.testing.expectEqual(@as(usize, 2), summary.records);
+    try std.testing.expectEqual(file.ReplayBranch.legacy, summary.branch);
 }
 
 test "startup recovery re-captures the stream window after the landing handshake" {
@@ -2759,4 +2956,163 @@ test "snapshot restore of finished peer chain finalizes directly without redeliv
     try testing.expectEqual(@as(u64, 1), logic.logs[0].status.tail);
     try testing.expectEqual(@as(usize, 2), sets[1].replay_queue.count());
     try testing.expectEqual(consensus_driver.RestartPhase.operational, logic.restartPhase());
+}
+
+test "tagged consensus entries coalesce into ordered recovery tails" {
+    const allocator = std.testing.allocator;
+    const body_a = [_]u8{ 0xaa, 0x01 };
+    const body_b = [_]u8{ 0xbb, 0x02 };
+
+    var entries = [_]wal.ConsensusEntry{
+        .{ .kind = .record, .slice = 202, .position = 2, .status = .none, .body = &body_b },
+        .{ .kind = .record, .slice = 101, .position = 1, .status = .none, .body = &body_a },
+        .{ .kind = .verdict, .slice = 101, .position = 1, .status = .rejected },
+        .{ .kind = .verdict, .slice = 101, .position = 1, .status = .committed },
+        .{ .kind = .verdict, .slice = 202, .position = 2, .status = .rejected },
+    };
+    const tail = try file.buildConsensusTail(allocator, 0, &entries, 0);
+    defer {
+        for (tail.records) |record| if (record.body.len != 0) allocator.free(record.body);
+        allocator.free(tail.records);
+    }
+    try std.testing.expect(tail.has_positions);
+    try std.testing.expectEqual(@as(usize, 2), tail.records.len);
+    try std.testing.expectEqual(@as(u128, 101), tail.records[0].slice);
+    try std.testing.expectEqual(@as(?u64, 1), tail.records[0].position);
+    try std.testing.expectEqual(@as(?state.OpStatus, .committed), tail.records[0].status);
+    try std.testing.expectEqualSlices(u8, &body_a, tail.records[0].body);
+    try std.testing.expectEqual(@as(u128, 202), tail.records[1].slice);
+    try std.testing.expectEqual(@as(?u64, 2), tail.records[1].position);
+    try std.testing.expectEqual(@as(?state.OpStatus, .rejected), tail.records[1].status);
+    try std.testing.expectEqualSlices(u8, &body_b, tail.records[1].body);
+
+    // Records at or below the restored applied horizon are dropped.
+    const trimmed = try file.buildConsensusTail(allocator, 0, &entries, 101);
+    defer {
+        for (trimmed.records) |record| if (record.body.len != 0) allocator.free(record.body);
+        allocator.free(trimmed.records);
+    }
+    try std.testing.expect(trimmed.has_positions);
+    try std.testing.expectEqual(@as(usize, 1), trimmed.records.len);
+    try std.testing.expectEqual(@as(u128, 202), trimmed.records[0].slice);
+    try std.testing.expectEqual(@as(?u64, 2), trimmed.records[0].position);
+
+    // Positionless tagged records keep WAL order and sequential placement.
+    const legacy_entries = [_]wal.ConsensusEntry{
+        .{ .kind = .record, .slice = 10, .status = .none, .body = &body_a },
+        .{ .kind = .record, .slice = 11, .status = .committed, .body = &body_b },
+    };
+    const legacy = try file.buildConsensusTail(allocator, 1, &legacy_entries, 0);
+    defer {
+        for (legacy.records) |record| if (record.body.len != 0) allocator.free(record.body);
+        allocator.free(legacy.records);
+    }
+    try std.testing.expect(!legacy.has_positions);
+    try std.testing.expectEqual(@as(usize, 2), legacy.records.len);
+    try std.testing.expectEqual(@as(u128, 10), legacy.records[0].slice);
+    try std.testing.expectEqual(@as(?state.OpStatus, null), legacy.records[0].status);
+    try std.testing.expectEqual(@as(u128, 11), legacy.records[1].slice);
+    try std.testing.expectEqual(@as(?state.OpStatus, .committed), legacy.records[1].status);
+}
+
+test "extractTaggedEntries classifies mixed ops and builds consensus tails" {
+    const allocator = std.testing.allocator;
+    const legacy = file.postOp(0x31);
+    const tagged = try wal.encodeConsensusEntry(allocator, .{
+        .kind = .record,
+        .slice = 0x55,
+        .position = 3,
+        .status = .committed,
+        .body = "abc",
+    });
+    defer allocator.free(tagged);
+
+    const ops = [_][]const u8{ legacy[0..], tagged };
+    var class = file.PairWalClass{};
+    var entries: std.ArrayList(wal.ConsensusEntry) = .empty;
+    defer entries.deinit(allocator);
+    try file.extractTaggedEntries(allocator, &entries, &ops, &class);
+    try std.testing.expectEqual(file.ReplayBranch.consensus, class.branch());
+    try std.testing.expectEqual(@as(usize, 1), entries.items.len);
+    try std.testing.expectEqual(@as(u128, 0x55), entries.items[0].slice);
+
+    const tail = try file.buildConsensusTail(allocator, 2, entries.items, 0);
+    defer {
+        for (tail.records) |record| if (record.body.len != 0) allocator.free(record.body);
+        allocator.free(tail.records);
+    }
+    try std.testing.expect(tail.has_positions);
+    try std.testing.expectEqual(@as(usize, 1), tail.records.len);
+    try std.testing.expectEqual(@as(?u64, 3), tail.records[0].position);
+    try std.testing.expectEqualSlices(u8, "abc", tail.records[0].body);
+}
+
+test "untagged legacy WAL replays through the old startup path and returns no consensus tail" {
+    const allocator = std.testing.allocator;
+    var f: file.StartupPlain = undefined;
+    try f.init();
+    defer f.deinit();
+
+    const ring_idx: u16 = 1;
+    try f.ctrl.initRing(ring_idx, 1);
+    defer f.ctrl.rings[ring_idx].deinit();
+    const logger = try f.ctrl.getLogger(ring_idx);
+    defer f.ctrl.releaseLogger(logger);
+
+    const host: u8 = 0;
+    const index: u16 = 0;
+    const tag: u128 = 0x300;
+
+    var empty: state.IndexState = undefined;
+    try f.ctrl.initIndexState(&empty);
+    defer f.ctrl.deinitIndexState(&empty);
+    var dump: std.ArrayList(u8) = .empty;
+    defer dump.deinit(allocator);
+    try f.ctrl.dumpIndexState(&empty, &.{}, &dump);
+
+    try f.ctrl.ensureIndexDir(index);
+    const dir = try f.ctrl.indexDirPath(index);
+    defer allocator.free(dir);
+    const snapshot_path = try wal.snapshotPath(allocator, dir, host, index, tag);
+    defer allocator.free(snapshot_path);
+    try writeFileBytes(snapshot_path, dump.items);
+
+    const writer = try openPairWriter(&f.ctrl, host, index, tag);
+    var op_a = file.postOp(0x61);
+    var op_b = file.postOp(0x62);
+    try writer.write(tag + 1, writer.head, op_a[0..]);
+    try writer.write(tag + 2, writer.head, op_b[0..]);
+    file.flushWriterOnRing(&f.ctrl.rings[ring_idx], writer);
+    f.ctrl.closeWalWrite(0, writer);
+
+    const wal_path = try wal.walPath(allocator, dir, host, index, tag);
+    defer allocator.free(wal_path);
+    try f.ctrl.rewriteRegistry(index, .{
+        .host_idx = host,
+        .snapshot_path = snapshot_path,
+        .wal_path = wal_path,
+        .state = tag,
+    });
+
+    var st: state.IndexState = undefined;
+    try f.ctrl.initIndexState(&st);
+    defer f.ctrl.deinitIndexState(&st);
+
+    const tail = try file.recoverPairIntoWithOutcomeAndTails(
+        &f.ctrl,
+        &f.ctrl.rings[ring_idx],
+        &logger.logger,
+        index,
+        host,
+        &st,
+        &.{},
+        null,
+        allocator,
+    );
+    try std.testing.expect(tail == null);
+
+    // The untagged WAL moved the data set through the walked head.
+    try std.testing.expectEqual(tag + 2, st.state);
+    try std.testing.expect(st.sessions.get(tag + 1) != null);
+    try std.testing.expect(st.sessions.get(tag + 2) != null);
 }

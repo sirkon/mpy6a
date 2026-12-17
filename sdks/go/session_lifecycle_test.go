@@ -46,16 +46,33 @@ func lifecycleCompensatorAddress(listener Listener) string {
 // link to keep quorum for isolation and the capture chain.
 func lifecycleWaitPeerLinks(t *testing.T, cfg *clusterConfig, sup *clusterSupervisor) {
 	t.Helper()
+	baselines := make([]int, len(sup.hosts))
+	lifecycleWaitPeerLinksFrom(t, cfg, sup, baselines)
+}
+
+// lifecycleWaitPeerLinksFrom is lifecycleWaitPeerLinks for a restart: each
+// host only considers log records at or after its baseline.
+func lifecycleWaitPeerLinksFrom(
+	t *testing.T,
+	cfg *clusterConfig,
+	sup *clusterSupervisor,
+	baselines []int,
+) {
+	t.Helper()
 	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(cfg.silenceWindow()))
 	defer cancel()
 	for i, host := range sup.hosts {
+		from := 0
+		if i < len(baselines) {
+			from = baselines[i]
+		}
 		for peer := 0; peer < len(sup.hosts); peer++ {
 			if peer == i {
 				continue
 			}
 			wantPeer := strconv.Itoa(peer)
 			label := fmt.Sprintf("%s established peer link to H%d", host.host.name, peer+1)
-			if _, err := host.logs.waitForRecord(ctx, 0, label, func(record clusterLogRecord) bool {
+			if _, err := host.logs.waitForRecord(ctx, from, label, func(record clusterLogRecord) bool {
 				if record.fieldString("host_idx") != wantPeer {
 					return false
 				}
@@ -68,6 +85,39 @@ func lifecycleWaitPeerLinks(t *testing.T, cfg *clusterConfig, sup *clusterSuperv
 			}
 		}
 	}
+}
+
+// lifecycleWaitSelfIsolateComplete waits for one host's structured
+// self_isolate completion record after a restart.
+func lifecycleWaitSelfIsolateComplete(
+	t *testing.T,
+	cfg *clusterConfig,
+	sup *clusterSupervisor,
+	hostIndex int,
+	baseline int,
+	label string,
+) clusterLogRecord {
+	t.Helper()
+	ctx, cancel := context.WithDeadline(
+		context.Background(),
+		time.Now().Add(cfg.silenceWindow()+cfg.isolationWindow()),
+	)
+	defer cancel()
+	record, err := sup.hosts[hostIndex].logs.waitForRecord(
+		ctx, baseline, label,
+		func(r clusterLogRecord) bool {
+			return clusterLogRecordMatchesEvent(r, clusterLogEventSelfIsolateComplete) &&
+				r.fieldString("lost_host_id") == strconv.Itoa(hostIndex)
+		},
+	)
+	if err != nil {
+		t.Fatalf("%s: %v\n%s", label, err, sup.dumpLogs())
+	}
+	if record.fieldString("outcome") != "applied" ||
+		record.fieldString("restart_phase") != "operational" {
+		t.Fatalf("%s: unexpected completion record %+v", label, record.Fields)
+	}
+	return record
 }
 
 // lifecycleWaitStableEvent waits for one stable lifecycle event on a host and
@@ -649,10 +699,55 @@ func TestSessionLifecycleKillOwningHost(t *testing.T) {
 	}
 }
 
-// TestSessionLifecycleKillAndRestartWholeShard covers Phase 4 scenario 6.
-// Restart/self-isolation startup wiring is present; the scenario still waits
-// on the recorded replica-catch-up prerequisite because a whole-shard restart
-// needs durable consensus log recovery and OP_DELIVER_LOG peer delivery.
+// TestSessionLifecycleKillAndRestartWholeShard covers Phase 4 scenario 6:
+// an active session survives SIGKILL of the whole shard and restart with the
+// same state and paths, delivering the same OriginalID and payload from the
+// recovered consensus WAL state.
 func TestSessionLifecycleKillAndRestartWholeShard(t *testing.T) {
-	t.Skip("kill and restart whole shard scenario requires the recorded replica-catch-up prerequisite: durable consensus WAL record recovery through IndexLogic.recover(tails) and OP_DELIVER_LOG peer record delivery are not wired in src/index.zig and src/consensus_driver.zig, so a restarted shard cannot align its consensus logs; expected same OriginalID and payload after SIGKILL and restart with preserved state")
+	listener, deliveries, errs := startLifecycleListener(t)
+	cfg, sup := lifecycleStartCluster(t, listener)
+
+	const ownerHost = 0
+	creator := lifecycleConnectCreator(t, cfg, sup, ownerHost)
+	createChunk := []byte("whole-shard-restart-create-chunk")
+	appendChunk := []byte("whole-shard-restart-append-chunk")
+
+	session, err := creator.Create(acceptanceCompensatorName, createChunk)
+	if err != nil {
+		t.Fatalf("create session on H1: %v\n%s", err, sup.dumpLogs())
+	}
+	originalID := session.OriginalID()
+	if err := session.Append(appendChunk); err != nil {
+		t.Fatalf("append chunk on H1: %v\n%s", err, sup.dumpLogs())
+	}
+	lifecycleSyncReplicasBeforeKill(t, cfg, sup, creator, ownerHost)
+
+	sup.killShard(t)
+	baselines := make([]int, len(sup.hosts))
+	for i := range sup.hosts {
+		baselines[i] = sup.hosts[i].logs.mark()
+	}
+	for i := range sup.hosts {
+		sup.restart(t, i)
+	}
+	lifecycleWaitPeerLinksFrom(t, cfg, sup, baselines)
+
+	lifecycleWaitSelfIsolateComplete(
+		t, cfg, sup, ownerHost, baselines[ownerHost],
+		"H1 self_isolate completion after whole shard restart",
+	)
+
+	delivery := lifecycleAwaitDelivery(
+		t, sup, deliveries, errs, cfg.silenceWindow(),
+		"compensation delivery after whole shard restart",
+	)
+	acceptanceVerifyDelivery(
+		t, delivery, acceptanceCompensatorName, originalID, 0, createChunk, appendChunk,
+	)
+	if err := delivery.session.Close(); err != nil {
+		t.Fatalf("close delivered session: %v\n%s", err, sup.dumpLogs())
+	}
+	assertSilenceWindowNoDelivery(t, cfg, deliveries, func() string {
+		return sup.dumpLogs()
+	})
 }

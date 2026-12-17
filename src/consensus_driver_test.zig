@@ -44,17 +44,27 @@ const ReplaySink = struct {
     st: *state.IndexState,
     applied: usize = 0,
 
-    fn record(self: *ReplaySink, state_idx: u128, body: []const u8) anyerror!void {
+    fn applyBody(self: *ReplaySink, slice: u128, body: []const u8) anyerror!void {
         var r = binary.Reader.init(body);
         const decoded = try file.decodeLogBody(&r, &.{});
         switch (decoded.op) {
             .delay => |delay_record| {
-                if (state_idx > self.st.state) self.st.state = state_idx;
+                if (slice > self.st.state) self.st.state = slice;
                 _ = try self.st.replay_queue.delayHead(delay_record.retry_time);
             },
-            else => _ = try file.applyDecoded(self.ctrl, self.st, state_idx, decoded.op),
+            else => _ = try file.applyDecoded(self.ctrl, self.st, slice, decoded.op),
         }
         self.applied += 1;
+    }
+
+    fn record(self: *ReplaySink, state_idx: u128, op: []const u8) anyerror!void {
+        switch (try wal.decodeEntry(op)) {
+            .legacy => |body| try self.applyBody(state_idx, body),
+            .consensus => |entry| {
+                if (entry.kind != .record) return;
+                try self.applyBody(entry.slice, entry.body);
+            },
+        }
     }
 };
 
@@ -507,9 +517,92 @@ fn flushSyncToFile(writer: *wal.WalWriteFile) void {
     }
 }
 
-fn writeSyncToFile(writer: *wal.WalWriteFile, state_idx: u128, floor: u128, op: []u8) !void {
-    try writer.write(state_idx, floor, op);
-    flushSyncToFile(writer);
+const OwnedConsensusEntry = struct {
+    kind: wal.ConsensusKind,
+    slice: u128,
+    position: u64,
+    status: wal.ConsensusStatus,
+    body: []u8,
+
+    fn deinit(self: *OwnedConsensusEntry, allocator: std.mem.Allocator) void {
+        allocator.free(self.body);
+    }
+};
+
+fn readConsensusEntries(
+    allocator: std.mem.Allocator,
+    ctrl: *resources.Controller,
+    host: u8,
+    index: u16,
+    tag: u128,
+) ![]OwnedConsensusEntry {
+    var list: std.ArrayList(OwnedConsensusEntry) = .empty;
+    errdefer {
+        for (list.items) |*entry| entry.deinit(allocator);
+        list.deinit(allocator);
+    }
+
+    const reader = try ctrl.walOpenRead(host, index, tag);
+    defer ctrl.walCloseRead(reader);
+    const process = try reader.beginRead(allocator, .read_all);
+    defer reader.endRead(allocator, process);
+
+    var pending = try process.advance();
+    while (!process.done) {
+        if (pending) |request| {
+            const at: posix.off_t = @intCast(request.offset);
+            const res = std.os.linux.pread(reader.fd, request.dst.ptr, request.dst.len, at);
+            const errno = std.os.linux.errno(res);
+            if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
+            process.consume(res);
+            pending = null;
+        }
+        while (try process.nextRecord()) |record| {
+            switch (try wal.decodeEntry(record.op)) {
+                .legacy => {},
+                .consensus => |entry| {
+                    const body = try allocator.dupe(u8, entry.body);
+                    errdefer allocator.free(body);
+                    try list.append(allocator, .{
+                        .kind = entry.kind,
+                        .slice = entry.slice,
+                        .position = entry.position,
+                        .status = entry.status,
+                        .body = body,
+                    });
+                },
+            }
+        }
+        if (process.done) break;
+        pending = try process.advance();
+    }
+    return list.toOwnedSlice(allocator);
+}
+
+fn freeConsensusEntries(allocator: std.mem.Allocator, entries: []OwnedConsensusEntry) void {
+    for (entries) |*entry| entry.deinit(allocator);
+    allocator.free(entries);
+}
+
+fn fillWalToFull(writer: *wal.WalWriteFile) !void {
+    var big: [900]u8 = @splat(0xA5);
+    while (true) {
+        const next = writer.head + 1;
+        writer.write(next, writer.head, &big) catch |err| switch (err) {
+            error.WalFull => break,
+            else => return err,
+        };
+    }
+    // A large record may have needed two buffers while two stayed free. Fill
+    // the remaining slack with one-buffer records until even those refuse.
+    var small: [64]u8 = @splat(0x5A);
+    while (true) {
+        const next = writer.head + 1;
+        writer.write(next, writer.head, &small) catch |err| switch (err) {
+            error.WalFull => return,
+            else => return err,
+        };
+    }
 }
 
 test "dev create append overwrite close repeat matches a WAL replay" {
@@ -538,10 +631,9 @@ test "dev create append overwrite close repeat matches a WAL replay" {
     for (ops) |op| {
         const seq = try fixture.logic.onMutation(0, op);
         const plan = seq.items[0];
-        try writeSyncToFile(writer, plan.slice, plan.floor, plan.body);
-        try testing.expectEqual(plan.slice, writer.head);
-        stream_len += wal.framedLen(plan.body.len);
+        stream_len += wal.framedLen(wal.consensusEntryLen(plan.body.len));
         fixture.logic.commitMutation(seq.slice(), 0, 0);
+        try testing.expectEqual(plan.slice, writer.head);
         applied += 1;
     }
 
@@ -552,7 +644,7 @@ test "dev create append overwrite close repeat matches a WAL replay" {
     while (n <= pad_storage.len) : (n += 1) {
         const padded = file.LogOp{ .create = .{ .compensator = "marker", .payload = pad_storage[0..n] } };
         const body_len = try file.encodedBodyLen(padded);
-        if ((stream_len + wal.framedLen(body_len)) % page == 0) {
+        if ((stream_len + wal.framedLen(wal.consensusEntryLen(body_len))) % page == 0) {
             chosen = n;
             break;
         }
@@ -562,9 +654,9 @@ test "dev create append overwrite close repeat matches a WAL replay" {
     const last = try fixture.logic.onMutation(0, .{
         .create = .{ .compensator = "marker", .payload = pad_storage[0..chosen.?] },
     });
-    try writeSyncToFile(writer, last.items[0].slice, last.items[0].floor, last.items[0].body);
     fixture.logic.commitMutation(last.slice(), 0, 0);
     applied += 1;
+    flushSyncToFile(writer);
 
     fixture.ctrl.closeWalWrite(0, writer);
 
@@ -584,6 +676,199 @@ test "dev create append overwrite close repeat matches a WAL replay" {
 
     try testing.expectEqual(applied, replay.applied);
     try file.expectSameState(&fixture.ctrl, &fixture.set, &fresh);
+}
+
+test "author plan record is durable before dev apply" {
+    var fixture: file.Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try createWalFile(&fixture.ctrl, 0, 0, 0);
+    const writer = try fixture.ctrl.walOpenWrite(0, 0, 0);
+
+    const seq = try fixture.logic.onMutation(0, .{
+        .create = .{ .compensator = "marker", .payload = "durable" },
+    });
+    const plan = seq.items[0];
+    const expected = try testing.allocator.dupe(u8, plan.body);
+    defer testing.allocator.free(expected);
+
+    fixture.logic.commitMutation(seq.slice(), 0, 0);
+    try testing.expectEqual(@as(usize, 1), fixture.set.sessions.count());
+
+    flushSyncToFile(writer);
+    const entries = try readConsensusEntries(testing.allocator, &fixture.ctrl, 0, 0, 0);
+    defer freeConsensusEntries(testing.allocator, entries);
+
+    var records: usize = 0;
+    var verdicts: usize = 0;
+    for (entries) |entry| {
+        switch (entry.kind) {
+            .record => {
+                records += 1;
+                try testing.expectEqual(plan.slice, entry.slice);
+                try testing.expectEqual(plan.position, entry.position);
+                try testing.expectEqual(wal.ConsensusStatus.committed, entry.status);
+                try testing.expectEqualSlices(u8, expected, entry.body);
+            },
+            .verdict => verdicts += 1,
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), records);
+    try testing.expectEqual(@as(usize, 0), verdicts);
+}
+
+test "fatal WAL refusal stops accepting an author plan" {
+    var fixture: file.Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try createWalFile(&fixture.ctrl, 0, 0, 0);
+    const writer = try fixture.ctrl.walOpenWrite(0, 0, 0);
+    writer.fault(.IO);
+
+    const seq = try fixture.logic.onMutation(0, .{
+        .create = .{ .compensator = "marker", .payload = "refused" },
+    });
+    fixture.logic.commitMutation(seq.slice(), 0, 0);
+
+    const log = &fixture.logic.logs[0];
+    try testing.expectEqual(@as(u64, 1), log.status.tail);
+    try testing.expectEqual(@as(u128, 0), fixture.set.state);
+    try testing.expectEqual(@as(usize, 0), fixture.set.sessions.count());
+    try testing.expectEqual(@as(?wal.WalError, error.WalFaulted), fixture.logic.walFatal());
+    fixture.logic.freePlans(seq.slice());
+}
+
+test "transient WalFull leaves an author plan unaccepted and retries" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try createWalFile(&fixture.ctrl, 0, 0, 0);
+    const writer = try fixture.ctrl.walOpenWrite(0, 0, 0);
+    try fillWalToFull(writer);
+
+    const seq = try fixture.logic.onMutation(0, .{
+        .create = .{ .compensator = "marker", .payload = "retry" },
+    });
+    try testing.expectError(error.WalFull, fixture.logic.commitMutationStrict(seq.slice(), 2, 0));
+
+    const log = &fixture.logic.logs[0];
+    try testing.expectEqual(@as(u64, 1), log.status.tail);
+    try testing.expectEqual(@as(u128, 0), fixture.sets[0].state);
+
+    flushSyncToFile(writer);
+    try fixture.logic.commitMutationStrict(seq.slice(), 2, 0);
+    try testing.expectEqual(@as(u64, 2), log.status.tail);
+    try testing.expectEqual(state.OpStatus.none, log.statusAt(1).status);
+
+    flushSyncToFile(writer);
+    const entries = try readConsensusEntries(testing.allocator, &fixture.ctrl, 0, 0, 0);
+    defer freeConsensusEntries(testing.allocator, entries);
+
+    var records: usize = 0;
+    var verdicts: usize = 0;
+    for (entries) |entry| switch (entry.kind) {
+        .record => {
+            records += 1;
+            try testing.expectEqual(@as(u128, 1), entry.slice);
+            try testing.expectEqual(@as(u64, 1), entry.position);
+            try testing.expectEqual(wal.ConsensusStatus.none, entry.status);
+        },
+        .verdict => verdicts += 1,
+    };
+    try testing.expectEqual(@as(usize, 1), records);
+    try testing.expectEqual(@as(usize, 0), verdicts);
+}
+
+test "each terminal transition writes exactly one verdict entry" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try createWalFile(&fixture.ctrl, 0, 0, 0);
+    const writer = try fixture.ctrl.walOpenWrite(0, 0, 0);
+
+    const ops = [_]file.LogOp{
+        .{ .create = .{ .compensator = "marker", .payload = "one" } },
+        .{ .create = .{ .compensator = "marker", .payload = "two" } },
+        .{ .create = .{ .compensator = "marker", .payload = "three" } },
+        .{ .create = .{ .compensator = "marker", .payload = "four" } },
+        .{ .create = .{ .compensator = "marker", .payload = "five" } },
+    };
+    var slices: [5]u128 = undefined;
+    var i: usize = 0;
+    while (i < ops.len) : (i += 1) {
+        const seq = try fixture.logic.onMutation(0, ops[i]);
+        slices[i] = seq.items[0].slice;
+        const placed: u16 = if (i == 2) 1 else if (i == 4) 0 else 2;
+        try fixture.logic.commitMutationStrict(seq.slice(), placed, 0);
+    }
+
+    // onDecision -> committed
+    fixture.logic.onDecisionStrict(0, 1, .{ .state_id = slices[0], .decision = .confirmed }) catch unreachable;
+    // onEnvelope -> rejected
+    const reject_bits = [_]u8{0};
+    try fixture.logic.onEnvelopeStrict(0, .{
+        .start_state_idx = slices[1],
+        .no_of_decisions = 1,
+        .decisions = &reject_bits,
+    });
+    // delivery loss -> rejected
+    try fixture.logic.onLostTaskStrict(0, 3, 1);
+    // expiry -> rejected
+    try testing.expectEqual(@as(u16, 1), fixture.logic.expireInflight(21));
+
+    // Duplicate / late transitions across the other paths append nothing.
+    fixture.logic.onDecision(0, 1, .{ .state_id = slices[0], .decision = .confirmed });
+    fixture.logic.onDecision(0, 2, .{ .state_id = slices[0], .decision = .rejected_you_are_late });
+    fixture.logic.onEnvelope(0, .{
+        .start_state_idx = slices[1],
+        .no_of_decisions = 1,
+        .decisions = &reject_bits,
+    });
+    fixture.logic.onLostTask(0, 3, 1);
+    fixture.logic.onDecision(0, 2, .{ .state_id = slices[3], .decision = .confirmed });
+    try testing.expectEqual(@as(u16, 0), fixture.logic.expireInflight(100));
+
+    flushSyncToFile(writer);
+    const entries = try readConsensusEntries(testing.allocator, &fixture.ctrl, 0, 0, 0);
+    defer freeConsensusEntries(testing.allocator, entries);
+
+    var record_count: [6]usize = @splat(0);
+    var verdict_count: [6]usize = @splat(0);
+    var verdict_status: [6]?wal.ConsensusStatus = @splat(null);
+    for (entries) |entry| {
+        const pos: usize = @intCast(entry.position);
+        try testing.expect(pos >= 1 and pos <= 5);
+        switch (entry.kind) {
+            .record => {
+                record_count[pos] += 1;
+                try testing.expectEqual(wal.ConsensusStatus.none, entry.status);
+            },
+            .verdict => {
+                verdict_count[pos] += 1;
+                verdict_status[pos] = entry.status;
+                try testing.expectEqual(slices[pos - 1], entry.slice);
+            },
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), record_count[1]);
+    try testing.expectEqual(@as(usize, 1), record_count[2]);
+    try testing.expectEqual(@as(usize, 1), record_count[3]);
+    try testing.expectEqual(@as(usize, 1), record_count[4]);
+    try testing.expectEqual(@as(usize, 1), record_count[5]);
+    try testing.expectEqual(@as(usize, 1), verdict_count[1]);
+    try testing.expectEqual(@as(usize, 1), verdict_count[2]);
+    try testing.expectEqual(@as(usize, 1), verdict_count[3]);
+    try testing.expectEqual(@as(usize, 1), verdict_count[4]);
+    try testing.expectEqual(@as(usize, 1), verdict_count[5]);
+    try testing.expectEqual(@as(?wal.ConsensusStatus, .committed), verdict_status[1]);
+    try testing.expectEqual(@as(?wal.ConsensusStatus, .rejected), verdict_status[2]);
+    try testing.expectEqual(@as(?wal.ConsensusStatus, .rejected), verdict_status[3]);
+    try testing.expectEqual(@as(?wal.ConsensusStatus, .rejected), verdict_status[4]);
+    try testing.expectEqual(@as(?wal.ConsensusStatus, .rejected), verdict_status[5]);
 }
 
 test "two competing isolations do not gather two quorums" {
@@ -6263,4 +6548,628 @@ test "phase 6 mirrored self-authored finish resets the replica log once" {
     try testing.expectEqual(@as(u64, 0), peer.logic.logs[0].applied_head);
     try testing.expectEqual(@as(u32, 1), state.epochOf(peer.sets[0].state));
     try testing.expectEqual(@as(u128, 2), peer.sets[0].terminal);
+}
+
+test "recover applies canonical positioned explicit statuses across log hosts" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    var frontier = [_]u128{ 1000, 1000, 1000 };
+    for (fixture.logic.logs) |*log| try fixture.ctrl.installBase(log, 1000, &frontier);
+
+    var bodies: [5][cluster_transport.FRAME_CAP]u8 = undefined;
+    const accepted = [_]u8{1};
+    var rec0 = try file.recoveryRecord(
+        .{ .create = .{ .compensator = "marker", .payload = "five" } },
+        11,
+        null,
+        &bodies[0],
+    );
+    rec0.position = 5;
+    rec0.status = .committed;
+    var rec1 = try file.recoveryRecord(
+        .{ .create = .{ .compensator = "marker", .payload = "six" } },
+        12,
+        null,
+        &bodies[1],
+    );
+    rec1.position = 6;
+    rec1.status = .rejected;
+    var rec2 = try file.recoveryRecord(.nop, 13, null, &bodies[2]);
+    rec2.position = 7;
+    rec2.status = .committed;
+
+    var rec3 = try file.recoveryRecord(
+        .{ .create = .{ .compensator = "marker", .payload = "twentyone" } },
+        21,
+        .{ .start_state_idx = 21, .no_of_decisions = 1, .decisions = &accepted },
+        &bodies[3],
+    );
+    rec3.position = 10;
+    var rec4 = try file.recoveryRecord(.nop, 22, null, &bodies[4]);
+    rec4.position = 11;
+    rec4.status = .committed;
+
+    const recs0 = [_]file.RecoveryRecord{ rec0, rec1, rec2 };
+    const recs1 = [_]file.RecoveryRecord{ rec3, rec4 };
+    try fixture.logic.recover(&[_]file.RecoveryTail{
+        .{ .host = 0, .records = &recs0, .has_positions = true },
+        .{ .host = 1, .records = &recs1, .has_positions = true },
+    });
+
+    const log0 = &fixture.logic.logs[0];
+    try testing.expectEqual(@as(u64, 8), log0.status.tail);
+    try testing.expectEqual(@as(u64, 7), log0.decided_head);
+    try testing.expectEqual(@as(u64, 7), log0.applied_head);
+    try testing.expectEqual(@as(u128, 11), log0.ring.retainedAt(5).?.slice);
+    try testing.expectEqual(@as(u128, 12), log0.ring.retainedAt(6).?.slice);
+    try testing.expectEqual(@as(u128, 13), log0.ring.retainedAt(7).?.slice);
+    try testing.expectEqual(state.LogOpTag.create, log0.ring.retainedAt(5).?.kind);
+    try testing.expectEqual(state.OpStatus.committed, log0.status.retainedAt(5).?.status);
+    try testing.expectEqual(state.OpStatus.rejected, log0.status.retainedAt(6).?.status);
+    try testing.expectEqual(state.OpStatus.committed, log0.status.retainedAt(7).?.status);
+    try testing.expect(fixture.sets[0].sessions.get(11) != null);
+    try testing.expect(fixture.sets[0].sessions.get(12) == null);
+
+    const log1 = &fixture.logic.logs[1];
+    try testing.expectEqual(@as(u64, 12), log1.status.tail);
+    try testing.expectEqual(@as(u64, 11), log1.decided_head);
+    try testing.expectEqual(@as(u64, 11), log1.applied_head);
+    try testing.expectEqual(@as(u128, 21), log1.ring.retainedAt(10).?.slice);
+    try testing.expectEqual(@as(u128, 22), log1.ring.retainedAt(11).?.slice);
+    try testing.expectEqual(state.OpStatus.committed, log1.status.retainedAt(10).?.status);
+    try testing.expectEqual(state.OpStatus.committed, log1.status.retainedAt(11).?.status);
+    try testing.expect(fixture.sets[1].sessions.get(21) != null);
+}
+
+test "recover keeps newest canonical window, enforces watermark and never cuts an isolation" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    var frontier = [_]u128{ 110, 110, 110 };
+    for (fixture.logic.logs) |*log| try fixture.ctrl.installBase(log, 110, &frontier);
+
+    var bodies: [16][cluster_transport.FRAME_CAP]u8 = undefined;
+    var records: [16]file.RecoveryRecord = undefined;
+    const committed_bits = [_]u8{1};
+    const rejected_bits = [_]u8{0};
+
+    var i: usize = 0;
+    while (i < 16) : (i += 1) {
+        const slice: u128 = 100 + i;
+        const position: u64 = 10 + i;
+        const op: file.LogOp = switch (i) {
+            0 => .{ .isolate = .{ .host_id = 2, .lost_host_state_id = 1 } },
+            2 => .nop,
+            3 => .{ .create = .{ .compensator = "marker", .payload = "rejected" } },
+            4 => .{ .create = .{ .compensator = "marker", .payload = "kept" } },
+            else => .nop,
+        };
+        const envelope: ?file.Envelope = switch (i) {
+            2 => .{ .start_state_idx = slice, .no_of_decisions = 1, .decisions = &rejected_bits },
+            3 => .{ .start_state_idx = slice, .no_of_decisions = 1, .decisions = &committed_bits },
+            else => null,
+        };
+        records[i] = try file.recoveryRecord(op, slice, envelope, &bodies[i]);
+        records[i].position = position;
+        records[i].status = switch (i) {
+            2 => null, // Nop overrides the envelope's rejected bit.
+            3 => .rejected, // explicit terminal status overrides the committed bit.
+            5 => .rejected, // explicit terminal status overrides Nop/Base committed.
+            else => .committed,
+        };
+    }
+
+    try fixture.logic.recover(&[_]file.RecoveryTail{.{ .host = 0, .records = &records, .has_positions = true }});
+
+    const log = &fixture.logic.logs[0];
+    // Two oldest records were cut, so the ring is seeded at position twelve.
+    try testing.expectEqual(@as(u64, 26), log.status.tail);
+    try testing.expectEqual(@as(u64, 26), log.status.head);
+    try testing.expectEqual(@as(u64, 26), log.ring.head);
+    try testing.expectEqual(@as(u64, 25), log.applied_head);
+    try testing.expect(log.ring.retainedAt(10) == null);
+    try testing.expectEqual(@as(u128, 102), log.ring.retainedAt(12).?.slice);
+    try testing.expectEqual(state.OpStatus.committed, log.status.retainedAt(12).?.status);
+    try testing.expectEqual(state.OpStatus.rejected, log.status.retainedAt(13).?.status);
+    try testing.expectEqual(state.OpStatus.committed, log.status.retainedAt(14).?.status);
+    try testing.expectEqual(state.OpStatus.rejected, log.status.retainedAt(15).?.status);
+    // Slice 115 sits above the watermark 110 despite its explicit commit.
+    try testing.expectEqual(state.OpStatus.rejected, log.status.retainedAt(25).?.status);
+
+    try testing.expect(fixture.sets[0].sessions.get(104) != null);
+    try testing.expect(fixture.sets[0].sessions.get(103) == null);
+    // The cut isolation never entered a ring and never applied.
+    try testing.expectEqual(@as(u128, 0), fixture.sets[2].terminal);
+    try testing.expectEqual(@as(u32, 0), state.epochOf(fixture.sets[2].state));
+    try testing.expectEqual(@as(usize, 0), fixture.logic.logs[0].registry.count());
+}
+
+test "recover reaches a cross-log fixed point from positioned explicit tails" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    var frontier = [_]u128{ 1000, 1000, 1000 };
+    for (fixture.logic.logs) |*log| try fixture.ctrl.installBase(log, 1000, &frontier);
+
+    var bodies: [4][cluster_transport.FRAME_CAP]u8 = undefined;
+    var iso = try file.recoveryRecord(
+        .{ .isolate = .{ .host_id = 1, .lost_host_state_id = 1 } },
+        1,
+        null,
+        &bodies[0],
+    );
+    iso.position = 1;
+    iso.status = .committed;
+    var iso_nop = try file.recoveryRecord(.nop, 2, null, &bodies[1]);
+    iso_nop.position = 2;
+    iso_nop.status = .committed;
+    var create = try file.recoveryRecord(
+        .{ .create = .{ .compensator = "marker", .payload = "x" } },
+        1,
+        null,
+        &bodies[2],
+    );
+    create.position = 1;
+    create.status = .committed;
+    var create_nop = try file.recoveryRecord(.nop, 2, null, &bodies[3]);
+    create_nop.position = 2;
+    create_nop.status = .committed;
+
+    const recs0 = [_]file.RecoveryRecord{ iso, iso_nop };
+    const recs1 = [_]file.RecoveryRecord{ create, create_nop };
+    try fixture.logic.recover(&[_]file.RecoveryTail{
+        .{ .host = 0, .records = &recs0, .has_positions = true },
+        .{ .host = 1, .records = &recs1, .has_positions = true },
+    });
+
+    try testing.expect(fixture.logic.chainOf(1, 0) != null);
+    try testing.expect(fixture.sets[1].sessions.get(1) != null);
+    try testing.expectEqual(@as(u64, 2), fixture.logic.logs[0].applied_head);
+    try testing.expectEqual(@as(u64, 2), fixture.logic.logs[1].applied_head);
+    try testing.expectEqual(@as(u64, 3), fixture.logic.logs[0].status.tail);
+    try testing.expectEqual(@as(u64, 3), fixture.logic.logs[1].status.tail);
+}
+
+fn fillSlackFull(writer: *wal.WalWriteFile) !void {
+    const tiny = [_]u8{0};
+    while (true) {
+        const next = writer.head + 1;
+        writer.write(next, writer.head, @constCast(&tiny)) catch |err| switch (err) {
+            error.WalFull => return,
+            else => return err,
+        };
+    }
+}
+
+fn encodeCatchUpTestBody(op: file.LogOp, dst: []u8) ![]const u8 {
+    var w = binary.Writer.init(dst);
+    try file.encodeLogBody(&w, op, null);
+    return dst[0..w.pos];
+}
+
+test "phase 5 rejected catch-up record advances frontier without data-set state mutation" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    // Seed one live session on host 1 through the normal apply path.
+    try fixture.place(1, .{ .create = .{ .compensator = "marker", .payload = "keep" } }, 1, .committed);
+    try fixture.place(1, .nop, 2, .committed);
+    _ = try fixture.logic.onBatchEnd(1);
+    const session = fixture.sets[1].sessions.get(1) orelse return error.MissingSession;
+    const payload_len = session.data.data.len;
+
+    var body_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const body = try encodeCatchUpTestBody(.{
+        .append = .{ .session_id = 1, .payload = "must-not-apply" },
+    }, &body_buf);
+
+    const result = try fixture.logic.installCatchUpRecord(1, 3, 2, body);
+    try testing.expectEqual(file.CatchUpInstallOutcome.installed, result.outcome);
+    try testing.expectEqual(@as(u64, 3), result.position);
+
+    const log = &fixture.logic.logs[1];
+    try testing.expectEqual(@as(u64, 4), log.status.tail);
+    try testing.expectEqual(@as(u64, 3), log.applied_head);
+    try testing.expectEqual(state.OpStatus.rejected, log.statusAt(3).status);
+    try testing.expectEqual(@as(u16, 0), log.statusAt(3).hopes);
+    try testing.expectEqual(@as(u16, 0), log.statusAt(3).votes());
+    try testing.expect(log.statusAt(3).verdict_written);
+    try testing.expectEqual(@as(u128, 3), fixture.sets[1].applied[1]);
+
+    // Data-set state is untouched: no session change, no order/replay change.
+    try testing.expectEqual(@as(usize, 1), fixture.sets[1].sessions.count());
+    const after = fixture.sets[1].sessions.get(1) orelse return error.MissingSession;
+    try testing.expectEqual(payload_len, after.data.data.len);
+    try testing.expectEqual(@as(usize, 1), fixture.sets[1].order.len());
+    try testing.expectEqual(@as(usize, 0), fixture.sets[1].replay_queue.count());
+    try testing.expectEqual(@as(u128, 1), fixture.sets[1].state);
+    try testing.expectEqual(@as(u64, 0), log.counters.positions_awaiting_quorum);
+}
+
+test "phase 5 catch-up duplicate is a no-op and conflicting status fails without mutation" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try createWalFile(&fixture.ctrl, 1, 0, 0);
+    const writer = try fixture.ctrl.walOpenWrite(1, 0, 0);
+
+    var body1_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    var body2_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const body1 = try encodeCatchUpTestBody(.{
+        .create = .{ .compensator = "marker", .payload = "one" },
+    }, &body1_buf);
+    const body2 = try encodeCatchUpTestBody(.nop, &body2_buf);
+
+    const first = try fixture.logic.installCatchUpRecord(1, 1, 1, body1);
+    try testing.expectEqual(file.CatchUpInstallOutcome.installed, first.outcome);
+    const second = try fixture.logic.installCatchUpRecord(1, 2, 1, body2);
+    try testing.expectEqual(file.CatchUpInstallOutcome.installed, second.outcome);
+
+    const log = &fixture.logic.logs[1];
+    try testing.expectEqual(@as(u64, 3), log.status.tail);
+    try testing.expectEqual(@as(u64, 2), log.applied_head);
+    try testing.expectEqual(@as(u128, 1), fixture.sets[1].state);
+    try testing.expect(fixture.sets[1].sessions.get(1) != null);
+
+    flushSyncToFile(writer);
+    const before = try readConsensusEntries(testing.allocator, &fixture.ctrl, 1, 0, 0);
+    defer freeConsensusEntries(testing.allocator, before);
+    try testing.expectEqual(@as(usize, 2), before.len);
+    for (before) |e| {
+        try testing.expectEqual(wal.ConsensusKind.record, e.kind);
+        try testing.expectEqual(wal.ConsensusStatus.committed, e.status);
+    }
+
+    const dup = try fixture.logic.installCatchUpRecord(1, 1, 1, body1);
+    try testing.expectEqual(file.CatchUpInstallOutcome.duplicate, dup.outcome);
+    try testing.expectEqual(@as(u64, 1), dup.position);
+    try testing.expectEqual(@as(u64, 3), log.status.tail);
+    try testing.expectEqual(@as(u64, 2), log.applied_head);
+    try testing.expectEqual(@as(u128, 1), fixture.sets[1].state);
+
+    try testing.expectError(
+        error.ConflictingStatus,
+        fixture.logic.installCatchUpRecord(1, 1, 2, body1),
+    );
+    try testing.expectEqual(@as(u64, 3), log.status.tail);
+    try testing.expectEqual(@as(u64, 2), log.applied_head);
+    try testing.expectEqual(@as(u128, 1), fixture.sets[1].state);
+    try testing.expectEqual(state.OpStatus.committed, log.status.retainedAt(1).?.status);
+
+    flushSyncToFile(writer);
+    const after = try readConsensusEntries(testing.allocator, &fixture.ctrl, 1, 0, 0);
+    defer freeConsensusEntries(testing.allocator, after);
+    try testing.expectEqual(@as(usize, 2), after.len);
+}
+
+test "phase 5 catch-up committed records use normal apply and epoch fences" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    var create_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    var nop_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const create_body = try encodeCatchUpTestBody(.{
+        .create = .{ .compensator = "marker", .payload = "ok" },
+    }, &create_buf);
+    const nop_body = try encodeCatchUpTestBody(.nop, &nop_buf);
+
+    // A committed mutating record waits for its successor's verdict.
+    _ = try fixture.logic.installCatchUpRecord(1, 1, 1, create_body);
+    const log = &fixture.logic.logs[1];
+    try testing.expectEqual(@as(u64, 0), log.applied_head);
+    try testing.expectEqual(@as(?u64, 1), log.pending);
+    try testing.expect(fixture.sets[1].sessions.get(1) == null);
+    _ = try fixture.logic.installCatchUpRecord(1, 2, 1, nop_body);
+    try testing.expectEqual(@as(u64, 2), log.applied_head);
+    try testing.expectEqual(@as(u128, 1), fixture.sets[1].state);
+    try testing.expect(fixture.sets[1].sessions.get(1) != null);
+
+    // Raise the data set's epoch past terminal slice 2: an old-epoch record
+    // above the terminal is fenced out and applies as rejected, while a new
+    // epoch record applies normally.
+    fixture.sets[1].terminal = 2;
+    fixture.sets[1].state = state.atEpochStart(fixture.sets[1].state, 1);
+    const epoch_base = fixture.sets[1].state;
+
+    var body3_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    var body4_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const body3 = try encodeCatchUpTestBody(.{
+        .create = .{ .compensator = "marker", .payload = "fenced" },
+    }, &body3_buf);
+    const body4 = try encodeCatchUpTestBody(.nop, &body4_buf);
+    _ = try fixture.logic.installCatchUpRecord(1, 3, 1, body3);
+    _ = try fixture.logic.installCatchUpRecord(1, 4, 1, body4);
+    try testing.expectEqual(@as(u64, 4), log.applied_head);
+    try testing.expect(fixture.sets[1].sessions.get(3) == null);
+    try testing.expectEqual(epoch_base, fixture.sets[1].state);
+    try testing.expectEqual(@as(u128, 4), fixture.sets[1].applied[1]);
+
+    const new_slice = epoch_base + 5;
+    var new_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    var next_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const new_body = try encodeCatchUpTestBody(.{
+        .create = .{ .compensator = "marker", .payload = "new-epoch" },
+    }, &new_buf);
+    const next_body = try encodeCatchUpTestBody(.nop, &next_buf);
+    _ = try fixture.logic.installCatchUpRecord(1, new_slice, 1, new_body);
+    _ = try fixture.logic.installCatchUpRecord(1, new_slice + 1, 1, next_body);
+    try testing.expectEqual(@as(u64, 6), log.applied_head);
+    try testing.expectEqual(new_slice, fixture.sets[1].state);
+    try testing.expect(fixture.sets[1].sessions.get(new_slice) != null);
+    try testing.expectEqual(@as(usize, 2), fixture.sets[1].sessions.count());
+}
+
+test "phase 5 catch-up WAL refusal blocks install and retries without partial state" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try createWalFile(&fixture.ctrl, 1, 0, 0);
+    const writer = try fixture.ctrl.walOpenWrite(1, 0, 0);
+    try fillWalToFull(writer);
+    try fillSlackFull(writer);
+
+    var body_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const body = try encodeCatchUpTestBody(.{
+        .create = .{ .compensator = "marker", .payload = "retry" },
+    }, &body_buf);
+
+    const log = &fixture.logic.logs[1];
+    const head_before = writer.head;
+    const free_before = fixture.consensus.free_len;
+
+    try testing.expectError(error.WalFull, fixture.logic.installCatchUpRecord(1, 1, 1, body));
+    try testing.expectEqual(@as(u64, 1), log.status.tail);
+    try testing.expectEqual(@as(u64, 0), log.applied_head);
+    try testing.expectEqual(@as(u64, 0), log.ring.len());
+    try testing.expectEqual(free_before, fixture.consensus.free_len);
+    try testing.expectEqual(head_before, writer.head);
+    try testing.expectEqual(@as(usize, 0), fixture.sets[1].sessions.count());
+    try testing.expectEqual(@as(u128, 0), fixture.sets[1].applied[1]);
+    try testing.expect(fixture.logic.walBackpressured());
+
+    flushSyncToFile(writer);
+    const retried = try fixture.logic.installCatchUpRecord(1, 1, 1, body);
+    try testing.expectEqual(file.CatchUpInstallOutcome.installed, retried.outcome);
+    try testing.expectEqual(@as(u64, 2), log.status.tail);
+    try testing.expectEqual(@as(u64, 0), log.applied_head); // waits for successor
+    try testing.expectEqual(@as(u128, 0), fixture.sets[1].applied[1]);
+    try testing.expect(!fixture.logic.walBackpressured());
+
+    var nop_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const nop_body = try encodeCatchUpTestBody(.nop, &nop_buf);
+    _ = try fixture.logic.installCatchUpRecord(1, 2, 1, nop_body);
+    try testing.expectEqual(@as(u64, 2), log.applied_head);
+    try testing.expectEqual(@as(u128, 2), fixture.sets[1].applied[1]);
+    try testing.expect(fixture.sets[1].sessions.get(1) != null);
+
+    flushSyncToFile(writer);
+    const entries = try readConsensusEntries(testing.allocator, &fixture.ctrl, 1, 0, 0);
+    defer freeConsensusEntries(testing.allocator, entries);
+    var records: usize = 0;
+    var verdicts: usize = 0;
+    for (entries) |e| switch (e.kind) {
+        .record => {
+            records += 1;
+            try testing.expectEqual(wal.ConsensusStatus.committed, e.status);
+        },
+        .verdict => verdicts += 1,
+    };
+    try testing.expectEqual(@as(usize, 2), records);
+    try testing.expectEqual(@as(usize, 0), verdicts);
+}
+
+test "phase 5 catch-up fatal WAL refusal stops without state mutation" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try createWalFile(&fixture.ctrl, 1, 0, 0);
+    const writer = try fixture.ctrl.walOpenWrite(1, 0, 0);
+    writer.fault(.IO);
+
+    var body_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const body = try encodeCatchUpTestBody(.{
+        .create = .{ .compensator = "marker", .payload = "fatal" },
+    }, &body_buf);
+
+    const log = &fixture.logic.logs[1];
+    try testing.expectError(error.WalFaulted, fixture.logic.installCatchUpRecord(1, 1, 2, body));
+    try testing.expectEqual(@as(u64, 1), log.status.tail);
+    try testing.expectEqual(@as(u64, 0), log.applied_head);
+    try testing.expectEqual(@as(usize, 0), fixture.sets[1].sessions.count());
+    try testing.expectEqual(@as(?wal.WalError, error.WalFaulted), fixture.logic.walFatal());
+}
+
+test "phase 5 catch-up anonymous body and status validation" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    var body_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const body = try encodeCatchUpTestBody(.nop, &body_buf);
+    try testing.expectError(error.InvalidStatus, fixture.logic.installCatchUpRecord(1, 1, 0, body));
+    try testing.expectError(error.InvalidStatus, fixture.logic.installCatchUpRecord(1, 1, 3, body));
+    try testing.expectError(error.InvalidBody, fixture.logic.installCatchUpRecord(1, 1, 1, &.{}));
+    const bogus = [_]u8{ 0xff, 0xff };
+    try testing.expectError(error.InvalidBody, fixture.logic.installCatchUpRecord(1, 1, 1, &bogus));
+
+    const log = &fixture.logic.logs[1];
+    try testing.expectEqual(@as(u64, 1), log.status.tail);
+    try testing.expectEqual(@as(u64, 0), log.applied_head);
+}
+
+test "phase 5 catch-up self-authored new-epoch continuation places until finalization reset" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.initAsHost(1024, 1);
+    defer fixture.deinit();
+
+    fixture.sets[0].state = 2;
+    try fixture.place(0, .{ .isolate = .{
+        .host_id = 0,
+        .lost_host_state_id = 2,
+    } }, 1, .committed);
+    try fixture.place(0, .nop, 2, .committed);
+    try fixture.logic.applyBatch(0);
+
+    const log = &fixture.logic.logs[0];
+    try testing.expectEqual(@as(u64, 3), log.status.tail);
+    try testing.expectEqual(@as(u64, 2), log.applied_head);
+    try testing.expectEqual(@as(u32, 1), state.epochOf(fixture.sets[0].state));
+    try testing.expect(fixture.logic.chainOf(0, 0).?.finished == false);
+
+    const epoch_base = fixture.sets[0].state;
+    var nop_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const nop_body = try encodeCatchUpTestBody(.nop, &nop_buf);
+
+    // The first new-epoch slices have low bits 1 and 2 while the mirrored
+    // log positions continue at 3 and 4 until finalization resets the log.
+    const first = try fixture.logic.installCatchUpRecord(0, epoch_base + 1, 1, nop_body);
+    try testing.expectEqual(file.CatchUpInstallOutcome.installed, first.outcome);
+    try testing.expectEqual(@as(u64, 3), first.position);
+    const second = try fixture.logic.installCatchUpRecord(0, epoch_base + 2, 1, nop_body);
+    try testing.expectEqual(@as(u64, 4), second.position);
+    try testing.expectEqual(@as(u64, 5), log.status.tail);
+    try testing.expectEqual(epoch_base + 1, log.ring.retainedAt(3).?.slice);
+    try testing.expectEqual(epoch_base + 2, log.ring.retainedAt(4).?.slice);
+    try testing.expectEqual(@as(u64, 4), log.applied_head);
+
+    var finish_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const finish_body = try encodeCatchUpTestBody(.{
+        .capture_finish = .{ .lost_host_id = 0, .host_id = 0, .host_state_id = 1 },
+    }, &finish_buf);
+    const finish = try fixture.logic.installCatchUpRecord(0, epoch_base + 3, 1, finish_body);
+    try testing.expectEqual(@as(u64, 5), finish.position);
+    const tail_nop = try fixture.logic.installCatchUpRecord(0, epoch_base + 4, 1, nop_body);
+    try testing.expectEqual(@as(u64, 6), tail_nop.position);
+
+    try testing.expect(fixture.logic.chainOf(0, 0).?.finished);
+    // Finalization resets the mirrored log to position one.
+    try testing.expectEqual(@as(u64, 1), log.status.tail);
+    try testing.expectEqual(@as(u64, 1), log.status.head);
+    try testing.expectEqual(@as(u64, 1), log.ring.tail);
+    try testing.expectEqual(@as(u64, 0), log.applied_head);
+}
+
+
+// ============================================================================
+// Phase 8: isolation gates, restart continuation, and epoch-reset boundary
+// ============================================================================
+
+test "phase 8 catch-up install closes the isolation hold-off only when the gap is applied" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    try file.seedSessions(&fixture, 1, 2);
+    // A seen position 6 past the local tail blocks any cutoff.
+    fixture.logic.logs[1].noteSeen(6);
+    try testing.expect(!fixture.logic.replicaReadyForIsolation(1));
+    try testing.expectEqual(@as(?file.Isolate, null), fixture.logic.proposedIsolation(1));
+
+    var create_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const create_body = try encodeCatchUpTestBody(.{
+        .create = .{ .compensator = "marker", .payload = "gap" },
+    }, &create_buf);
+    var nop_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const nop_body = try encodeCatchUpTestBody(.nop, &nop_buf);
+
+    // Catch-up installs canonical positions 4..6; the mutating record at 4
+    // needs its successor verdict before it applies.
+    try testing.expectEqual(
+        file.CatchUpInstallOutcome.installed,
+        (try fixture.logic.installCatchUpRecord(1, 4, 1, create_body)).outcome,
+    );
+    try testing.expect(!fixture.logic.replicaReadyForIsolation(1));
+    try testing.expectEqual(@as(?file.Isolate, null), fixture.logic.proposedIsolation(1));
+    try testing.expectEqual(
+        file.CatchUpInstallOutcome.installed,
+        (try fixture.logic.installCatchUpRecord(1, 5, 1, nop_body)).outcome,
+    );
+    try testing.expectEqual(
+        file.CatchUpInstallOutcome.installed,
+        (try fixture.logic.installCatchUpRecord(1, 6, 1, nop_body)).outcome,
+    );
+    try testing.expect(fixture.logic.replicaReadyForIsolation(1));
+    const proposal = fixture.logic.proposedIsolation(1) orelse return error.MissingProposal;
+    try testing.expectEqual(@as(u128, 4), proposal.lost_host_state_id);
+
+    // A further committed-but-unapplied position above the frontier holds the
+    // cutoff again instead of proposing a stale one.
+    var create2_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const create2_body = try encodeCatchUpTestBody(.{
+        .create = .{ .compensator = "marker", .payload = "held" },
+    }, &create2_buf);
+    try testing.expectEqual(
+        file.CatchUpInstallOutcome.installed,
+        (try fixture.logic.installCatchUpRecord(1, 7, 1, create2_body)).outcome,
+    );
+    try testing.expect(!fixture.logic.replicaReadyForIsolation(1));
+    try testing.expectEqual(@as(?file.Isolate, null), fixture.logic.proposedIsolation(1));
+    try testing.expectEqual(
+        file.CatchUpInstallOutcome.installed,
+        (try fixture.logic.installCatchUpRecord(1, 8, 1, nop_body)).outcome,
+    );
+    try testing.expect(fixture.logic.replicaReadyForIsolation(1));
+    try testing.expectEqual(@as(u128, 7), fixture.logic.proposedIsolation(1).?.lost_host_state_id);
+}
+
+test "phase 8 self-authored continuation is intact until finalization resets the log generation" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.initAsHost(1024, 1);
+    defer fixture.deinit();
+
+    fixture.sets[0].state = 2;
+    try fixture.place(0, .{ .isolate = .{
+        .host_id = 0,
+        .lost_host_state_id = 2,
+    } }, 1, .committed);
+    try fixture.place(0, .nop, 2, .committed);
+    try fixture.logic.applyBatch(0);
+
+    const log = &fixture.logic.logs[0];
+    try testing.expectEqual(@as(u64, 3), log.status.tail);
+    try testing.expectEqual(@as(u64, 2), log.applied_head);
+    try testing.expectEqual(@as(u32, 1), state.epochOf(fixture.sets[0].state));
+    try testing.expect(!fixture.logic.chainOf(0, 0).?.finished);
+    const gen_before = fixture.logic.logResetGeneration(0);
+
+    const epoch_base = fixture.sets[0].state;
+    var nop_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const nop_body = try encodeCatchUpTestBody(.nop, &nop_buf);
+
+    // New-epoch slices continue on the old mirrored positions until the
+    // self-authored finish resets the log.
+    const first = try fixture.logic.installCatchUpRecord(0, epoch_base + 1, 1, nop_body);
+    try testing.expectEqual(@as(u64, 3), first.position);
+    const second = try fixture.logic.installCatchUpRecord(0, epoch_base + 2, 1, nop_body);
+    try testing.expectEqual(@as(u64, 4), second.position);
+    try testing.expectEqual(gen_before, fixture.logic.logResetGeneration(0));
+    try testing.expectEqual(@as(u64, 5), log.status.tail);
+    try testing.expectEqual(epoch_base + 1, log.ring.retainedAt(3).?.slice);
+    try testing.expectEqual(epoch_base + 2, log.ring.retainedAt(4).?.slice);
+
+    var finish_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const finish_body = try encodeCatchUpTestBody(.{
+        .capture_finish = .{ .lost_host_id = 0, .host_id = 0, .host_state_id = 1 },
+    }, &finish_buf);
+    const finish = try fixture.logic.installCatchUpRecord(0, epoch_base + 3, 1, finish_body);
+    try testing.expectEqual(@as(u64, 5), finish.position);
+    // The committed capture_finish is a mutating chain command: it applies
+    // once its successor verdict exists, still on the old mirrored position.
+    const tail_nop = try fixture.logic.installCatchUpRecord(0, epoch_base + 4, 1, nop_body);
+    try testing.expectEqual(@as(u64, 6), tail_nop.position);
+    try testing.expect(fixture.logic.chainOf(0, 0).?.finished);
+    // Finalization resets the mirrored log and bumps the reset generation.
+    try testing.expectEqual(@as(u64, 1), log.status.tail);
+    try testing.expectEqual(@as(u64, 1), log.status.head);
+    try testing.expectEqual(@as(u64, 0), log.applied_head);
+    try testing.expectEqual(gen_before +% 1, fixture.logic.logResetGeneration(0));
 }

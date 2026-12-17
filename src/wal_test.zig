@@ -429,6 +429,224 @@ test "framed lengths match the uvarint widths" {
     try testing.expectEqual(@as(usize, 16 + 3 + 16384), file.framedLen(16384));
 }
 
+test "tagged consensus entries round-trip every shape" {
+    const kinds = [_]file.ConsensusKind{ .record, .verdict };
+    const statuses = [_]file.ConsensusStatus{ .none, .committed, .rejected };
+    const body_lens = [_]usize{ 0, 1, 127, 128, 16383, 16384 };
+    const slices = [_]u128{
+        1,
+        0x0102030405060708090a0b0c0d0e0f10,
+        std.math.maxInt(u128),
+    };
+    const positions = [_]u64{
+        0,
+        1,
+        0x0102030405060708,
+        std.math.maxInt(u64),
+    };
+
+    var case_idx: usize = 0;
+    for (kinds) |kind| {
+        for (statuses) |status| {
+            for (body_lens) |body_len| {
+                const body = try testing.allocator.alloc(u8, body_len);
+                defer testing.allocator.free(body);
+                for (body, 0..) |*byte, i| byte.* = @truncate(i *% 31 +% case_idx);
+
+                const entry = file.ConsensusEntry{
+                    .kind = kind,
+                    .slice = slices[case_idx % slices.len],
+                    .position = positions[case_idx % positions.len],
+                    .status = status,
+                    .body = body,
+                };
+                const encoded = try file.encodeConsensusEntry(testing.allocator, entry);
+                defer testing.allocator.free(encoded);
+
+                try testing.expectEqual(file.consensusEntryLen(body_len), encoded.len);
+                try testing.expect(file.isTaggedConsensus(encoded));
+
+                const decoded = try file.decodeConsensusEntry(encoded);
+                try testing.expectEqual(entry.kind, decoded.kind);
+                try testing.expectEqual(entry.slice, decoded.slice);
+                try testing.expectEqual(entry.position, decoded.position);
+                try testing.expectEqual(entry.status, decoded.status);
+                try testing.expectEqualSlices(u8, body, decoded.body);
+
+                switch (try file.decodeEntry(encoded)) {
+                    .consensus => |tagged| {
+                        try testing.expectEqual(entry.kind, tagged.kind);
+                        try testing.expectEqual(entry.slice, tagged.slice);
+                        try testing.expectEqual(entry.position, tagged.position);
+                        try testing.expectEqual(entry.status, tagged.status);
+                        try testing.expectEqualSlices(u8, body, tagged.body);
+                    },
+                    .legacy => return error.TestUnexpectedResult,
+                }
+                case_idx += 1;
+            }
+        }
+    }
+
+    // Untagged frames stay legacy data-set records.
+    const legacy = "legacy data-set op";
+    switch (try file.decodeEntry(legacy)) {
+        .legacy => |op| try testing.expectEqualStrings(legacy, op),
+        .consensus => return error.TestUnexpectedResult,
+    }
+}
+
+test "malformed tagged consensus entries are refused" {
+    const body = "abc";
+    const valid = try file.encodeConsensusEntry(testing.allocator, .{
+        .kind = .record,
+        .slice = 0x1234,
+        .position = 9,
+        .status = .committed,
+        .body = body,
+    });
+    defer testing.allocator.free(valid);
+
+    var scratch: [64]u8 = undefined;
+    const restore = struct {
+        fn run(dst: []u8, src: []const u8) void {
+            @memcpy(dst[0..src.len], src);
+        }
+    };
+
+    // Bad magic is refused by the strict tagged decoder.
+    restore.run(&scratch, valid);
+    scratch[0] ^= 1;
+    try testing.expectError(error.CorruptInput, file.decodeConsensusEntry(scratch[0..valid.len]));
+    restore.run(&scratch, valid);
+    scratch[7] = '2';
+    try testing.expectError(error.CorruptInput, file.decodeConsensusEntry(scratch[0..valid.len]));
+
+    // Unknown kind (including the reserved zero).
+    for ([_]u8{ 0, 3, 255 }) |bad_kind| {
+        restore.run(&scratch, valid);
+        scratch[8] = bad_kind;
+        try testing.expectError(error.CorruptInput, file.decodeConsensusEntry(scratch[0..valid.len]));
+        try testing.expectError(error.CorruptInput, file.decodeEntry(scratch[0..valid.len]));
+    }
+
+    // Invalid status.
+    restore.run(&scratch, valid);
+    scratch[33] = 3;
+    try testing.expectError(error.CorruptInput, file.decodeConsensusEntry(scratch[0..valid.len]));
+
+    // Every strict prefix is a truncated entry.
+    for (0..valid.len) |cut| {
+        try testing.expectError(error.CorruptInput, file.decodeConsensusEntry(valid[0..cut]));
+    }
+
+    // Trailing bytes after the body are not part of the format.
+    restore.run(&scratch, valid);
+    scratch[valid.len] = 0;
+    try testing.expectError(error.CorruptInput, file.decodeConsensusEntry(scratch[0 .. valid.len + 1]));
+
+    // A body length beyond the remaining bytes is truncated/oversized.
+    restore.run(&scratch, valid);
+    scratch[34] = body.len + 1;
+    try testing.expectError(error.CorruptInput, file.decodeConsensusEntry(scratch[0..valid.len]));
+
+    // A noncanonical varint (3 encoded in two bytes) is refused.
+    restore.run(&scratch, valid);
+    scratch[34] = 0x83;
+    scratch[35] = 0x00;
+    @memcpy(scratch[36..][0..body.len], body);
+    try testing.expectError(error.CorruptInput, file.decodeConsensusEntry(scratch[0 .. 34 + 2 + body.len]));
+
+    // A body length above the WAL frame bound is oversized.
+    restore.run(&scratch, valid);
+    const huge_len = binary.putUvarint(scratch[34..], file.MAX_CONSENSUS_BODY + 1) catch unreachable;
+    try testing.expectError(error.CorruptInput, file.decodeConsensusEntry(scratch[0 .. 34 + huge_len]));
+}
+
+test "consensus append helpers keep the outer WAL key non-decreasing" {
+    var pair = try Pair.acquire(8, 1024, 0x100);
+    defer pair.release();
+    const writer = &pair.writer;
+
+    const body_a = [_]u8{ 1, 2, 3 };
+    const body_b = [_]u8{ 4, 5, 6, 7 };
+
+    const first = try file.appendConsensusRecord(testing.allocator, writer, .{
+        .kind = .record,
+        .slice = 0x102,
+        .position = 7,
+        .status = .none,
+        .body = &body_a,
+    });
+    try testing.expectEqual(@as(u128, 0x102), first);
+    try testing.expectEqual(@as(u128, 0x102), writer.head);
+
+    const second = try file.appendConsensusRecord(testing.allocator, writer, .{
+        .kind = .record,
+        .slice = 0x105,
+        .position = 8,
+        .status = .committed,
+        .body = &body_b,
+    });
+    try testing.expectEqual(@as(u128, 0x105), second);
+    try testing.expectEqual(@as(u128, 0x105), writer.head);
+
+    // A verdict for an older slice stays at the current writer head.
+    const normal_verdict = try file.appendConsensusVerdict(testing.allocator, writer, .{
+        .kind = .verdict,
+        .slice = 0x103,
+        .position = 0,
+        .status = .committed,
+    });
+    try testing.expectEqual(@as(u128, 0x105), normal_verdict);
+    try testing.expectEqual(@as(u128, 0x105), writer.head);
+
+    const late_verdict = try file.appendLateConsensusVerdict(testing.allocator, writer, .{
+        .kind = .verdict,
+        .slice = 0x101,
+        .position = 0,
+        .status = .rejected,
+    });
+    try testing.expectEqual(@as(u128, 0x105), late_verdict);
+    try testing.expectEqual(@as(u128, 0x105), writer.head);
+
+    // The late mode uses the writer head even when handed a higher slice.
+    const probe = file.ConsensusEntry{ .kind = .verdict, .slice = 0x900, .status = .committed };
+    try testing.expectEqual(@as(u128, 0x105), file.consensusAppendState(writer, probe, .late_verdict));
+    try testing.expectEqual(@as(u128, 0x900), file.consensusAppendState(writer, probe, .normal));
+
+    const third = try file.appendConsensusRecord(testing.allocator, writer, .{
+        .kind = .record,
+        .slice = 0x106,
+        .position = 9,
+        .status = .rejected,
+        .body = &body_a,
+    });
+    try testing.expectEqual(@as(u128, 0x106), third);
+    try testing.expectEqual(@as(u128, 0x106), writer.head);
+
+    const expected_states = [_]u128{ 0x102, 0x105, 0x105, 0x105, 0x106 };
+    const expected_kinds = [_]file.ConsensusKind{ .record, .record, .verdict, .verdict, .record };
+    const expected_slices = [_]u128{ 0x102, 0x105, 0x103, 0x101, 0x106 };
+    const expected_statuses = [_]file.ConsensusStatus{ .none, .committed, .committed, .rejected, .rejected };
+
+    var offset: usize = 0;
+    var index: usize = 0;
+    while (offset < writer.cursor) : (index += 1) {
+        const record = try file.decodeRecord(writer.data[offset..writer.cursor]);
+        try testing.expectEqual(expected_states[index], record.state_idx);
+        const entry = switch (try file.decodeEntry(record.op)) {
+            .consensus => |value| value,
+            .legacy => return error.TestUnexpectedResult,
+        };
+        try testing.expectEqual(expected_kinds[index], entry.kind);
+        try testing.expectEqual(expected_slices[index], entry.slice);
+        try testing.expectEqual(expected_statuses[index], entry.status);
+        offset += record.len;
+    }
+    try testing.expectEqual(expected_states.len, index);
+}
+
 test "padding a block's tail closes it on a buffer boundary" {
     const lbas = [_]u32{ 512, 1024, 4096, 16384, 65536, 1 << 20 };
 

@@ -1510,3 +1510,220 @@ test "the client and peer codecs agree on the frame cap" {
     const client_protocol = @import("client_protocol.zig");
     try std.testing.expectEqual(file.FRAME_CAP, client_protocol.FRAME_CAP);
 }
+
+/// Feeds `chunks` to a fresh stream parser with a caller-owned reassembly
+/// buffer, checking each emitted record against `want` as it completes.
+fn expectLogStreamChunks(chunks: []const []const u8, want: []const file.LogStreamRecord) !void {
+    var parser = file.LogStreamParser{};
+    var reassembly: [2 * file.LOG_STREAM_BODY_MAX + 64]u8 = undefined;
+    var have: usize = 0;
+    var records: [8]file.LogStreamRecord = undefined;
+    var seen: usize = 0;
+
+    for (chunks) |chunk| {
+        try std.testing.expect(have + chunk.len <= reassembly.len);
+        @memcpy(reassembly[have..][0..chunk.len], chunk);
+        have += chunk.len;
+
+        const parsed = try parser.parse(reassembly[0..have], &records);
+        try std.testing.expect(parsed.records <= records.len);
+        for (records[0..parsed.records]) |record| {
+            try std.testing.expect(seen < want.len);
+            try expectEqual(want[seen].slice, record.slice);
+            try expectEqual(want[seen].status, record.status);
+            try expectEqualSlices(u8, want[seen].body, record.body);
+            seen += 1;
+        }
+
+        const remaining = have - parsed.consumed;
+        std.mem.copyForwards(u8, reassembly[0..remaining], reassembly[parsed.consumed..have]);
+        have = remaining;
+    }
+
+    try expectEqual(@as(usize, 0), have);
+    try expectEqual(want.len, seen);
+}
+
+test "log_data stream records round-trip across every split boundary" {
+    var long_body: [300]u8 = undefined;
+    for (&long_body, 0..) |*byte, i| byte.* = @truncate(i *% 7 +% 1);
+
+    const want = [_]file.LogStreamRecord{
+        .{ .slice = 1, .status = .committed, .body = "" },
+        .{ .slice = 2, .status = .rejected, .body = "second" },
+        .{ .slice = 0x0102_0304_0506_0708_1112_1314_1516_1718, .status = .committed, .body = &long_body },
+    };
+
+    var stream: [1024]u8 = undefined;
+    var total: usize = 0;
+    for (want) |record| {
+        total += try file.encodeLogStreamRecord(stream[total..], record);
+    }
+
+    // A complete record decodes directly and reports its exact byte length.
+    const first = try file.decodeLogStreamRecord(stream[0..]);
+    try expectEqual(want[0].slice, first.record.slice);
+    try expectEqual(want[0].status, first.record.status);
+    try expectEqualSlices(u8, want[0].body, first.record.body);
+    try expectEqual(@as(usize, 16 + 1 + 1), first.len);
+
+    // Every possible single split point, including inside the fixed header,
+    // the length varint, and each body.
+    var split: usize = 0;
+    while (split <= total) : (split += 1) {
+        const chunks = [_][]const u8{ stream[0..split], stream[split..total] };
+        try expectLogStreamChunks(&chunks, &want);
+    }
+
+    // One byte per chunk exercises an arbitrary multi-way split.
+    var byte_chunks: [1024][]const u8 = undefined;
+    for (0..total) |i| byte_chunks[i] = stream[i .. i + 1];
+    try expectLogStreamChunks(byte_chunks[0..total], &want);
+}
+
+test "log_data stream records reject non-terminal and unknown statuses" {
+    var record: [64]u8 = undefined;
+    const len = try file.encodeLogStreamRecord(&record, .{
+        .slice = 9,
+        .status = .committed,
+        .body = "x",
+    });
+    try expect(len > 17);
+
+    record[16] = 0; // none/non-terminal is not legal in a stream record
+    try std.testing.expectError(error.InvalidStatus, file.decodeLogStreamHeader(record[0..len]));
+    try std.testing.expectError(error.InvalidStatus, file.decodeLogStreamRecord(record[0..len]));
+
+    record[16] = 3;
+    try std.testing.expectError(error.InvalidStatus, file.decodeLogStreamHeader(record[0..len]));
+
+    record[16] = 0xff;
+    try std.testing.expectError(error.InvalidStatus, file.decodeLogStreamRecord(record[0..len]));
+}
+
+test "log_data stream records reject oversized bodies and bad lengths" {
+    var body: [file.LOG_STREAM_BODY_MAX + 1]u8 = @splat(0x5a);
+    var dst: [file.LOG_STREAM_BODY_MAX + 64]u8 = undefined;
+    try std.testing.expectError(error.BodyTooLong, file.encodeLogStreamRecord(&dst, .{
+        .slice = 1,
+        .status = .committed,
+        .body = &body,
+    }));
+
+    // A canonical declared length above the body bound is rejected before the
+    // body bytes are awaited.
+    var over: [32]u8 = @splat(0);
+    _ = binary.putU128(over[0..16], 1) catch unreachable;
+    over[16] = 1;
+    const over_len = binary.putUvarint(over[17..], @intCast(file.LOG_STREAM_BODY_MAX + 1)) catch unreachable;
+    try std.testing.expectError(error.BodyTooLong, file.decodeLogStreamHeader(over[0 .. 17 + over_len]));
+
+    // A non-canonical overlong varint for zero (0x80 0x00) is malformed.
+    var noncanonical: [24]u8 = @splat(0);
+    _ = binary.putU128(noncanonical[0..16], 2) catch unreachable;
+    noncanonical[16] = 2;
+    noncanonical[17] = 0x80;
+    noncanonical[18] = 0x00;
+    try std.testing.expectError(error.NonCanonicalLength, file.decodeLogStreamHeader(noncanonical[0..19]));
+
+    // A tenth continuation byte can never terminate a u64 varint.
+    var overflow: [32]u8 = @splat(0);
+    _ = binary.putU128(overflow[0..16], 3) catch unreachable;
+    overflow[16] = 1;
+    @memset(overflow[17..27], 0x80);
+    try std.testing.expectError(error.CorruptLength, file.decodeLogStreamHeader(overflow[0..27]));
+
+    // An unfinished varint is incomplete, not corrupt, so a split parser can
+    // wait for the rest of the chunk.
+    var partial: [32]u8 = @splat(0);
+    _ = binary.putU128(partial[0..16], 4) catch unreachable;
+    partial[16] = 1;
+    partial[17] = 0x80;
+    try std.testing.expectError(error.TruncatedStream, file.decodeLogStreamHeader(partial[0..18]));
+    try std.testing.expectError(error.TruncatedStream, file.decodeLogStreamHeader(partial[0..16]));
+
+    // A complete header whose body is shorter than declared is incomplete too.
+    var short_body: [64]u8 = undefined;
+    const len = try file.encodeLogStreamRecord(&short_body, .{
+        .slice = 8,
+        .status = .committed,
+        .body = "abcd",
+    });
+    try std.testing.expectError(error.TruncatedStream, file.decodeLogStreamRecord(short_body[0 .. len - 1]));
+}
+
+test "log_data stream parser rejects out-of-order and duplicate slices" {
+    var stream: [128]u8 = undefined;
+    var total: usize = 0;
+    const first_len = try file.encodeLogStreamRecord(stream[total..], .{
+        .slice = 10,
+        .status = .committed,
+        .body = "a",
+    });
+    total += first_len;
+    total += try file.encodeLogStreamRecord(stream[total..], .{
+        .slice = 9,
+        .status = .committed,
+        .body = "b",
+    });
+
+    var parser = file.LogStreamParser{};
+    var records: [4]file.LogStreamRecord = undefined;
+    try std.testing.expectError(error.OutOfOrderSlice, parser.parse(stream[0..total], &records));
+
+    // The header check fires before the second record's body is complete.
+    var fresh = file.LogStreamParser{};
+    try std.testing.expectError(
+        error.OutOfOrderSlice,
+        fresh.parse(stream[0 .. first_len + file.LOG_STREAM_FIXED_HEADER + 1], &records),
+    );
+
+    // A repeated slice is out of order as well.
+    total = try file.encodeLogStreamRecord(stream[0..], .{
+        .slice = 11,
+        .status = .committed,
+        .body = "a",
+    });
+    total += try file.encodeLogStreamRecord(stream[total..], .{
+        .slice = 11,
+        .status = .rejected,
+        .body = "b",
+    });
+    var duplicate = file.LogStreamParser{};
+    try std.testing.expectError(error.OutOfOrderSlice, duplicate.parse(stream[0..total], &records));
+
+    // Resetting the parser starts a new request stream.
+    var restarted = file.LogStreamParser{ .last_slice = 100 };
+    restarted.reset();
+    const one = try file.encodeLogStreamRecord(stream[0..], .{
+        .slice = 1,
+        .status = .committed,
+        .body = "a",
+    });
+    const parsed = try restarted.parse(stream[0..one], &records);
+    try expectEqual(@as(usize, 1), parsed.records);
+    try expectEqual(@as(usize, one), parsed.consumed);
+}
+
+test "a stream record body may exceed one log_data chunk" {
+    try expectEqual(@as(usize, 4063), file.CHUNK_DATA_MAX);
+
+    var body: [file.LOG_STREAM_BODY_MAX]u8 = undefined;
+    @memset(&body, 0x5a);
+    var stream: [file.LOG_STREAM_BODY_MAX + 64]u8 = undefined;
+    const total = try file.encodeLogStreamRecord(&stream, .{
+        .slice = 7,
+        .status = .rejected,
+        .body = &body,
+    });
+    try expect(total > file.CHUNK_DATA_MAX);
+
+    const want = [_]file.LogStreamRecord{
+        .{ .slice = 7, .status = .rejected, .body = &body },
+    };
+    const chunks = [_][]const u8{
+        stream[0..file.CHUNK_DATA_MAX],
+        stream[file.CHUNK_DATA_MAX..total],
+    };
+    try expectLogStreamChunks(&chunks, &want);
+}
