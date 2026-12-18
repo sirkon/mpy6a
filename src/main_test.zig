@@ -285,6 +285,28 @@ test "awaitStopCause drops a foreign init-ring completion" {
     try std.testing.expect(f.ctrl.init_ring.ring.popCQE() == null);
 }
 
+test "waitForInitialized disarms the startup deadline" {
+    var f: file.StopFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    f.cfg.init_timeout = config.seconds(1);
+
+    try f.ctrl.init_ring.ring.pushMsgRingFd(
+        f.ctrl.init_ring.ring.fd,
+        messages.InitializedIdx,
+        0,
+        .{},
+    );
+
+    var reported: [max_threads]bool = @splat(false);
+    try file.waitForInitialized(&f.ctrl, 1, &reported);
+    try std.testing.expect(reported[0]);
+
+    // Past the deadline the canceled ticker must leave no completion behind.
+    file.sleepNs(1200 * std.time.ns_per_ms);
+    try std.testing.expect(f.ctrl.init_ring.ring.popCQE() == null);
+}
+
 test "u128 high-bits collision" {
     var sessions: [3]state.Session = undefined;
     var t = state.SessionsMap.init(std.testing.allocator);

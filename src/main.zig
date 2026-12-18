@@ -308,6 +308,27 @@ pub fn waitForInitialized(ctrl: *resources.Controller, total: u16, reported: *[m
             seen += 1;
         }
     }
+
+    // Every ring reported before the deadline, so disarm the ticker: leaving
+    // it armed would fire later on the idle init ring and surface to
+    // `awaitStopCause` as a foreign completion.
+    const cancel_idx = try ctrl.init_ring.slots.add(.{ .timeout = .{} });
+    defer ctrl.init_ring.slots.del(cancel_idx);
+    try ctrl.init_ring.ring.pushCancel(cancel_idx, messages.InitTimeoutIdx, .{});
+
+    var cancel_done = false;
+    var deadline_done = false;
+    while (!cancel_done or !deadline_done) {
+        const cqe = waitOne(&ctrl.init_ring.ring);
+        const task_idx = cqe.taskIdx();
+        if (task_idx == cancel_idx) {
+            cancel_done = true;
+        } else if (task_idx == messages.InitTimeoutIdx) {
+            // A canceled ticker still delivers its final completion, even when
+            // the cancel races its expiry.
+            deadline_done = true;
+        }
+    }
 }
 
 fn reportMissing(ctrl: *resources.Controller, total: u16, reported: *const [max_threads]bool) void {
