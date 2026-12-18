@@ -41,12 +41,12 @@ func listenForTest(t *testing.T, opts ListenOptions, handler Compensator, clk Cl
 		opts.Compensators = []string{"compA", "compB"}
 	}
 	m := &clientManager{}
-	l, err := m.Listen(opts, Endpoint{Host: "127.0.0.1", Port: 0})
+	l, err := m.Listen(context.Background(), opts, Endpoint{Host: "127.0.0.1", Port: 0})
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
 	}
 	t.Cleanup(func() {
-		_ = l.Close()
+		_ = l.Close(context.Background())
 	})
 	return l.(*listener)
 }
@@ -259,13 +259,13 @@ func TestListenerGreetingDeadline(t *testing.T) {
 	}
 }
 
-func TestListenerCloseContextAndJoiningWithoutWaitingCallbacks(t *testing.T) {
-	// A pre-cancelled CloseContext aborts locally without closing.
+func TestListenerCloseAndJoiningWithoutWaitingCallbacks(t *testing.T) {
+	// A pre-cancelled Close aborts locally without closing.
 	l := listenForTest(t, ListenOptions{Compensators: []string{"compA"}}, testHandler(nil), nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := l.CloseContext(ctx); !errors.Is(err, context.Canceled) {
-		t.Fatalf("pre-cancelled CloseContext = %v, want context.Canceled", err)
+	if err := l.Close(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-cancelled Close = %v, want context.Canceled", err)
 	}
 	// The listener remains usable after an aborted close.
 	ncCheck := dialListener(t, l.Addr())
@@ -306,14 +306,14 @@ func TestListenerCloseContextAndJoiningWithoutWaitingCallbacks(t *testing.T) {
 	closeCh := make(chan error, 1)
 	closeCtx, closeCancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer closeCancel()
-	go func() { closeCh <- blocking.CloseContext(closeCtx) }()
+	go func() { closeCh <- blocking.Close(closeCtx) }()
 	select {
 	case err := <-closeCh:
 		if err != nil {
-			t.Fatalf("CloseContext: %v", err)
+			t.Fatalf("Close: %v", err)
 		}
 	case <-time.After(1 * time.Second):
-		t.Fatal("CloseContext waited for user callback")
+		t.Fatal("Close waited for user callback")
 	}
 
 	if err := nc.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
@@ -343,20 +343,20 @@ func TestListenerCloseContextAndJoiningWithoutWaitingCallbacks(t *testing.T) {
 	close(release)
 	waitTestChan(t, callbackDone)
 
-	if err := blocking.Close(); err != nil {
+	if err := blocking.Close(context.Background()); err != nil {
 		t.Fatalf("second Close: %v", err)
 	}
 }
 
 func TestListenerContextCancellationStopsListener(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	l, err := (&clientManager{}).ListenContext(ctx, ListenOptions{
+	l, err := (&clientManager{}).Listen(ctx, ListenOptions{
 		Compensators: []string{"compA"},
 		Compensator:  testHandler(nil),
 		Runtime:      RuntimeConfig{Clock: newManualClock()},
 	}, Endpoint{Host: "127.0.0.1", Port: 0})
 	if err != nil {
-		t.Fatalf("ListenContext: %v", err)
+		t.Fatalf("Listen: %v", err)
 	}
 	addr := l.Addr()
 	cancel()
@@ -368,22 +368,22 @@ func TestListenerContextCancellationStopsListener(t *testing.T) {
 		}
 		_ = nc.Close()
 		if time.Now().After(deadline) {
-			_ = l.Close()
+			_ = l.Close(context.Background())
 			t.Fatal("listener still accepting after context cancellation")
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if err := l.Close(); err != nil {
+	if err := l.Close(context.Background()); err != nil {
 		t.Fatalf("Close after context cancel: %v", err)
 	}
 
 	pre, preCancel := context.WithCancel(context.Background())
 	preCancel()
-	if _, err := (&clientManager{}).ListenContext(pre, ListenOptions{
+	if _, err := (&clientManager{}).Listen(pre, ListenOptions{
 		Compensators: []string{"compA"},
 		Compensator:  testHandler(nil),
 	}, Endpoint{Host: "127.0.0.1", Port: 0}); !errors.Is(err, context.Canceled) {
-		t.Fatalf("pre-cancelled ListenContext = %v, want context.Canceled", err)
+		t.Fatalf("pre-cancelled Listen = %v, want context.Canceled", err)
 	}
 }
 
@@ -402,7 +402,7 @@ func TestListenerValidation(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := m.Listen(tc.opts, tc.ep); err == nil {
+			if _, err := m.Listen(context.Background(), tc.opts, tc.ep); err == nil {
 				t.Fatal("Listen returned nil error")
 			} else {
 				var local *LocalError

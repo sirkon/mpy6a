@@ -96,7 +96,7 @@ func validTimeoutPair(client, shard uint64) bool {
 	return shard > 2*client
 }
 
-func handshakeContext(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+func handshake(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
 	if parent == nil {
 		parent = context.Background()
 	}
@@ -139,9 +139,9 @@ func classifyConnError(ctx context.Context, op Op, err error) error {
 	return &DisconnectError{Op: op, Err: err}
 }
 
-// runWithContext runs one net.Conn operation and makes context cancellation or
+// runWith runs one net.Conn operation and makes context cancellation or
 // deadline interrupt blocking I/O by setting an immediate deadline.
-func runWithContext(ctx context.Context, nc net.Conn, fn func() error) error {
+func runWith(ctx context.Context, nc net.Conn, fn func() error) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -167,9 +167,9 @@ func runWithContext(ctx context.Context, nc net.Conn, fn func() error) error {
 	return err
 }
 
-func readFrameContext(ctx context.Context, nc net.Conn) (Frame, error) {
+func readFrame(ctx context.Context, nc net.Conn) (Frame, error) {
 	var frame Frame
-	err := runWithContext(ctx, nc, func() error {
+	err := runWith(ctx, nc, func() error {
 		f, err := ReadFrame(nc)
 		if err != nil {
 			return err
@@ -183,12 +183,12 @@ func readFrameContext(ctx context.Context, nc net.Conn) (Frame, error) {
 	return frame, nil
 }
 
-func writeFrameContext(ctx context.Context, nc net.Conn, f Frame) error {
+func writeFrame(ctx context.Context, nc net.Conn, f Frame) error {
 	frameBytes, err := EncodeFrame(f)
 	if err != nil {
 		return err
 	}
-	return runWithContext(ctx, nc, func() error {
+	return runWith(ctx, nc, func() error {
 		for len(frameBytes) > 0 {
 			n, err := nc.Write(frameBytes)
 			if err != nil {
@@ -284,7 +284,7 @@ func DialCompensator(ctx context.Context, address string, opts DialOptions) (*Co
 }
 
 func handshakeDirect(parent context.Context, nc net.Conn, opts DialOptions, ping, pulse uint64) (*Conn, error) {
-	hctx, cancel := handshakeContext(parent, opts.HandshakeTimeout)
+	hctx, cancel := handshake(parent, opts.HandshakeTimeout)
 	defer cancel()
 
 	req := Frame{Op: OpHandshake, Args: Handshake{
@@ -294,10 +294,10 @@ func handshakeDirect(parent context.Context, nc net.Conn, opts DialOptions, ping
 		ClientPingTimeoutS:   ping,
 		ClientPulseRefreshMs: pulse,
 	}}
-	if err := writeFrameContext(hctx, nc, req); err != nil {
+	if err := writeFrame(hctx, nc, req); err != nil {
 		return nil, classifyConnError(hctx, OpHandshake, err)
 	}
-	reply, err := readFrameContext(hctx, nc)
+	reply, err := readFrame(hctx, nc)
 	if err != nil {
 		return nil, classifyConnError(hctx, OpHandshake, err)
 	}
@@ -339,12 +339,12 @@ func handshakeDirect(parent context.Context, nc net.Conn, opts DialOptions, ping
 // ReadFrame reads exactly one frame from the connection. Server pings are
 // returned to the caller, not answered automatically.
 func (c *Conn) ReadFrame(ctx context.Context) (Frame, error) {
-	return readFrameContext(ctx, c.nc)
+	return readFrame(ctx, c.nc)
 }
 
 // WriteFrame writes exactly one raw frame to the connection.
 func (c *Conn) WriteFrame(ctx context.Context, f Frame) error {
-	return writeFrameContext(ctx, c.nc, f)
+	return writeFrame(ctx, c.nc, f)
 }
 
 // CloseRaw closes the TCP socket without sending close_conn, so the shard sees

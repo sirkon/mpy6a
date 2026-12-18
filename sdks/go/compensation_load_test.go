@@ -228,18 +228,18 @@ func TestCompensationMultiFrameDelivery(t *testing.T) {
 			creator := lifecycleConnectCreator(t, cfg, sup, hostIndex)
 			rawComp := compensationDialRawCompensator(t, cfg, sup, hostIndex)
 
-			session, err := creator.Create(acceptanceCompensatorName, chunks[0])
+			session, err := creator.Create(context.Background(), acceptanceCompensatorName, chunks[0])
 			if err != nil {
 				t.Fatalf("create session on %s: %v\n%s", cfg.hosts[hostIndex].name, err, sup.dumpLogs())
 			}
 			originalID := session.OriginalID()
 			for i, chunk := range chunks[1:] {
-				if err := session.Append(chunk); err != nil {
+				if err := session.Append(context.Background(), chunk); err != nil {
 					t.Fatalf("append chunk %d (%d bytes): %v\n%s", i+1, len(chunk), err, sup.dumpLogs())
 				}
 			}
 			const repeatDelayS uint32 = 1
-			if err := session.Repeat(repeatDelayS); err != nil {
+			if err := session.Repeat(context.Background(), repeatDelayS); err != nil {
 				t.Fatalf("repeat session: %v\n%s", err, sup.dumpLogs())
 			}
 
@@ -362,22 +362,22 @@ func TestCompensationOverwriteBeforeCompensation(t *testing.T) {
 	appendChunk2 := bytes.Repeat([]byte("append-two-"), 200)
 	overwriteChunk := bytes.Repeat([]byte("OVERWRITE-"), 64)
 
-	session, err := creator.Create(acceptanceCompensatorName, createChunk)
+	session, err := creator.Create(context.Background(), acceptanceCompensatorName, createChunk)
 	if err != nil {
 		t.Fatalf("create session: %v\n%s", err, sup.dumpLogs())
 	}
 	originalID := session.OriginalID()
-	if err := session.Append(appendChunk1); err != nil {
+	if err := session.Append(context.Background(), appendChunk1); err != nil {
 		t.Fatalf("append chunk 1: %v\n%s", err, sup.dumpLogs())
 	}
-	if err := session.Append(appendChunk2); err != nil {
+	if err := session.Append(context.Background(), appendChunk2); err != nil {
 		t.Fatalf("append chunk 2: %v\n%s", err, sup.dumpLogs())
 	}
-	if err := session.Overwrite(overwriteChunk); err != nil {
+	if err := session.Overwrite(context.Background(), overwriteChunk); err != nil {
 		t.Fatalf("overwrite session: %v\n%s", err, sup.dumpLogs())
 	}
 	const repeatDelayS uint32 = 1
-	if err := session.Repeat(repeatDelayS); err != nil {
+	if err := session.Repeat(context.Background(), repeatDelayS); err != nil {
 		t.Fatalf("repeat session: %v\n%s", err, sup.dumpLogs())
 	}
 
@@ -397,7 +397,7 @@ func TestCompensationOverwriteBeforeCompensation(t *testing.T) {
 			len(delivery.stored), len(acceptanceStored(overwriteChunk)),
 		)
 	}
-	if err := delivery.session.Close(); err != nil {
+	if err := delivery.session.Close(context.Background()); err != nil {
 		t.Fatalf("close delivered session: %v\n%s", err, sup.dumpLogs())
 	}
 }
@@ -449,15 +449,15 @@ func TestCompensationBrokenCompensatorMidStream(t *testing.T) {
 	}
 	stored := wiretest.EncodeStoredChunks(chunks...)
 
-	session, err := creator.Create(acceptanceCompensatorName, chunks[0])
+	session, err := creator.Create(context.Background(), acceptanceCompensatorName, chunks[0])
 	if err != nil {
 		t.Fatalf("create session: %v\n%s", err, sup.dumpLogs())
 	}
 	originalID := session.OriginalID()
-	if err := session.Append(chunks[1]); err != nil {
+	if err := session.Append(context.Background(), chunks[1]); err != nil {
 		t.Fatalf("append chunk 1: %v\n%s", err, sup.dumpLogs())
 	}
-	if err := session.Append(chunks[2]); err != nil {
+	if err := session.Append(context.Background(), chunks[2]); err != nil {
 		t.Fatalf("append chunk 2: %v\n%s", err, sup.dumpLogs())
 	}
 
@@ -487,7 +487,7 @@ func TestCompensationBrokenCompensatorMidStream(t *testing.T) {
 	}
 
 	const repeatDelayS uint32 = 1
-	if err := session.Repeat(repeatDelayS); err != nil {
+	if err := session.Repeat(context.Background(), repeatDelayS); err != nil {
 		t.Fatalf("repeat session: %v\n%s", err, sup.dumpLogs())
 	}
 
@@ -731,7 +731,7 @@ func compensationConnectDirectCompensator(
 			}
 		},
 	}
-	creator, err := NewClientManager().Connect(opts, cfg.hosts[hostIndex].endpoint, nil)
+	creator, err := NewClientManager().Connect(context.Background(), opts, cfg.hosts[hostIndex].endpoint, nil)
 	if err != nil {
 		t.Fatalf(
 			"%s: connect direct compensator to %s: %v\n%s",
@@ -739,7 +739,7 @@ func compensationConnectDirectCompensator(
 		)
 	}
 	t.Cleanup(func() {
-		_ = creator.Close()
+		_ = creator.Close(context.Background())
 	})
 	return creator
 }
@@ -792,16 +792,16 @@ func TestCompensationReportBusyPolicy(t *testing.T) {
 	creator := lifecycleConnectCreator(t, cfg, sup, 0)
 	greenChunk := bytes.Repeat([]byte("G"), 1800)
 	appendChunk := bytes.Repeat([]byte("D"), 1200)
-	session, err := creator.Create(acceptanceCompensatorName, greenChunk)
+	session, err := creator.Create(context.Background(), acceptanceCompensatorName, greenChunk)
 	if err != nil {
 		t.Fatalf("create session: %v\n%s", err, sup.dumpLogs())
 	}
 	originalID := session.OriginalID()
-	if err := session.Append(appendChunk); err != nil {
+	if err := session.Append(context.Background(), appendChunk); err != nil {
 		t.Fatalf("append chunk: %v\n%s", err, sup.dumpLogs())
 	}
 	const repeatDelayS uint32 = 1
-	if err := session.Repeat(repeatDelayS); err != nil {
+	if err := session.Repeat(context.Background(), repeatDelayS); err != nil {
 		t.Fatalf("repeat session: %v\n%s", err, sup.dumpLogs())
 	}
 
@@ -840,7 +840,7 @@ func TestCompensationReportBusyPolicy(t *testing.T) {
 		)
 	default:
 	}
-	if err := delivery.session.Close(); err != nil {
+	if err := delivery.session.Close(context.Background()); err != nil {
 		t.Fatalf("close delivered session: %v\n%s", err, sup.dumpLogs())
 	}
 }

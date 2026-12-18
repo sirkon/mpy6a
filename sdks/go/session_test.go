@@ -22,7 +22,7 @@ func TestSessionSerializationBackpressureAndErrors(t *testing.T) {
 	sess := createTestSession(t, creator, server, "comp", id)
 
 	first := make(chan error, 1)
-	go func() { first <- sess.Append([]byte("first")) }()
+	go func() { first <- sess.Append(context.Background(), []byte("first")) }()
 	frame := readNextTestFrame(t, server)
 	if frame.Op != opAppend {
 		t.Fatalf("op = %v, want append", frame.Op)
@@ -30,7 +30,7 @@ func TestSessionSerializationBackpressureAndErrors(t *testing.T) {
 
 	// A second mutation must not be written while the first is in flight.
 	second := make(chan error, 1)
-	go func() { second <- sess.Append([]byte("second")) }()
+	go func() { second <- sess.Append(context.Background(), []byte("second")) }()
 	next := readFrameAsync(server)
 	expectNoTestFrame(t, next, 80*time.Millisecond)
 
@@ -63,7 +63,7 @@ func TestSessionSerializationBackpressureAndErrors(t *testing.T) {
 	}
 
 	third := make(chan error, 1)
-	go func() { third <- sess.Append([]byte("third")) }()
+	go func() { third <- sess.Append(context.Background(), []byte("third")) }()
 	frame = readNextTestFrame(t, server)
 	if frame.Op != opAppend || string(frame.Args.(wireAppend).Payload) != "third" {
 		t.Fatalf("third frame = %+v", frame)
@@ -75,7 +75,7 @@ func TestSessionSerializationBackpressureAndErrors(t *testing.T) {
 
 	// session_too_large is terminal and non-closing, fields preserved.
 	fourth := make(chan error, 1)
-	go func() { fourth <- sess.Overwrite([]byte("too big")) }()
+	go func() { fourth <- sess.Overwrite(context.Background(), []byte("too big")) }()
 	frame = readNextTestFrame(t, server)
 	if frame.Op != opOverwrite {
 		t.Fatalf("op = %v, want overwrite", frame.Op)
@@ -101,7 +101,7 @@ func TestPulseInterleavingAndCommitMatching(t *testing.T) {
 	sess := createTestSession(t, creator, server, "comp", id)
 
 	appendRes := make(chan error, 1)
-	go func() { appendRes <- sess.Append([]byte("hold")) }()
+	go func() { appendRes <- sess.Append(context.Background(), []byte("hold")) }()
 	frame := readNextTestFrame(t, server)
 	if frame.Op != opAppend {
 		t.Fatalf("op = %v, want append", frame.Op)
@@ -139,7 +139,7 @@ func TestPulseInterleavingAndCommitMatching(t *testing.T) {
 	writeServerFrame(t, server, opCommitPulse, wireCommitSession{SessionID: id})
 
 	closeRes := make(chan error, 1)
-	go func() { closeRes <- sess.Close() }()
+	go func() { closeRes <- sess.Close(context.Background()) }()
 	frame = readNextTestFrame(t, server)
 	if frame.Op != opCloseSession {
 		t.Fatalf("op = %v, want close_session", frame.Op)
@@ -161,7 +161,7 @@ func TestPulseStopsOnRepeat(t *testing.T) {
 	sess := createTestSession(t, creator, server, "comp", id)
 
 	repeatRes := make(chan error, 1)
-	go func() { repeatRes <- sess.Repeat(7) }()
+	go func() { repeatRes <- sess.Repeat(context.Background(), 7) }()
 	frame := readNextTestFrame(t, server)
 	if frame.Op != opRepeat {
 		t.Fatalf("op = %v, want repeat", frame.Op)
@@ -187,7 +187,7 @@ func TestPulseStopsOnTerminalSessionFailure(t *testing.T) {
 	sess := createTestSession(t, creator, server, "comp", id)
 
 	appendRes := make(chan error, 1)
-	go func() { appendRes <- sess.Append([]byte("gone")) }()
+	go func() { appendRes <- sess.Append(context.Background(), []byte("gone")) }()
 	frame := readNextTestFrame(t, server)
 	if frame.Op != opAppend {
 		t.Fatalf("op = %v, want append", frame.Op)
@@ -272,20 +272,20 @@ func TestPreWriteCancellationAbortsLocally(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := creator.CreateContext(ctx, "comp", nil); !errors.Is(err, context.Canceled) {
-		t.Fatalf("CreateContext pre-cancel = %v, want context.Canceled", err)
+	if _, err := creator.Create(ctx, "comp", nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Create pre-cancel = %v, want context.Canceled", err)
 	}
-	if err := sess.AppendContext(ctx, []byte("x")); !errors.Is(err, context.Canceled) {
-		t.Fatalf("AppendContext pre-cancel = %v, want context.Canceled", err)
+	if err := sess.Append(ctx, []byte("x")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Append pre-cancel = %v, want context.Canceled", err)
 	}
-	if err := sess.OverwriteContext(ctx, []byte("x")); !errors.Is(err, context.Canceled) {
-		t.Fatalf("OverwriteContext pre-cancel = %v, want context.Canceled", err)
+	if err := sess.Overwrite(ctx, []byte("x")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Overwrite pre-cancel = %v, want context.Canceled", err)
 	}
-	if err := sess.CloseContext(ctx); !errors.Is(err, context.Canceled) {
-		t.Fatalf("CloseContext pre-cancel = %v, want context.Canceled", err)
+	if err := sess.Close(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Close pre-cancel = %v, want context.Canceled", err)
 	}
-	if err := sess.RepeatContext(ctx, 1); !errors.Is(err, context.Canceled) {
-		t.Fatalf("RepeatContext pre-cancel = %v, want context.Canceled", err)
+	if err := sess.Repeat(ctx, 1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Repeat pre-cancel = %v, want context.Canceled", err)
 	}
 
 	next := readFrameAsync(server)
@@ -299,7 +299,7 @@ func TestPostWriteCancelledMutationHoldsSerializer(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	first := make(chan error, 1)
-	go func() { first <- sess.AppendContext(ctx, []byte("first")) }()
+	go func() { first <- sess.Append(ctx, []byte("first")) }()
 	frame := readNextTestFrame(t, server)
 	if frame.Op != opAppend || string(frame.Args.(wireAppend).Payload) != "first" {
 		t.Fatalf("first append frame = %+v", frame)
@@ -308,7 +308,7 @@ func TestPostWriteCancelledMutationHoldsSerializer(t *testing.T) {
 	// Pre-write cancellation while waiting for the serializer must abort
 	// locally without writing.
 	waitCtx, waitCancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
-	err := sess.AppendContext(waitCtx, []byte("waiting"))
+	err := sess.Append(waitCtx, []byte("waiting"))
 	waitCancel()
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("serializer-wait cancellation = %v, want context.DeadlineExceeded", err)
@@ -323,7 +323,7 @@ func TestPostWriteCancelledMutationHoldsSerializer(t *testing.T) {
 
 	// Serialization stays occupied until the late commit is consumed.
 	second := make(chan error, 1)
-	go func() { second <- sess.Append([]byte("second")) }()
+	go func() { second <- sess.Append(context.Background(), []byte("second")) }()
 	next := readFrameAsync(server)
 	expectNoTestFrame(t, next, 100*time.Millisecond)
 
@@ -340,7 +340,7 @@ func TestPostWriteCancelledMutationHoldsSerializer(t *testing.T) {
 	// The connection and session remain healthy after consuming the late
 	// commit.
 	third := make(chan error, 1)
-	go func() { third <- sess.Append([]byte("third")) }()
+	go func() { third <- sess.Append(context.Background(), []byte("third")) }()
 	frame = readNextTestFrame(t, server)
 	if frame.Op != opAppend || string(frame.Args.(wireAppend).Payload) != "third" {
 		t.Fatalf("third append frame = %+v", frame)
@@ -359,7 +359,7 @@ func TestPostWriteCancelledCloseLateCommitStopsPulse(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	closeRes := make(chan error, 1)
-	go func() { closeRes <- sess.CloseContext(ctx) }()
+	go func() { closeRes <- sess.Close(ctx) }()
 	frame := readNextTestFrame(t, server)
 	if frame.Op != opCloseSession {
 		t.Fatalf("op = %v, want close_session", frame.Op)

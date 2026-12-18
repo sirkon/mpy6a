@@ -85,7 +85,7 @@ func TestConnectFailureClosesSocketOnce(t *testing.T) {
 				defer serverEnd.Close()
 				tc.server(serverEnd)
 			}()
-			creator, err := m.Connect(validConnectOptions(), validEndpoint(), nil)
+			creator, err := m.Connect(context.Background(), validConnectOptions(), validEndpoint(), nil)
 			if creator != nil {
 				t.Fatal("Connect returned a creator on failed handshake")
 			}
@@ -93,7 +93,7 @@ func TestConnectFailureClosesSocketOnce(t *testing.T) {
 				t.Fatal("Connect returned nil error")
 			}
 			waitTestChan(t, serverDone)
-			// Allow the deferred Close in ConnectContext to run.
+			// Allow the deferred Close in Connect to run.
 			deadline := time.Now().Add(2 * time.Second)
 			for counted.closes.Load() == 0 {
 				if time.Now().After(deadline) {
@@ -109,7 +109,7 @@ func TestConnectFailureClosesSocketOnce(t *testing.T) {
 	}
 }
 
-func TestCreatorCloseContextCancellationDuringClose(t *testing.T) {
+func TestCreatorCloseCancellationDuringClose(t *testing.T) {
 	clientEnd, serverEnd := net.Pipe()
 	m := &clientManager{dial: func(context.Context, string, string) (net.Conn, error) {
 		return clientEnd, nil
@@ -135,32 +135,32 @@ func TestCreatorCloseContextCancellationDuringClose(t *testing.T) {
 		<-release
 	}()
 	opts := pulseTestOptions(newManualClock())
-	creator, err := m.Connect(opts, validEndpoint(), nil)
+	creator, err := m.Connect(context.Background(), opts, validEndpoint(), nil)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
-	if err := creator.CloseContext(ctx); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("CloseContext = %v, want context.DeadlineExceeded", err)
+	if err := creator.Close(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Close = %v, want context.DeadlineExceeded", err)
 	}
 	// Shutdown continues in the background and settles on the closed sentinel.
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		if err := creator.Err(); err != nil {
 			if !errors.Is(err, errClosed) {
-				t.Fatalf("Err after cancelled CloseContext = %v, want closed sentinel", err)
+				t.Fatalf("Err after cancelled Close = %v, want closed sentinel", err)
 			}
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("connection did not close after cancelled CloseContext")
+			t.Fatalf("connection did not close after cancelled Close")
 		}
 		time.Sleep(time.Millisecond)
 	}
 	close(release)
 	waitTestChan(t, serverDone)
-	if err := creator.Close(); err != nil {
+	if err := creator.Close(context.Background()); err != nil {
 		t.Fatalf("subsequent Close: %v", err)
 	}
 }
@@ -171,7 +171,7 @@ func TestUnknownProtocolCodeOnSessionOperation(t *testing.T) {
 	sess := createTestSession(t, creator, server, "comp", id)
 
 	res := make(chan error, 1)
-	go func() { res <- sess.Append([]byte("payload")) }()
+	go func() { res <- sess.Append(context.Background(), []byte("payload")) }()
 	frame := readNextTestFrame(t, server)
 	if frame.Op != opAppend {
 		t.Fatalf("op = %v, want append", frame.Op)
@@ -209,7 +209,7 @@ func TestPostWriteCancelledRepeatLateCommitStopsPulse(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	res := make(chan error, 1)
-	go func() { res <- sess.RepeatContext(ctx, 9) }()
+	go func() { res <- sess.Repeat(ctx, 9) }()
 	frame := readNextTestFrame(t, server)
 	if frame.Op != opRepeat || frame.Args.(wireRepeat).TimeoutSecs != 9 {
 		t.Fatalf("repeat frame = %+v", frame)
@@ -240,7 +240,7 @@ func TestCancelledMutationConnectionFailureReleasesSerializer(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	res := make(chan error, 1)
-	go func() { res <- sess.AppendContext(ctx, []byte("pending")) }()
+	go func() { res <- sess.Append(ctx, []byte("pending")) }()
 	if frame := readNextTestFrame(t, server); frame.Op != opAppend {
 		t.Fatalf("op = %v, want append", frame.Op)
 	}
@@ -260,10 +260,10 @@ func TestCancelledMutationConnectionFailureReleasesSerializer(t *testing.T) {
 	}
 	// The drain task releases the serializer and the next operation returns the
 	// terminal connection error instead of hanging.
-	if err := sess.Append([]byte("after")); err != term {
+	if err := sess.Append(context.Background(), []byte("after")); err != term {
 		t.Fatalf("append after connection failure = %v, want %v", err, term)
 	}
-	if err := creator.Close(); err != nil {
+	if err := creator.Close(context.Background()); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 }
@@ -273,7 +273,7 @@ func TestCancelledCreateConnectionFailureCleanupJoined(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	resCh := make(chan sessionResult, 1)
 	go func() {
-		s, err := creator.CreateContext(ctx, "comp", []byte("orphan"))
+		s, err := creator.Create(ctx, "comp", []byte("orphan"))
 		resCh <- sessionResult{session: s, err: err}
 	}()
 	if frame := readNextTestFrame(t, server); frame.Op != opCreate {
@@ -293,7 +293,7 @@ func TestCancelledCreateConnectionFailureCleanupJoined(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	if err := creator.Close(); err != nil {
+	if err := creator.Close(context.Background()); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 }
@@ -303,9 +303,9 @@ func TestListenerCloseFromDeliveryCallbackReentrant(t *testing.T) {
 	closeErrCh := make(chan error, 1)
 	afterErrCh := make(chan error, 1)
 	handler := func(_ string, _ uint64, _ []byte, sess Session) error {
-		err := l.Close()
+		err := l.Close(context.Background())
 		closeErrCh <- err
-		afterErrCh <- sess.Append([]byte("after-close"))
+		afterErrCh <- sess.Append(context.Background(), []byte("after-close"))
 		return nil
 	}
 	l.opts.Compensator = handler
@@ -343,7 +343,7 @@ func TestCreatorOnErrorReentrantClose(t *testing.T) {
 	opts.OnError = func(err error) {
 		once.Do(func() {
 			onErrorCh <- err
-			_ = creator.Close()
+			_ = creator.Close(context.Background())
 		})
 	}
 	var server net.Conn
@@ -379,7 +379,7 @@ func TestListenerOnErrorReentrantClose(t *testing.T) {
 	l := listenForTest(t, opts, opts.Compensator, nil)
 	l.opts.OnError = func(err error) {
 		panicCh <- err
-		_ = l.Close()
+		_ = l.Close(context.Background())
 	}
 	nc := dialListener(t, l.Addr())
 	res := sendReverseGreeting(t, nc, validReverseRequest("compA"))
@@ -393,7 +393,7 @@ func TestListenerOnErrorReentrantClose(t *testing.T) {
 	if !strings.Contains(got.Error(), "listener callback boom") {
 		t.Fatalf("OnError panic report = %v", got)
 	}
-	if err := l.Close(); err != nil {
+	if err := l.Close(context.Background()); err != nil {
 		t.Fatalf("Close after OnError reentrant close: %v", err)
 	}
 }
@@ -506,12 +506,12 @@ func TestStressConcurrentSessionsCallbacksBusyAndClose(t *testing.T) {
 		if comp != "compA" {
 			record(fmt.Errorf("callback compensator = %q", comp))
 		}
-		if err := sess.Append([]byte("cb-" + string(stored))); err != nil {
+		if err := sess.Append(context.Background(), []byte("cb-"+string(stored))); err != nil {
 			record(err)
 			return nil
 		}
 		if len(stored)%3 == 0 {
-			if err := sess.Repeat(2); err != nil {
+			if err := sess.Repeat(context.Background(), 2); err != nil {
 				record(err)
 			}
 		}
@@ -545,16 +545,16 @@ func TestStressConcurrentSessionsCallbacksBusyAndClose(t *testing.T) {
 		sessionWG.Add(1)
 		go func(i int) {
 			defer sessionWG.Done()
-			sess, err := creator.Create("compA", []byte(fmt.Sprintf("init-%d", i)))
+			sess, err := creator.Create(context.Background(), "compA", []byte(fmt.Sprintf("init-%d", i)))
 			if err != nil {
 				record(err)
 				return
 			}
 			for j := 0; j < opsPerSession; j++ {
 				if j%2 == 0 {
-					err = sess.Append([]byte(fmt.Sprintf("s%d-%d", i, j)))
+					err = sess.Append(context.Background(), []byte(fmt.Sprintf("s%d-%d", i, j)))
 				} else {
-					err = sess.Overwrite([]byte(fmt.Sprintf("o%d-%d", i, j)))
+					err = sess.Overwrite(context.Background(), []byte(fmt.Sprintf("o%d-%d", i, j)))
 				}
 				if err != nil {
 					record(err)
@@ -563,9 +563,9 @@ func TestStressConcurrentSessionsCallbacksBusyAndClose(t *testing.T) {
 			}
 			switch i % 4 {
 			case 0:
-				record(sess.Close())
+				record(sess.Close(context.Background()))
 			case 1:
-				record(sess.Repeat(3))
+				record(sess.Repeat(context.Background(), 3))
 			}
 		}(i)
 	}
@@ -613,7 +613,7 @@ func TestStressConcurrentSessionsCallbacksBusyAndClose(t *testing.T) {
 		t.Fatalf("stress operations failed: %v", errs)
 	}
 
-	if err := creator.Close(); err != nil {
+	if err := creator.Close(context.Background()); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 	select {
@@ -638,7 +638,7 @@ func TestStressConnectionFailureConcurrentOperations(t *testing.T) {
 	errs := make(chan error, appenders+creators)
 	for i := 0; i < appenders; i++ {
 		go func(i int) {
-			errs <- sess.Append([]byte(fmt.Sprintf("a%d", i)))
+			errs <- sess.Append(context.Background(), []byte(fmt.Sprintf("a%d", i)))
 		}(i)
 	}
 	// Wait for one append frame so at least one operation is in flight before
@@ -648,7 +648,7 @@ func TestStressConnectionFailureConcurrentOperations(t *testing.T) {
 	}
 	for i := 0; i < creators; i++ {
 		go func(i int) {
-			_, err := creator.Create("comp", []byte(fmt.Sprintf("c%d", i)))
+			_, err := creator.Create(context.Background(), "comp", []byte(fmt.Sprintf("c%d", i)))
 			errs <- err
 		}(i)
 	}
@@ -666,10 +666,10 @@ func TestStressConnectionFailureConcurrentOperations(t *testing.T) {
 			t.Fatalf("operation %d error = %v, want terminal %v", i, err, term)
 		}
 	}
-	if _, err := creator.Create("comp", nil); err != term {
+	if _, err := creator.Create(context.Background(), "comp", nil); err != term {
 		t.Fatalf("Create after failure = %v, want %v", err, term)
 	}
-	if err := creator.Close(); err != nil {
+	if err := creator.Close(context.Background()); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 }
@@ -742,7 +742,7 @@ func TestStressListenerBusyAndCloseConcurrent(t *testing.T) {
 	}
 	time.Sleep(20 * time.Millisecond)
 	closeDone := make(chan error, 1)
-	go func() { closeDone <- l.Close() }()
+	go func() { closeDone <- l.Close(context.Background()) }()
 	if err := waitTestChan(t, closeDone); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -809,16 +809,16 @@ func TestRepeatedConnectCloseNoLeaks(t *testing.T) {
 				}
 			}
 		}()
-		creator, err := m.Connect(opts, validEndpoint(), nil)
+		creator, err := m.Connect(context.Background(), opts, validEndpoint(), nil)
 		if err != nil {
 			_ = serverEnd.Close()
 			t.Fatalf("cycle %d Connect: %v", cycle, err)
 		}
-		if _, err := creator.Create("comp", []byte("x")); err != nil {
+		if _, err := creator.Create(context.Background(), "comp", []byte("x")); err != nil {
 			_ = serverEnd.Close()
 			t.Fatalf("cycle %d Create: %v", cycle, err)
 		}
-		if err := creator.Close(); err != nil {
+		if err := creator.Close(context.Background()); err != nil {
 			_ = serverEnd.Close()
 			t.Fatalf("cycle %d Close: %v", cycle, err)
 		}
@@ -846,14 +846,14 @@ func TestRepeatedListenerCloseNoLeaks(t *testing.T) {
 			Compensator:  handler,
 			Runtime:      RuntimeConfig{Clock: clk},
 		}
-		l, err := (&clientManager{}).Listen(opts, Endpoint{Host: "127.0.0.1", Port: 0})
+		l, err := (&clientManager{}).Listen(context.Background(), opts, Endpoint{Host: "127.0.0.1", Port: 0})
 		if err != nil {
 			t.Fatalf("cycle %d Listen: %v", cycle, err)
 		}
 		nc := dialListener(t, l.Addr())
 		res := sendReverseGreeting(t, nc, validReverseRequest("compA"))
 		if res.Err != nil {
-			_ = l.Close()
+			_ = l.Close(context.Background())
 			t.Fatalf("cycle %d reverse handshake: %+v", cycle, res.Err)
 		}
 		id, orig := testSessionID(1900+cycle), testSessionID(2900+cycle)
@@ -863,7 +863,7 @@ func TestRepeatedListenerCloseNoLeaks(t *testing.T) {
 
 		// A pending greeting connection exercises the handshake watcher timer.
 		pending := dialListener(t, l.Addr())
-		if err := l.Close(); err != nil {
+		if err := l.Close(context.Background()); err != nil {
 			_ = pending.Close()
 			t.Fatalf("cycle %d Close: %v", cycle, err)
 		}
@@ -909,7 +909,7 @@ func TestConnectDialDeadlineStopsTimerAndTimesOut(t *testing.T) {
 	}
 	resCh := make(chan result, 1)
 	go func() {
-		creator, err := m.Connect(opts, validEndpoint(), nil)
+		creator, err := m.Connect(context.Background(), opts, validEndpoint(), nil)
 		resCh <- result{creator: creator, err: err}
 	}()
 	waitTestChan(t, dialStarted)

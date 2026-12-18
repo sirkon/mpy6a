@@ -47,43 +47,34 @@ type BusyReporter interface {
 
 // ClientManager creates direct connections and reverse listeners.
 type ClientManager interface {
-	Connect(opts ConnectOptions, ep Endpoint, omitIndices []uint32) (SessionCreator, error)
-	ConnectContext(ctx context.Context, opts ConnectOptions, ep Endpoint, omitIndices []uint32) (SessionCreator, error)
-	Listen(opts ListenOptions, ep Endpoint) (Listener, error)
-	ListenContext(ctx context.Context, opts ListenOptions, ep Endpoint) (Listener, error)
+	Connect(ctx context.Context, opts ConnectOptions, ep Endpoint, omitIndices []uint32) (SessionCreator, error)
+	Listen(ctx context.Context, opts ListenOptions, ep Endpoint) (Listener, error)
 }
 
 // Listener serves reverse compensation connections.
 type Listener interface {
 	BusyReporter
 	Addr() Endpoint
-	Close() error
-	CloseContext(ctx context.Context) error
+	Close(ctx context.Context) error
 }
 
 // SessionCreator creates sessions on its assigned shard index.
 type SessionCreator interface {
 	BusyReporter
 	Index() uint32
-	Create(compensator string, payload []byte) (Session, error)
-	CreateContext(ctx context.Context, compensator string, payload []byte) (Session, error)
+	Create(ctx context.Context, compensator string, payload []byte) (Session, error)
 	Err() error
-	Close() error
-	CloseContext(ctx context.Context) error
+	Close(ctx context.Context) error
 }
 
 // Session drives one active session.
 type Session interface {
 	OriginalID() U128
 	Repeats() uint64
-	Append(payload []byte) error
-	AppendContext(ctx context.Context, payload []byte) error
-	Overwrite(payload []byte) error
-	OverwriteContext(ctx context.Context, payload []byte) error
-	Close() error
-	CloseContext(ctx context.Context) error
-	Repeat(delayS uint32) error
-	RepeatContext(ctx context.Context, delayS uint32) error
+	Append(ctx context.Context, payload []byte) error
+	Overwrite(ctx context.Context, payload []byte) error
+	Close(ctx context.Context) error
+	Repeat(ctx context.Context, delayS uint32) error
 }
 
 // Compensator handles a compensation delivery.

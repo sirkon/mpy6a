@@ -25,7 +25,7 @@ func newTestConnection(t *testing.T, clk Clock, pingTimeout time.Duration) (*con
 	c.start(pingTimeout)
 	t.Cleanup(func() {
 		_ = serverEnd.Close()
-		c.abandon()
+		c.abandon(context.Background())
 	})
 	return c, serverEnd
 }
@@ -116,7 +116,7 @@ func TestConnectionWriteFairnessControlPriority(t *testing.T) {
 	c.start(time.Hour)
 	t.Cleanup(func() {
 		_ = serverEnd.Close()
-		c.abandon()
+		c.abandon(context.Background())
 	})
 
 	c.sendAsync(opPulse, wirePulse{SessionID: testSessionID(1)})
@@ -276,7 +276,7 @@ func TestConnectionCloseReturnsClosedSentinel(t *testing.T) {
 		}
 		serverDone <- nil
 	}()
-	c.abandon()
+	c.abandon(context.Background())
 	if err := waitTestChan(t, serverDone); err != nil {
 		t.Fatalf("server: %v", err)
 	}
@@ -311,7 +311,7 @@ func TestSessionCreatorErrFansOutConnectionLoss(t *testing.T) {
 	}()
 	opts := validConnectOptions()
 	opts.Runtime.Clock = clk
-	creator, err := m.Connect(opts, validEndpoint(), nil)
+	creator, err := m.Connect(context.Background(), opts, validEndpoint(), nil)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}

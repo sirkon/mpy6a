@@ -64,11 +64,7 @@ func validateListenOptions(opts ListenOptions) error {
 	return nil
 }
 
-func (m *clientManager) Listen(opts ListenOptions, ep Endpoint) (Listener, error) {
-	return m.ListenContext(context.Background(), opts, ep)
-}
-
-func (m *clientManager) ListenContext(ctx context.Context, opts ListenOptions, ep Endpoint) (Listener, error) {
+func (m *clientManager) Listen(ctx context.Context, opts ListenOptions, ep Endpoint) (Listener, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -207,7 +203,7 @@ func (l *listener) acceptLoop() {
 }
 
 // contextWatcher ties the listener lifetime to the context passed to
-// ListenContext: cancelling that context initiates the same shutdown as
+// Listen: cancelling that context initiates the same shutdown as
 // Listener.Close.
 func (l *listener) contextWatcher(parent context.Context) {
 	defer l.wg.Done()
@@ -394,11 +390,7 @@ func (l *listener) startShutdown() {
 	})
 }
 
-func (l *listener) Close() error {
-	return l.CloseContext(context.Background())
-}
-
-func (l *listener) CloseContext(ctx context.Context) error {
+func (l *listener) Close(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}

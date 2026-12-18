@@ -448,24 +448,24 @@ func acceptanceStartListener(t *testing.T, deliveries chan<- acceptanceDelivery,
 			}
 		},
 	}
-	listener, err := NewClientManager().Listen(opts, Endpoint{Host: "127.0.0.1", Port: 0})
+	listener, err := NewClientManager().Listen(context.Background(), opts, Endpoint{Host: "127.0.0.1", Port: 0})
 	if err != nil {
 		t.Fatalf("acceptance: start listener: %v", err)
 	}
 	t.Cleanup(func() {
-		_ = listener.Close()
+		_ = listener.Close(context.Background())
 	})
 	return listener
 }
 
 func acceptanceConnectCreator(t *testing.T, shard *acceptanceShard) SessionCreator {
 	t.Helper()
-	creator, err := NewClientManager().Connect(ConnectOptions{Runtime: acceptanceRuntime}, shard.endpoint, nil)
+	creator, err := NewClientManager().Connect(context.Background(), ConnectOptions{Runtime: acceptanceRuntime}, shard.endpoint, nil)
 	if err != nil {
 		t.Fatalf("acceptance: connect creator to %+v: %v\nshard output:\n%s", shard.endpoint, err, shard.Output())
 	}
 	t.Cleanup(func() {
-		_ = creator.Close()
+		_ = creator.Close(context.Background())
 	})
 	return creator
 }
@@ -564,21 +564,21 @@ func acceptanceVerifyDelivery(
 
 func acceptanceMustCloseSession(t *testing.T, shard *acceptanceShard, session Session) {
 	t.Helper()
-	if err := session.Close(); err != nil {
+	if err := session.Close(context.Background()); err != nil {
 		t.Fatalf("close delivered session: %v\nshard output:\n%s", err, shard.Output())
 	}
 }
 
 func acceptanceMustAppend(t *testing.T, shard *acceptanceShard, session Session, payload []byte) {
 	t.Helper()
-	if err := session.Append(payload); err != nil {
+	if err := session.Append(context.Background(), payload); err != nil {
 		t.Fatalf("append payload (%d bytes): %v\nshard output:\n%s", len(payload), err, shard.Output())
 	}
 }
 
 func acceptanceMustOverwrite(t *testing.T, shard *acceptanceShard, session Session, payload []byte) {
 	t.Helper()
-	if err := session.Overwrite(payload); err != nil {
+	if err := session.Overwrite(context.Background(), payload); err != nil {
 		t.Fatalf("overwrite payload (%d bytes): %v\nshard output:\n%s", len(payload), err, shard.Output())
 	}
 }

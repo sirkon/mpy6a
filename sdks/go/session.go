@@ -362,41 +362,25 @@ func (s *session) mutate(ctx context.Context, op wireOp, args wireArgs, validate
 	return s.applyMutationCommit(op, frame)
 }
 
-func (s *session) Append(payload []byte) error {
-	return s.AppendContext(context.Background(), payload)
-}
-
-func (s *session) AppendContext(ctx context.Context, payload []byte) error {
+func (s *session) Append(ctx context.Context, payload []byte) error {
 	return s.mutate(ctx, opAppend, wireAppend{SessionID: s.id, Payload: payload}, func() error {
 		return validateAppendArgs(s.id, payload)
 	})
 }
 
-func (s *session) Overwrite(payload []byte) error {
-	return s.OverwriteContext(context.Background(), payload)
-}
-
-func (s *session) OverwriteContext(ctx context.Context, payload []byte) error {
+func (s *session) Overwrite(ctx context.Context, payload []byte) error {
 	return s.mutate(ctx, opOverwrite, wireOverwrite{SessionID: s.id, Payload: payload}, func() error {
 		return validateOverwriteArgs(s.id, payload)
 	})
 }
 
-func (s *session) Close() error {
-	return s.CloseContext(context.Background())
-}
-
-func (s *session) CloseContext(ctx context.Context) error {
+func (s *session) Close(ctx context.Context) error {
 	return s.mutate(ctx, opCloseSession, wireCloseSession{SessionID: s.id}, func() error {
 		return nil
 	})
 }
 
-func (s *session) Repeat(delayS uint32) error {
-	return s.RepeatContext(context.Background(), delayS)
-}
-
-func (s *session) RepeatContext(ctx context.Context, delayS uint32) error {
+func (s *session) Repeat(ctx context.Context, delayS uint32) error {
 	return s.mutate(ctx, opRepeat, wireRepeat{SessionID: s.id, TimeoutSecs: uint64(delayS)}, func() error {
 		if delayS == 0 {
 			return localError("repeat timeout must be greater than zero")

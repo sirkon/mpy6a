@@ -23,14 +23,6 @@ type clientManager struct {
 	dial dialFunc
 }
 
-func (m *clientManager) dialContext(ctx context.Context, network, address string) (net.Conn, error) {
-	if m.dial != nil {
-		return m.dial(ctx, network, address)
-	}
-	var d net.Dialer
-	return d.DialContext(ctx, network, address)
-}
-
 func validateEndpoint(ep Endpoint) error {
 	if strings.TrimSpace(ep.Host) == "" {
 		return localError("endpoint host is empty")
@@ -195,11 +187,7 @@ func (w *handshakeWatch) classify(parent context.Context, err error) error {
 	return &TransportError{Err: err}
 }
 
-func (m *clientManager) Connect(opts ConnectOptions, ep Endpoint, omitIndices []uint32) (SessionCreator, error) {
-	return m.ConnectContext(context.Background(), opts, ep, omitIndices)
-}
-
-func (m *clientManager) ConnectContext(ctx context.Context, opts ConnectOptions, ep Endpoint, omitIndices []uint32) (SessionCreator, error) {
+func (m *clientManager) Connect(ctx context.Context, opts ConnectOptions, ep Endpoint, omitIndices []uint32) (SessionCreator, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -242,7 +230,13 @@ func (m *clientManager) ConnectContext(ctx context.Context, opts ConnectOptions,
 	}()
 
 	address := net.JoinHostPort(ep.Host, strconv.Itoa(int(ep.Port)))
-	nc, err := m.dialContext(watch.ctx, "tcp", address)
+	var nc net.Conn
+	if m.dial != nil {
+		nc, err = m.dial(watch.ctx, "tcp", address)
+	} else {
+		var d net.Dialer
+		nc, err = d.DialContext(watch.ctx, "tcp", address)
+	}
 	if err != nil {
 		if nc != nil {
 			_ = nc.Close()

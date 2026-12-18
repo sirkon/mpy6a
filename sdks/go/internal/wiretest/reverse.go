@@ -56,7 +56,7 @@ func validateReverseOptions(o ReverseOptions) (ping, pulse uint64, err error) {
 }
 
 func writeReverseRefusal(ctx context.Context, nc net.Conn, code ErrorCode) error {
-	return writeFrameContext(ctx, nc, Frame{
+	return writeFrame(ctx, nc, Frame{
 		Op: OpHandshakeReverseResult,
 		Args: HandshakeReverseResult{
 			Err: &CommitError{Code: code, Description: code.Name()},
@@ -74,10 +74,10 @@ func ReverseHandshake(parent context.Context, nc net.Conn, opts ReverseOptions) 
 	if err != nil {
 		return nil, err
 	}
-	hctx, cancel := handshakeContext(parent, opts.HandshakeTimeout)
+	hctx, cancel := handshake(parent, opts.HandshakeTimeout)
 	defer cancel()
 
-	frame, err := readFrameContext(hctx, nc)
+	frame, err := readFrame(hctx, nc)
 	if err != nil {
 		if isCodecError(err) && hctx.Err() == nil {
 			_ = writeReverseRefusal(hctx, nc, CodeProtocolError)
@@ -125,7 +125,7 @@ func ReverseHandshake(parent context.Context, nc net.Conn, opts ReverseOptions) 
 		ClientPingTimeoutS:   ping,
 		ClientPulseRefreshMs: pulse,
 	}}
-	if err := writeFrameContext(hctx, nc, reply); err != nil {
+	if err := writeFrame(hctx, nc, reply); err != nil {
 		return nil, classifyConnError(hctx, OpHandshakeReverse, err)
 	}
 
@@ -143,7 +143,7 @@ func ReverseHandshake(parent context.Context, nc net.Conn, opts ReverseOptions) 
 	return conn, nil
 }
 
-func acceptWithContext(ctx context.Context, ln net.Listener) (net.Conn, error) {
+func acceptWith(ctx context.Context, ln net.Listener) (net.Conn, error) {
 	type result struct {
 		nc  net.Conn
 		err error
@@ -185,7 +185,7 @@ func AcceptReverse(ctx context.Context, ln net.Listener, opts ReverseOptions) (*
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	nc, err := acceptWithContext(ctx, ln)
+	nc, err := acceptWith(ctx, ln)
 	if err != nil {
 		return nil, err
 	}

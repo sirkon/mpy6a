@@ -175,11 +175,11 @@ func lifecycleSyncReplicasBeforeKill(
 	for i := range sup.hosts {
 		baselines[i] = sup.hosts[i].logs.mark()
 	}
-	syncSession, err := creator.Create(acceptanceCompensatorName, []byte("lifecycle-sync-before-kill"))
+	syncSession, err := creator.Create(context.Background(), acceptanceCompensatorName, []byte("lifecycle-sync-before-kill"))
 	if err != nil {
 		t.Fatalf("create sync session before kill: %v\n%s", err, sup.dumpLogs())
 	}
-	if err := syncSession.Close(); err != nil {
+	if err := syncSession.Close(context.Background()); err != nil {
 		t.Fatalf("close sync session before kill: %v\n%s", err, sup.dumpLogs())
 	}
 	wantHost := strconv.Itoa(lostHost)
@@ -327,7 +327,7 @@ func lifecycleConnectCreator(
 ) SessionCreator {
 	t.Helper()
 	endpoint := cfg.hosts[hostIndex].endpoint
-	creator, err := NewClientManager().Connect(ConnectOptions{Runtime: cfg.runtimeConfig()}, endpoint, nil)
+	creator, err := NewClientManager().Connect(context.Background(), ConnectOptions{Runtime: cfg.runtimeConfig()}, endpoint, nil)
 	if err != nil {
 		t.Fatalf(
 			"connect creator to %s (%s:%d): %v\n%s",
@@ -335,7 +335,7 @@ func lifecycleConnectCreator(
 		)
 	}
 	t.Cleanup(func() {
-		_ = creator.Close()
+		_ = creator.Close(context.Background())
 	})
 	return creator
 }
@@ -402,7 +402,7 @@ func TestSessionLifecycleRepeatRepeatClose(t *testing.T) {
 	createChunk := []byte("repeat-repeat-close-create-chunk")
 	appendChunk := []byte("repeat-repeat-close-append-chunk")
 
-	session, err := creator.Create(acceptanceCompensatorName, createChunk)
+	session, err := creator.Create(context.Background(), acceptanceCompensatorName, createChunk)
 	if err != nil {
 		t.Fatalf("create session: %v\n%s", err, sup.dumpLogs())
 	}
@@ -410,12 +410,12 @@ func TestSessionLifecycleRepeatRepeatClose(t *testing.T) {
 	if got := session.Repeats(); got != 0 {
 		t.Fatalf("created session Repeats = %d, want 0", got)
 	}
-	if err := session.Append(appendChunk); err != nil {
+	if err := session.Append(context.Background(), appendChunk); err != nil {
 		t.Fatalf("append chunk: %v\n%s", err, sup.dumpLogs())
 	}
 
 	const repeatDelayS uint32 = 1
-	if err := session.Repeat(repeatDelayS); err != nil {
+	if err := session.Repeat(context.Background(), repeatDelayS); err != nil {
 		t.Fatalf("repeat session: %v\n%s", err, sup.dumpLogs())
 	}
 
@@ -436,7 +436,7 @@ func TestSessionLifecycleRepeatRepeatClose(t *testing.T) {
 
 	// A completed delivery is active again. A client Repeat queues it with
 	// attempted=false, so retry_count and the delivered Repeats must not grow.
-	if err := first.session.Repeat(repeatDelayS); err != nil {
+	if err := first.session.Repeat(context.Background(), repeatDelayS); err != nil {
 		t.Fatalf("repeat delivered session: %v\n%s", err, sup.dumpLogs())
 	}
 
@@ -457,7 +457,7 @@ func TestSessionLifecycleRepeatRepeatClose(t *testing.T) {
 		)
 	}
 
-	if err := second.session.Close(); err != nil {
+	if err := second.session.Close(context.Background()); err != nil {
 		t.Fatalf("close second delivered session: %v\n%s", err, sup.dumpLogs())
 	}
 
@@ -473,14 +473,14 @@ func TestSessionLifecycleSuccessfulClose(t *testing.T) {
 	cfg, sup := lifecycleStartCluster(t, listener)
 	creator := lifecycleConnectCreator(t, cfg, sup, 0)
 
-	session, err := creator.Create(acceptanceCompensatorName, []byte("successful-close-create"))
+	session, err := creator.Create(context.Background(), acceptanceCompensatorName, []byte("successful-close-create"))
 	if err != nil {
 		t.Fatalf("create session: %v\n%s", err, sup.dumpLogs())
 	}
-	if err := session.Append([]byte("successful-close-append")); err != nil {
+	if err := session.Append(context.Background(), []byte("successful-close-append")); err != nil {
 		t.Fatalf("append chunk: %v\n%s", err, sup.dumpLogs())
 	}
-	if err := session.Close(); err != nil {
+	if err := session.Close(context.Background()); err != nil {
 		t.Fatalf("close session: %v\n%s", err, sup.dumpLogs())
 	}
 
@@ -503,7 +503,7 @@ func TestSessionLifecycleSilenceWithoutClosing(t *testing.T) {
 	// the reverse-dial compensator_delay to the expected bound.
 	deliveries := make(chan acceptanceDelivery, lifecycleDeliveryBuffer)
 	errs := make(chan error, 64)
-	compensator, err := NewClientManager().Connect(ConnectOptions{
+	compensator, err := NewClientManager().Connect(context.Background(), ConnectOptions{
 		CompensatorName: acceptanceCompensatorName,
 		Compensator: func(compensator string, repeats uint64, stored []byte, session Session) error {
 			select {
@@ -529,7 +529,7 @@ func TestSessionLifecycleSilenceWithoutClosing(t *testing.T) {
 		t.Fatalf("connect direct compensator to %s: %v\n%s", cfg.hosts[0].name, err, sup.dumpLogs())
 	}
 	t.Cleanup(func() {
-		_ = compensator.Close()
+		_ = compensator.Close(context.Background())
 	})
 
 	address := net.JoinHostPort(endpoint.Host, strconv.Itoa(int(endpoint.Port)))
@@ -590,7 +590,7 @@ func TestSessionLifecycleSilenceWithoutClosing(t *testing.T) {
 	acceptanceVerifyDelivery(
 		t, delivery, acceptanceCompensatorName, U128(rawID), 0, createChunk, appendChunk,
 	)
-	if err := delivery.session.Close(); err != nil {
+	if err := delivery.session.Close(context.Background()); err != nil {
 		t.Fatalf("close delivered session: %v\n%s", err, sup.dumpLogs())
 	}
 }
@@ -607,16 +607,16 @@ func TestSessionLifecycleConnectionDrop(t *testing.T) {
 	createChunk := []byte("connection-drop-create-chunk")
 	appendChunk := []byte("connection-drop-append-chunk")
 
-	session, err := creator.Create(acceptanceCompensatorName, createChunk)
+	session, err := creator.Create(context.Background(), acceptanceCompensatorName, createChunk)
 	if err != nil {
 		t.Fatalf("create session: %v\n%s", err, sup.dumpLogs())
 	}
 	originalID := session.OriginalID()
-	if err := session.Append(appendChunk); err != nil {
+	if err := session.Append(context.Background(), appendChunk); err != nil {
 		t.Fatalf("append chunk: %v\n%s", err, sup.dumpLogs())
 	}
 
-	if err := creator.Close(); err != nil {
+	if err := creator.Close(context.Background()); err != nil {
 		t.Fatalf("close creator connection: %v\n%s", err, sup.dumpLogs())
 	}
 	closedAt := time.Now()
@@ -648,7 +648,7 @@ func TestSessionLifecycleConnectionDrop(t *testing.T) {
 		)
 	}
 
-	if err := delivery.session.Close(); err != nil {
+	if err := delivery.session.Close(context.Background()); err != nil {
 		t.Fatalf("close delivered session: %v\n%s", err, sup.dumpLogs())
 	}
 }
@@ -668,12 +668,12 @@ func TestSessionLifecycleKillOwningHost(t *testing.T) {
 
 	createChunk := []byte("kill-owning-host-create-chunk")
 	appendChunk := []byte("kill-owning-host-append-chunk")
-	session, err := creator.Create(acceptanceCompensatorName, createChunk)
+	session, err := creator.Create(context.Background(), acceptanceCompensatorName, createChunk)
 	if err != nil {
 		t.Fatalf("create session on %s: %v\n%s", cfg.hosts[lostHost].name, err, sup.dumpLogs())
 	}
 	originalID := session.OriginalID()
-	if err := session.Append(appendChunk); err != nil {
+	if err := session.Append(context.Background(), appendChunk); err != nil {
 		t.Fatalf("append chunk on %s: %v\n%s", cfg.hosts[lostHost].name, err, sup.dumpLogs())
 	}
 
@@ -694,7 +694,7 @@ func TestSessionLifecycleKillOwningHost(t *testing.T) {
 	acceptanceVerifyDelivery(
 		t, delivery, acceptanceCompensatorName, originalID, 0, createChunk, appendChunk,
 	)
-	if err := delivery.session.Close(); err != nil {
+	if err := delivery.session.Close(context.Background()); err != nil {
 		t.Fatalf("close delivered session: %v\n%s", err, sup.dumpLogs())
 	}
 }
@@ -712,12 +712,12 @@ func TestSessionLifecycleKillAndRestartWholeShard(t *testing.T) {
 	createChunk := []byte("whole-shard-restart-create-chunk")
 	appendChunk := []byte("whole-shard-restart-append-chunk")
 
-	session, err := creator.Create(acceptanceCompensatorName, createChunk)
+	session, err := creator.Create(context.Background(), acceptanceCompensatorName, createChunk)
 	if err != nil {
 		t.Fatalf("create session on H1: %v\n%s", err, sup.dumpLogs())
 	}
 	originalID := session.OriginalID()
-	if err := session.Append(appendChunk); err != nil {
+	if err := session.Append(context.Background(), appendChunk); err != nil {
 		t.Fatalf("append chunk on H1: %v\n%s", err, sup.dumpLogs())
 	}
 	lifecycleSyncReplicasBeforeKill(t, cfg, sup, creator, ownerHost)
@@ -744,7 +744,7 @@ func TestSessionLifecycleKillAndRestartWholeShard(t *testing.T) {
 	acceptanceVerifyDelivery(
 		t, delivery, acceptanceCompensatorName, originalID, 0, createChunk, appendChunk,
 	)
-	if err := delivery.session.Close(); err != nil {
+	if err := delivery.session.Close(context.Background()); err != nil {
 		t.Fatalf("close delivered session: %v\n%s", err, sup.dumpLogs())
 	}
 	assertSilenceWindowNoDelivery(t, cfg, deliveries, func() string {

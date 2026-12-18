@@ -187,7 +187,7 @@ func TestNewClientManagerContextStubs(t *testing.T) {
 	if m == nil {
 		t.Fatal("NewClientManager returned nil")
 	}
-	if _, err := m.Connect(ConnectOptions{}, Endpoint{}, nil); err == nil {
+	if _, err := m.Connect(context.Background(), ConnectOptions{}, Endpoint{}, nil); err == nil {
 		t.Fatal("Connect stub returned nil error")
 	} else {
 		var local *LocalError
@@ -195,7 +195,7 @@ func TestNewClientManagerContextStubs(t *testing.T) {
 			t.Fatalf("Connect stub error = %T, want *LocalError", err)
 		}
 	}
-	if _, err := m.ListenContext(context.Background(), ListenOptions{}, Endpoint{}); err == nil {
-		t.Fatal("ListenContext stub returned nil error")
+	if _, err := m.Listen(context.Background(), ListenOptions{}, Endpoint{}); err == nil {
+		t.Fatal("Listen stub returned nil error")
 	}
 }

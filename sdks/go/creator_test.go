@@ -41,7 +41,7 @@ func connectTestCreator(t *testing.T, opts ConnectOptions, clk Clock) (SessionCr
 		})
 		hsDone <- writeAll(serverEnd, reply)
 	}()
-	creator, err := m.Connect(opts, validEndpoint(), nil)
+	creator, err := m.Connect(context.Background(), opts, validEndpoint(), nil)
 	if err != nil {
 		_ = serverEnd.Close()
 		t.Fatalf("Connect: %v", err)
@@ -52,7 +52,7 @@ func connectTestCreator(t *testing.T, opts ConnectOptions, clk Clock) (SessionCr
 	}
 	t.Cleanup(func() {
 		_ = serverEnd.Close()
-		_ = creator.Close()
+		_ = creator.Close(context.Background())
 	})
 	return creator, serverEnd
 }
@@ -109,7 +109,7 @@ func startTestCreate(t *testing.T, creator SessionCreator, compensator string, p
 	t.Helper()
 	ch := make(chan sessionResult, 1)
 	go func() {
-		s, err := creator.Create(compensator, payload)
+		s, err := creator.Create(context.Background(), compensator, payload)
 		ch <- sessionResult{session: s, err: err}
 	}()
 	return ch
@@ -141,7 +141,7 @@ func TestCreateValidationAndPayloadBoundaries(t *testing.T) {
 	creator, server := connectTestCreator(t, pulseTestOptions(newManualClock()), nil)
 
 	// Invalid creates must fail locally before any frame is sent.
-	if _, err := creator.Create("", nil); err == nil {
+	if _, err := creator.Create(context.Background(), "", nil); err == nil {
 		t.Fatal("Create with empty compensator returned nil error")
 	} else {
 		var local *LocalError
@@ -150,7 +150,7 @@ func TestCreateValidationAndPayloadBoundaries(t *testing.T) {
 		}
 	}
 	longName := strings.Repeat("a", 255)
-	if _, err := creator.Create(longName, make([]byte, 3827)); err == nil {
+	if _, err := creator.Create(context.Background(), longName, make([]byte, 3827)); err == nil {
 		t.Fatal("Create with oversized payload returned nil error")
 	} else {
 		var local *LocalError
@@ -186,7 +186,7 @@ func TestCreateValidationAndPayloadBoundaries(t *testing.T) {
 	}
 
 	// Append/overwrite boundaries: 4075 fits, 4076 is local error.
-	if err := sess.Append(make([]byte, 4076)); err == nil {
+	if err := sess.Append(context.Background(), make([]byte, 4076)); err == nil {
 		t.Fatal("oversized append returned nil error")
 	} else {
 		var local *LocalError
@@ -198,7 +198,7 @@ func TestCreateValidationAndPayloadBoundaries(t *testing.T) {
 	expectNoTestFrame(t, next, 80*time.Millisecond)
 
 	appendRes := make(chan error, 1)
-	go func() { appendRes <- sess.Append(make([]byte, 4075)) }()
+	go func() { appendRes <- sess.Append(context.Background(), make([]byte, 4075)) }()
 	frame = waitTestFrame(t, next)
 	if frame.Op != opAppend {
 		t.Fatalf("frame op = %v, want append", frame.Op)
@@ -211,7 +211,7 @@ func TestCreateValidationAndPayloadBoundaries(t *testing.T) {
 		t.Fatalf("Append at exact capacity: %v", err)
 	}
 
-	if err := sess.Overwrite(make([]byte, 4076)); err == nil {
+	if err := sess.Overwrite(context.Background(), make([]byte, 4076)); err == nil {
 		t.Fatal("oversized overwrite returned nil error")
 	} else {
 		var local *LocalError
@@ -223,7 +223,7 @@ func TestCreateValidationAndPayloadBoundaries(t *testing.T) {
 	expectNoTestFrame(t, next, 80*time.Millisecond)
 
 	overwriteRes := make(chan error, 1)
-	go func() { overwriteRes <- sess.Overwrite(make([]byte, 4075)) }()
+	go func() { overwriteRes <- sess.Overwrite(context.Background(), make([]byte, 4075)) }()
 	frame = waitTestFrame(t, next)
 	if frame.Op != opOverwrite {
 		t.Fatalf("frame op = %v, want overwrite", frame.Op)
@@ -236,7 +236,7 @@ func TestCreateValidationAndPayloadBoundaries(t *testing.T) {
 		t.Fatalf("Overwrite at exact capacity: %v", err)
 	}
 
-	if err := sess.Repeat(0); err == nil {
+	if err := sess.Repeat(context.Background(), 0); err == nil {
 		t.Fatal("Repeat(0) returned nil error")
 	} else {
 		var local *LocalError
@@ -303,8 +303,8 @@ func TestCreateCorrelationMatchingAndConcurrentPipelining(t *testing.T) {
 	// before either commit is sent.
 	err1 := make(chan error, 1)
 	err2 := make(chan error, 1)
-	go func() { err1 <- s1.Append([]byte("a")) }()
-	go func() { err2 <- s2.Append([]byte("b")) }()
+	go func() { err1 <- s1.Append(context.Background(), []byte("a")) }()
+	go func() { err2 <- s2.Append(context.Background(), []byte("b")) }()
 	var f1, f2 decodedFrame
 	f1 = readNextTestFrame(t, server)
 	f2 = readNextTestFrame(t, server)
@@ -389,17 +389,17 @@ func TestCreatorCloseClosedSentinelAndContextCancellation(t *testing.T) {
 		closeConn <- nil
 	}()
 
-	// A pre-cancelled CloseContext aborts locally without closing.
+	// A pre-cancelled Close aborts locally without closing.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := creator.CloseContext(ctx); !errors.Is(err, context.Canceled) {
-		t.Fatalf("pre-cancelled CloseContext = %v, want context.Canceled", err)
+	if err := creator.Close(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-cancelled Close = %v, want context.Canceled", err)
 	}
 	if err := creator.Err(); err != nil {
 		t.Fatalf("Err() after aborted close = %v, want nil", err)
 	}
 
-	if err := creator.Close(); err != nil {
+	if err := creator.Close(context.Background()); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 	if err := waitTestChan(t, closeConn); err != nil {
@@ -416,10 +416,10 @@ func TestCreatorCloseClosedSentinelAndContextCancellation(t *testing.T) {
 	if !errors.As(err, &local) {
 		t.Fatalf("Err() after Close = %T, want *LocalError", err)
 	}
-	if err := creator.Close(); err != nil {
+	if err := creator.Close(context.Background()); err != nil {
 		t.Fatalf("second Close: %v", err)
 	}
-	if _, err := creator.Create("comp", nil); !errors.Is(err, errClosed) {
+	if _, err := creator.Create(context.Background(), "comp", nil); !errors.Is(err, errClosed) {
 		t.Fatalf("Create after Close = %v, want closed sentinel", err)
 	}
 	if creator.Index() != 1 {
@@ -433,7 +433,7 @@ func TestPostWriteCancelledCreateClosesOrphan(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	resCh := make(chan sessionResult, 1)
 	go func() {
-		s, err := creator.CreateContext(ctx, "comp", []byte("orphan"))
+		s, err := creator.Create(ctx, "comp", []byte("orphan"))
 		resCh <- sessionResult{session: s, err: err}
 	}()
 	frame := readNextTestFrame(t, server)
@@ -484,13 +484,13 @@ func TestConnectionLossTerminalPropagation(t *testing.T) {
 
 	firstRes := make(chan error, 1)
 	secondRes := make(chan error, 1)
-	go func() { firstRes <- sess.Append([]byte("first")) }()
+	go func() { firstRes <- sess.Append(context.Background(), []byte("first")) }()
 	frame := readNextTestFrame(t, server)
 	if frame.Op != opAppend {
 		t.Fatalf("op = %v, want append", frame.Op)
 	}
 	// Second append waits on the per-session serializer.
-	go func() { secondRes <- sess.Append([]byte("second")) }()
+	go func() { secondRes <- sess.Append(context.Background(), []byte("second")) }()
 	time.Sleep(10 * time.Millisecond)
 	_ = server.Close()
 
@@ -513,10 +513,10 @@ func TestConnectionLossTerminalPropagation(t *testing.T) {
 	if err1 != term || err2 != term {
 		t.Fatalf("pending appends did not receive the same terminal error: %v / %v / %v", err1, err2, term)
 	}
-	if err := sess.Append([]byte("after")); err != term {
+	if err := sess.Append(context.Background(), []byte("after")); err != term {
 		t.Fatalf("append after loss = %v, want %v", err, term)
 	}
-	if _, err := creator.Create("comp", nil); err != term {
+	if _, err := creator.Create(context.Background(), "comp", nil); err != term {
 		t.Fatalf("Create after loss = %v, want %v", err, term)
 	}
 }

@@ -57,25 +57,17 @@ func (c *sessionCreator) Err() error {
 	return c.conn.Err()
 }
 
-func (c *sessionCreator) Close() error {
-	return c.CloseContext(context.Background())
-}
-
-func (c *sessionCreator) CloseContext(ctx context.Context) error {
+func (c *sessionCreator) Close(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return c.conn.abandonContext(ctx)
+	return c.conn.abandon(ctx)
 }
 
-func (c *sessionCreator) Create(compensator string, payload []byte) (Session, error) {
-	return c.CreateContext(context.Background(), compensator, payload)
-}
-
-func (c *sessionCreator) CreateContext(ctx context.Context, compensator string, payload []byte) (Session, error) {
+func (c *sessionCreator) Create(ctx context.Context, compensator string, payload []byte) (Session, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}

@@ -851,16 +851,9 @@ func (c *connection) startVoluntaryShutdown() {
 	c.startShutdown(errClosedCreator, true)
 }
 
-// abandon performs a voluntary close and waits until all internal loops and
-// helper goroutines have been joined.
-func (c *connection) abandon() {
-	c.startVoluntaryShutdown()
-	<-c.shutdownDone
-}
-
-// abandonContext performs a voluntary close but allows the caller to stop
-// waiting when ctx is cancelled; shutdown continues in the background.
-func (c *connection) abandonContext(ctx context.Context) error {
+// abandon performs a voluntary close but allows the caller to stop waiting when
+// ctx is cancelled; shutdown continues in the background.
+func (c *connection) abandon(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}

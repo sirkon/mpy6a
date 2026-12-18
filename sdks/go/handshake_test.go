@@ -105,12 +105,12 @@ func TestConnectValidation(t *testing.T) {
 				calls.Add(1)
 				return nil, errors.New("dial should not be called")
 			}}
-			creator, err := m.ConnectContext(context.Background(), tc.opts, tc.ep, tc.omit)
+			creator, err := m.Connect(context.Background(), tc.opts, tc.ep, tc.omit)
 			if err == nil {
-				t.Fatal("ConnectContext returned nil error")
+				t.Fatal("Connect returned nil error")
 			}
 			if creator != nil {
-				t.Fatal("ConnectContext returned a creator")
+				t.Fatal("Connect returned a creator")
 			}
 			var local *LocalError
 			if !errors.As(err, &local) {
@@ -184,9 +184,9 @@ func TestConnectHandshakeSuccess(t *testing.T) {
 
 	opts := validConnectOptions()
 	opts.Runtime.Clock = clk
-	creator, err := m.ConnectContext(context.Background(), opts, validEndpoint(), []uint32{1, 4})
+	creator, err := m.Connect(context.Background(), opts, validEndpoint(), []uint32{1, 4})
 	if err != nil {
-		t.Fatalf("ConnectContext: %v", err)
+		t.Fatalf("Connect: %v", err)
 	}
 	hs := waitTestChan(t, handshakeCh)
 	if hs.Version != 1 {
@@ -218,7 +218,7 @@ func TestConnectHandshakeSuccess(t *testing.T) {
 		t.Fatalf("creator metadata = %+v", sc)
 	}
 
-	if err := creator.Close(); err != nil {
+	if err := creator.Close(context.Background()); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 	waitTestChan(t, closeConnCh)
@@ -291,7 +291,7 @@ func TestConnectHandshakeRefusal(t *testing.T) {
 				}
 				serverDone <- nil
 			}()
-			creator, err := m.Connect(validConnectOptions(), validEndpoint(), nil)
+			creator, err := m.Connect(context.Background(), validConnectOptions(), validEndpoint(), nil)
 			if creator != nil {
 				t.Fatal("Connect returned a creator on refusal")
 			}
@@ -368,7 +368,7 @@ func TestConnectStrictPredicateMismatch(t *testing.T) {
 				serverDone <- writeAll(serverEnd, reply)
 			}()
 			opts := ConnectOptions{Runtime: RuntimeConfig{ClientPingTimeoutS: tc.pingS, ClientPulseRefreshMs: tc.pulseMs}}
-			creator, err := m.Connect(opts, validEndpoint(), nil)
+			creator, err := m.Connect(context.Background(), opts, validEndpoint(), nil)
 			if creator != nil {
 				t.Fatal("Connect returned a creator on predicate mismatch")
 			}
@@ -407,7 +407,7 @@ func TestStrictTimeoutPredicateOverflowSafe(t *testing.T) {
 	}
 }
 
-func TestConnectContextPreCanceled(t *testing.T) {
+func TestConnectPreCanceled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	var calls atomic.Int32
@@ -415,9 +415,9 @@ func TestConnectContextPreCanceled(t *testing.T) {
 		calls.Add(1)
 		return nil, errors.New("dial should not be called")
 	}}
-	creator, err := m.ConnectContext(ctx, validConnectOptions(), validEndpoint(), nil)
+	creator, err := m.Connect(ctx, validConnectOptions(), validEndpoint(), nil)
 	if creator != nil {
-		t.Fatal("ConnectContext returned creator")
+		t.Fatal("Connect returned creator")
 	}
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("error = %v, want context.Canceled", err)
@@ -427,7 +427,7 @@ func TestConnectContextPreCanceled(t *testing.T) {
 	}
 }
 
-func TestConnectContextCancellationDuringHandshake(t *testing.T) {
+func TestConnectCancellationDuringHandshake(t *testing.T) {
 	clientEnd, serverEnd := net.Pipe()
 	var calls atomic.Int32
 	m := &clientManager{dial: singlePipeDialer(clientEnd, &calls)}
@@ -450,7 +450,7 @@ func TestConnectContextCancellationDuringHandshake(t *testing.T) {
 	}
 	resultCh := make(chan result, 1)
 	go func() {
-		creator, err := m.ConnectContext(ctx, validConnectOptions(), validEndpoint(), nil)
+		creator, err := m.Connect(ctx, validConnectOptions(), validEndpoint(), nil)
 		resultCh <- result{creator: creator, err: err}
 	}()
 
@@ -458,7 +458,7 @@ func TestConnectContextCancellationDuringHandshake(t *testing.T) {
 	cancel()
 	res := waitTestChan(t, resultCh)
 	if res.creator != nil {
-		t.Fatal("ConnectContext returned creator after cancellation")
+		t.Fatal("Connect returned creator after cancellation")
 	}
 	if !errors.Is(res.err, context.Canceled) {
 		t.Fatalf("error = %v, want context.Canceled", res.err)
@@ -466,7 +466,7 @@ func TestConnectContextCancellationDuringHandshake(t *testing.T) {
 	waitTestChan(t, serverDone)
 }
 
-func TestConnectContextCancellationDuringDial(t *testing.T) {
+func TestConnectCancellationDuringDial(t *testing.T) {
 	started := make(chan struct{})
 	m := &clientManager{dial: func(ctx context.Context, network, address string) (net.Conn, error) {
 		close(started)
@@ -480,14 +480,14 @@ func TestConnectContextCancellationDuringDial(t *testing.T) {
 	}
 	resultCh := make(chan result, 1)
 	go func() {
-		creator, err := m.ConnectContext(ctx, validConnectOptions(), validEndpoint(), nil)
+		creator, err := m.Connect(ctx, validConnectOptions(), validEndpoint(), nil)
 		resultCh <- result{creator: creator, err: err}
 	}()
 	waitTestChan(t, started)
 	cancel()
 	res := waitTestChan(t, resultCh)
 	if res.creator != nil {
-		t.Fatal("ConnectContext returned creator after dial cancellation")
+		t.Fatal("Connect returned creator after dial cancellation")
 	}
 	if !errors.Is(res.err, context.Canceled) {
 		t.Fatalf("error = %v, want context.Canceled", res.err)
@@ -519,7 +519,7 @@ func TestHandshakeDeadlineFiveSeconds(t *testing.T) {
 	opts := validConnectOptions()
 	opts.Runtime.Clock = clk
 	go func() {
-		creator, err := m.Connect(opts, validEndpoint(), nil)
+		creator, err := m.Connect(context.Background(), opts, validEndpoint(), nil)
 		resultCh <- result{creator: creator, err: err}
 	}()
 
@@ -587,14 +587,14 @@ func TestConnectPartialHandshakeRead(t *testing.T) {
 	}()
 	opts := validConnectOptions()
 	opts.Runtime.Clock = clk
-	creator, err := m.Connect(opts, validEndpoint(), nil)
+	creator, err := m.Connect(context.Background(), opts, validEndpoint(), nil)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
 	if creator.Index() != 1 {
 		t.Fatalf("Index() = %d, want 1", creator.Index())
 	}
-	if err := creator.Close(); err != nil {
+	if err := creator.Close(context.Background()); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 	waitTestChan(t, closeConnCh)
@@ -655,12 +655,12 @@ func TestConnectCoalescedHandshakeAndPing(t *testing.T) {
 	}()
 	opts := validConnectOptions()
 	opts.Runtime.Clock = clk
-	creator, err := m.Connect(opts, validEndpoint(), nil)
+	creator, err := m.Connect(context.Background(), opts, validEndpoint(), nil)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
 	waitTestChan(t, pingSeen)
-	if err := creator.Close(); err != nil {
+	if err := creator.Close(context.Background()); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 	waitTestChan(t, closeConnCh)

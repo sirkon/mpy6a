@@ -103,11 +103,11 @@ func TestQuorumIsolationLossOfQuorumRefusal(t *testing.T) {
 
 	confirmedCreate := []byte("quorum-loss-confirmed-create-chunk")
 	confirmedAppend := []byte("quorum-loss-confirmed-append-chunk")
-	session, err := creator.Create(acceptanceCompensatorName, confirmedCreate)
+	session, err := creator.Create(context.Background(), acceptanceCompensatorName, confirmedCreate)
 	if err != nil {
 		t.Fatalf("create session while quorum is healthy: %v\n%s", err, sup.dumpLogs())
 	}
-	if err := session.Append(confirmedAppend); err != nil {
+	if err := session.Append(context.Background(), confirmedAppend); err != nil {
 		t.Fatalf("append confirmed chunk while quorum is healthy: %v\n%s", err, sup.dumpLogs())
 	}
 
@@ -130,7 +130,7 @@ func TestQuorumIsolationLossOfQuorumRefusal(t *testing.T) {
 
 	unconfirmedCreate := []byte("quorum-loss-unconfirmed-create-marker")
 	createCtx, cancelCreate := context.WithTimeout(context.Background(), operationBound)
-	created, createErr := creator.CreateContext(
+	created, createErr := creator.Create(
 		createCtx, acceptanceCompensatorName, unconfirmedCreate,
 	)
 	cancelCreate()
@@ -144,7 +144,7 @@ func TestQuorumIsolationLossOfQuorumRefusal(t *testing.T) {
 
 	unconfirmedAppendTail := []byte("quorum-loss-unconfirmed-append-tail-marker")
 	appendCtx, cancelAppend := context.WithTimeout(context.Background(), operationBound)
-	appendErr := session.AppendContext(appendCtx, unconfirmedAppendTail)
+	appendErr := session.Append(appendCtx, unconfirmedAppendTail)
 	cancelAppend()
 	quorumAssertOperationNotConfirmed(t, "Append during quorum loss", appendErr)
 }
@@ -160,12 +160,12 @@ func TestQuorumIsolationLossOfQuorumPostRecoveryPhantom(t *testing.T) {
 
 	confirmedCreate := []byte("quorum-loss-confirmed-create-chunk")
 	confirmedAppend := []byte("quorum-loss-confirmed-append-chunk")
-	session, err := creator.Create(acceptanceCompensatorName, confirmedCreate)
+	session, err := creator.Create(context.Background(), acceptanceCompensatorName, confirmedCreate)
 	if err != nil {
 		t.Fatalf("create session while quorum is healthy: %v\n%s", err, sup.dumpLogs())
 	}
 	originalID := session.OriginalID()
-	if err := session.Append(confirmedAppend); err != nil {
+	if err := session.Append(context.Background(), confirmedAppend); err != nil {
 		t.Fatalf("append confirmed chunk while quorum is healthy: %v\n%s", err, sup.dumpLogs())
 	}
 
@@ -183,7 +183,7 @@ func TestQuorumIsolationLossOfQuorumPostRecoveryPhantom(t *testing.T) {
 
 	unconfirmedCreateMarker := []byte("quorum-loss-unconfirmed-create-marker")
 	createCtx, cancelCreate := context.WithTimeout(context.Background(), operationBound)
-	created, createErr := creator.CreateContext(
+	created, createErr := creator.Create(
 		createCtx, acceptanceCompensatorName, unconfirmedCreateMarker,
 	)
 	cancelCreate()
@@ -194,7 +194,7 @@ func TestQuorumIsolationLossOfQuorumPostRecoveryPhantom(t *testing.T) {
 
 	unconfirmedAppendTail := []byte("quorum-loss-unconfirmed-append-tail-marker")
 	appendCtx, cancelAppend := context.WithTimeout(context.Background(), operationBound)
-	appendErr := session.AppendContext(appendCtx, unconfirmedAppendTail)
+	appendErr := session.Append(appendCtx, unconfirmedAppendTail)
 	cancelAppend()
 	quorumAssertOperationNotConfirmed(t, "Append during quorum loss", appendErr)
 
@@ -209,7 +209,7 @@ func TestQuorumIsolationLossOfQuorumPostRecoveryPhantom(t *testing.T) {
 	// Connection loss queues the session from the recovered local state. Any
 	// compensation observed after recovery must never carry the unsuccessful
 	// Create marker or the unconfirmed Append tail.
-	if err := creator.Close(); err != nil {
+	if err := creator.Close(context.Background()); err != nil {
 		t.Fatalf("close creator connection: %v\n%s", err, sup.dumpLogs())
 	}
 	deadline := time.Now().Add(cfg.silenceWindow())
@@ -238,7 +238,7 @@ func TestQuorumIsolationLossOfQuorumPostRecoveryPhantom(t *testing.T) {
 			t, delivery, acceptanceCompensatorName, originalID, 0,
 			confirmedCreate, confirmedAppend,
 		)
-		if err := delivery.session.Close(); err != nil {
+		if err := delivery.session.Close(context.Background()); err != nil {
 			t.Fatalf("close delivered session: %v\n%s", err, sup.dumpLogs())
 		}
 		break
@@ -261,12 +261,12 @@ func TestQuorumIsolationHostReturnSelfIsolate(t *testing.T) {
 	createChunk := []byte("return-self-isolate-create-chunk")
 	appendChunk := []byte("return-self-isolate-append-chunk")
 
-	session, err := creator.Create(acceptanceCompensatorName, createChunk)
+	session, err := creator.Create(context.Background(), acceptanceCompensatorName, createChunk)
 	if err != nil {
 		t.Fatalf("create session on H1: %v\n%s", err, sup.dumpLogs())
 	}
 	originalID := session.OriginalID()
-	if err := session.Append(appendChunk); err != nil {
+	if err := session.Append(context.Background(), appendChunk); err != nil {
 		t.Fatalf("append chunk on H1: %v\n%s", err, sup.dumpLogs())
 	}
 	lifecycleSyncReplicasBeforeKill(t, cfg, sup, creator, lostHost)
@@ -286,7 +286,7 @@ func TestQuorumIsolationHostReturnSelfIsolate(t *testing.T) {
 		t, delivery, acceptanceCompensatorName, originalID, 0,
 		createChunk, appendChunk,
 	)
-	if err := delivery.session.Close(); err != nil {
+	if err := delivery.session.Close(context.Background()); err != nil {
 		t.Fatalf("close delivered session: %v\n%s", err, sup.dumpLogs())
 	}
 
@@ -374,16 +374,16 @@ func TestQuorumIsolationHostFailureQueuedSession(t *testing.T) {
 
 	createChunk := []byte("queued-session-create-chunk")
 	appendChunk := []byte("queued-session-append-chunk")
-	session, err := creator.Create(acceptanceCompensatorName, createChunk)
+	session, err := creator.Create(context.Background(), acceptanceCompensatorName, createChunk)
 	if err != nil {
 		t.Fatalf("create session on %s: %v\n%s", cfg.hosts[lostHost].name, err, sup.dumpLogs())
 	}
 	originalID := session.OriginalID()
-	if err := session.Append(appendChunk); err != nil {
+	if err := session.Append(context.Background(), appendChunk); err != nil {
 		t.Fatalf("append chunk on %s: %v\n%s", cfg.hosts[lostHost].name, err, sup.dumpLogs())
 	}
 	repeatBefore := time.Now()
-	if err := session.Repeat(repeatDelayS); err != nil {
+	if err := session.Repeat(context.Background(), repeatDelayS); err != nil {
 		t.Fatalf("repeat session on %s: %v\n%s", cfg.hosts[lostHost].name, err, sup.dumpLogs())
 	}
 	repeatAfter := time.Now()
@@ -426,7 +426,7 @@ func TestQuorumIsolationHostFailureQueuedSession(t *testing.T) {
 	acceptanceVerifyDelivery(
 		t, delivery, acceptanceCompensatorName, originalID, 0, createChunk, appendChunk,
 	)
-	if err := delivery.session.Close(); err != nil {
+	if err := delivery.session.Close(context.Background()); err != nil {
 		t.Fatalf("close delivered session: %v\n%s", err, sup.dumpLogs())
 	}
 }
@@ -455,7 +455,7 @@ func TestQuorumIsolationFastRestartWithoutNeighborIsolation(t *testing.T) {
 	for i := range sup.hosts {
 		createBaselines[i] = sup.hosts[i].logs.mark()
 	}
-	session, err := creator.Create(acceptanceCompensatorName, createChunk)
+	session, err := creator.Create(context.Background(), acceptanceCompensatorName, createChunk)
 	if err != nil {
 		t.Fatalf("create session on H1: %v\n%s", err, sup.dumpLogs())
 	}
@@ -557,7 +557,7 @@ func TestQuorumIsolationFastRestartWithoutNeighborIsolation(t *testing.T) {
 	acceptanceVerifyDelivery(
 		t, delivery, acceptanceCompensatorName, originalID, 0, createChunk,
 	)
-	if err := delivery.session.Close(); err != nil {
+	if err := delivery.session.Close(context.Background()); err != nil {
 		t.Fatalf("close delivered session: %v\n%s", err, sup.dumpLogs())
 	}
 	assertSilenceWindowNoDelivery(t, cfg, deliveries, func() string {

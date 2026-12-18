@@ -92,17 +92,17 @@ func TestHandshakeCreatorSuccess(t *testing.T) {
 			}
 			defer nc.Close()
 			ctx := context.Background()
-			frame, err := readFrameContext(ctx, nc)
+			frame, err := readFrame(ctx, nc)
 			if err != nil {
 				return err
 			}
 			if err := checkHandshakeFrame(frame, wantHandshake); err != nil {
 				return err
 			}
-			if err := writeFrameContext(ctx, nc, okHandshakeResult()); err != nil {
+			if err := writeFrame(ctx, nc, okHandshakeResult()); err != nil {
 				return err
 			}
-			frame, err = readFrameContext(ctx, nc)
+			frame, err = readFrame(ctx, nc)
 			if err != nil {
 				return err
 			}
@@ -144,10 +144,10 @@ func TestHandshakeCreatorRefusalsAndDisconnect(t *testing.T) {
 				}
 				defer nc.Close()
 				ctx := context.Background()
-				if _, err := readFrameContext(ctx, nc); err != nil {
+				if _, err := readFrame(ctx, nc); err != nil {
 					return err
 				}
-				return writeFrameContext(ctx, nc, Frame{
+				return writeFrame(ctx, nc, Frame{
 					Op: OpHandshakeResult,
 					Args: HandshakeResult{Err: &CommitError{
 						Code: CodeNoIndexAvailable, Description: "no_index_available",
@@ -185,7 +185,7 @@ func TestHandshakeCreatorRefusalsAndDisconnect(t *testing.T) {
 				}
 				defer nc.Close()
 				ctx := context.Background()
-				frame, err := readFrameContext(ctx, nc)
+				frame, err := readFrame(ctx, nc)
 				if err != nil {
 					return err
 				}
@@ -193,7 +193,7 @@ func TestHandshakeCreatorRefusalsAndDisconnect(t *testing.T) {
 				if !ok || hs.Version != 2 {
 					return fmt.Errorf("handshake = %+v, want version 2", frame.Args)
 				}
-				return writeFrameContext(ctx, nc, Frame{
+				return writeFrame(ctx, nc, Frame{
 					Op: OpHandshakeResult,
 					Args: HandshakeResult{Err: &CommitError{
 						Code: CodeVersionMismatch, Description: "version_mismatch",
@@ -227,10 +227,10 @@ func TestHandshakeCreatorRefusalsAndDisconnect(t *testing.T) {
 				}
 				defer nc.Close()
 				ctx := context.Background()
-				if _, err := readFrameContext(ctx, nc); err != nil {
+				if _, err := readFrame(ctx, nc); err != nil {
 					return err
 				}
-				return writeFrameContext(ctx, nc, Frame{
+				return writeFrame(ctx, nc, Frame{
 					Op: OpHandshakeResult,
 					Args: HandshakeResult{
 						IndexID:             0,
@@ -264,7 +264,7 @@ func TestHandshakeCreatorRefusalsAndDisconnect(t *testing.T) {
 				if err != nil {
 					return err
 				}
-				if _, err := readFrameContext(context.Background(), nc); err != nil {
+				if _, err := readFrame(context.Background(), nc); err != nil {
 					_ = nc.Close()
 					return err
 				}
@@ -321,7 +321,7 @@ func TestHandshakeCompensatorDirectAndAcks(t *testing.T) {
 			}
 			defer nc.Close()
 			ctx := context.Background()
-			frame, err := readFrameContext(ctx, nc)
+			frame, err := readFrame(ctx, nc)
 			if err != nil {
 				return err
 			}
@@ -333,11 +333,11 @@ func TestHandshakeCompensatorDirectAndAcks(t *testing.T) {
 			}); err != nil {
 				return err
 			}
-			if err := writeFrameContext(ctx, nc, okHandshakeResult()); err != nil {
+			if err := writeFrame(ctx, nc, okHandshakeResult()); err != nil {
 				return err
 			}
 
-			frame, err = readFrameContext(ctx, nc)
+			frame, err = readFrame(ctx, nc)
 			if err != nil {
 				return err
 			}
@@ -349,7 +349,7 @@ func TestHandshakeCompensatorDirectAndAcks(t *testing.T) {
 				return fmt.Errorf("ack0 = %+v", ack)
 			}
 
-			frame, err = readFrameContext(ctx, nc)
+			frame, err = readFrame(ctx, nc)
 			if err != nil {
 				return err
 			}
@@ -363,7 +363,7 @@ func TestHandshakeCompensatorDirectAndAcks(t *testing.T) {
 				return fmt.Errorf("ack1 error = %+v", ackErr)
 			}
 
-			frame, err = readFrameContext(ctx, nc)
+			frame, err = readFrame(ctx, nc)
 			if err != nil {
 				return err
 			}
@@ -409,10 +409,10 @@ func TestHandshakeCompensatorRefusal(t *testing.T) {
 			}
 			defer nc.Close()
 			ctx := context.Background()
-			if _, err := readFrameContext(ctx, nc); err != nil {
+			if _, err := readFrame(ctx, nc); err != nil {
 				return err
 			}
-			return writeFrameContext(ctx, nc, Frame{
+			return writeFrame(ctx, nc, Frame{
 				Op: OpHandshakeResult,
 				Args: HandshakeResult{Err: &CommitError{
 					Code: CodeUnsupportedComp, Description: "unsupported_compensator",
@@ -458,7 +458,7 @@ func TestReverseHandshakeSuccess(t *testing.T) {
 	}
 	defer shardConn.Close()
 
-	if err := writeFrameContext(ctx, shardConn, Frame{
+	if err := writeFrame(ctx, shardConn, Frame{
 		Op: OpHandshakeReverse,
 		Args: HandshakeReverse{
 			Version:             1,
@@ -471,7 +471,7 @@ func TestReverseHandshakeSuccess(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("write handshake_reverse: %v", err)
 	}
-	reply, err := readFrameContext(ctx, shardConn)
+	reply, err := readFrame(ctx, shardConn)
 	if err != nil {
 		t.Fatalf("read handshake_reverse_result: %v", err)
 	}
@@ -500,7 +500,7 @@ func TestReverseHandshakeSuccess(t *testing.T) {
 	if err := res.conn.CloseRaw(); err != nil {
 		t.Fatalf("CloseRaw: %v", err)
 	}
-	if _, err := readFrameContext(ctx, shardConn); !errors.Is(err, io.EOF) {
+	if _, err := readFrame(ctx, shardConn); !errors.Is(err, io.EOF) {
 		t.Fatalf("shard after raw close error = %v, want EOF", err)
 	}
 }
@@ -528,7 +528,7 @@ func TestReverseHandshakeRefusals(t *testing.T) {
 		{
 			name: "wrong compensator name",
 			send: func(ctx context.Context, nc net.Conn) error {
-				return writeFrameContext(ctx, nc, Frame{
+				return writeFrame(ctx, nc, Frame{
 					Op: OpHandshakeReverse,
 					Args: HandshakeReverse{
 						Version: 1, Compensator: "other", IndexID: 0, NumIndexes: 1,
@@ -541,7 +541,7 @@ func TestReverseHandshakeRefusals(t *testing.T) {
 		{
 			name: "version mismatch",
 			send: func(ctx context.Context, nc net.Conn) error {
-				return writeFrameContext(ctx, nc, Frame{
+				return writeFrame(ctx, nc, Frame{
 					Op: OpHandshakeReverse,
 					Args: HandshakeReverse{
 						Version: 2, Compensator: "comp-R", IndexID: 0, NumIndexes: 1,
@@ -554,7 +554,7 @@ func TestReverseHandshakeRefusals(t *testing.T) {
 		{
 			name: "ping timeout mismatch",
 			send: func(ctx context.Context, nc net.Conn) error {
-				return writeFrameContext(ctx, nc, Frame{
+				return writeFrame(ctx, nc, Frame{
 					Op: OpHandshakeReverse,
 					Args: HandshakeReverse{
 						Version: 1, Compensator: "comp-R", IndexID: 0, NumIndexes: 1,
@@ -567,7 +567,7 @@ func TestReverseHandshakeRefusals(t *testing.T) {
 		{
 			name: "pulse timeout mismatch",
 			send: func(ctx context.Context, nc net.Conn) error {
-				return writeFrameContext(ctx, nc, Frame{
+				return writeFrame(ctx, nc, Frame{
 					Op: OpHandshakeReverse,
 					Args: HandshakeReverse{
 						Version: 1, Compensator: "comp-R", IndexID: 0, NumIndexes: 1,
@@ -580,7 +580,7 @@ func TestReverseHandshakeRefusals(t *testing.T) {
 		{
 			name: "wrong first op",
 			send: func(ctx context.Context, nc net.Conn) error {
-				return writeFrameContext(ctx, nc, Frame{Op: OpPing, Args: Empty{}})
+				return writeFrame(ctx, nc, Frame{Op: OpPing, Args: Empty{}})
 			},
 			want: CodeBadGreet,
 		},
@@ -615,7 +615,7 @@ func TestReverseHandshakeRefusals(t *testing.T) {
 			if err := tc.send(ctx, shardConn); err != nil {
 				t.Fatalf("send greeting: %v", err)
 			}
-			reply, err := readFrameContext(ctx, shardConn)
+			reply, err := readFrame(ctx, shardConn)
 			if err != nil {
 				t.Fatalf("read refusal: %v", err)
 			}
@@ -647,19 +647,19 @@ func TestRawCreatorOperationsAndResponses(t *testing.T) {
 			}
 			defer nc.Close()
 			ctx := context.Background()
-			frame, err := readFrameContext(ctx, nc)
+			frame, err := readFrame(ctx, nc)
 			if err != nil {
 				return err
 			}
 			if frame.Op != OpHandshake {
 				return fmt.Errorf("first op = %s", frame.Op)
 			}
-			if err := writeFrameContext(ctx, nc, okHandshakeResult()); err != nil {
+			if err := writeFrame(ctx, nc, okHandshakeResult()); err != nil {
 				return err
 			}
 
 			for {
-				frame, err := readFrameContext(ctx, nc)
+				frame, err := readFrame(ctx, nc)
 				if err != nil {
 					return err
 				}
@@ -679,7 +679,7 @@ func TestRawCreatorOperationsAndResponses(t *testing.T) {
 						}
 						commit.SessionID = sessionID
 					}
-					if err := writeFrameContext(ctx, nc, Frame{Op: OpCommitCreate, Args: commit}); err != nil {
+					if err := writeFrame(ctx, nc, Frame{Op: OpCommitCreate, Args: commit}); err != nil {
 						return err
 					}
 
@@ -692,7 +692,7 @@ func TestRawCreatorOperationsAndResponses(t *testing.T) {
 					case "unknown":
 						commitErr = &CommitError{Code: CodeUnknownSession, Description: "unknown_session"}
 					}
-					if err := writeFrameContext(ctx, nc, Frame{
+					if err := writeFrame(ctx, nc, Frame{
 						Op:   OpCommitAppend,
 						Args: CommitSession{SessionID: args.SessionID, Err: commitErr},
 					}); err != nil {
@@ -705,7 +705,7 @@ func TestRawCreatorOperationsAndResponses(t *testing.T) {
 					if string(args.Payload) == "refuse" {
 						commitErr = &CommitError{Code: CodeBackpressured, Description: "backpressured"}
 					}
-					if err := writeFrameContext(ctx, nc, Frame{
+					if err := writeFrame(ctx, nc, Frame{
 						Op:   OpCommitOverwrite,
 						Args: CommitSession{SessionID: args.SessionID, Err: commitErr},
 					}); err != nil {
@@ -718,7 +718,7 @@ func TestRawCreatorOperationsAndResponses(t *testing.T) {
 					if args.TimeoutSecs == 0 {
 						commitErr = &CommitError{Code: CodeBadArgument, Description: "bad_argument"}
 					}
-					if err := writeFrameContext(ctx, nc, Frame{
+					if err := writeFrame(ctx, nc, Frame{
 						Op:   OpCommitRepeat,
 						Args: CommitSession{SessionID: args.SessionID, Err: commitErr},
 					}); err != nil {
@@ -727,7 +727,7 @@ func TestRawCreatorOperationsAndResponses(t *testing.T) {
 
 				case OpPulse:
 					args := frame.Args.(Pulse)
-					if err := writeFrameContext(ctx, nc, Frame{
+					if err := writeFrame(ctx, nc, Frame{
 						Op:   OpCommitPulse,
 						Args: CommitSession{SessionID: args.SessionID},
 					}); err != nil {
@@ -736,7 +736,7 @@ func TestRawCreatorOperationsAndResponses(t *testing.T) {
 
 				case OpCloseSession:
 					args := frame.Args.(CloseSession)
-					if err := writeFrameContext(ctx, nc, Frame{
+					if err := writeFrame(ctx, nc, Frame{
 						Op:   OpCommitClose,
 						Args: CommitSession{SessionID: args.SessionID},
 					}); err != nil {
@@ -837,13 +837,13 @@ func TestRawCreatorDisconnectInspection(t *testing.T) {
 			}
 			defer nc.Close()
 			ctx := context.Background()
-			if _, err := readFrameContext(ctx, nc); err != nil {
+			if _, err := readFrame(ctx, nc); err != nil {
 				return err
 			}
-			if err := writeFrameContext(ctx, nc, okHandshakeResult()); err != nil {
+			if err := writeFrame(ctx, nc, okHandshakeResult()); err != nil {
 				return err
 			}
-			frame, err := readFrameContext(ctx, nc)
+			frame, err := readFrame(ctx, nc)
 			if err != nil {
 				return err
 			}
@@ -890,17 +890,17 @@ func TestRawCreatorSilenceHasNoAutomaticPulse(t *testing.T) {
 			}
 			defer nc.Close()
 			ctx := context.Background()
-			frame, err := readFrameContext(ctx, nc)
+			frame, err := readFrame(ctx, nc)
 			if err != nil {
 				return err
 			}
 			if frame.Op != OpHandshake {
 				return fmt.Errorf("first op = %s", frame.Op)
 			}
-			if err := writeFrameContext(ctx, nc, okHandshakeResult()); err != nil {
+			if err := writeFrame(ctx, nc, okHandshakeResult()); err != nil {
 				return err
 			}
-			frame, err = readFrameContext(ctx, nc)
+			frame, err = readFrame(ctx, nc)
 			if err != nil {
 				return err
 			}
@@ -908,7 +908,7 @@ func TestRawCreatorSilenceHasNoAutomaticPulse(t *testing.T) {
 				return fmt.Errorf("create op = %s", frame.Op)
 			}
 			create := frame.Args.(Create)
-			if err := writeFrameContext(ctx, nc, Frame{
+			if err := writeFrame(ctx, nc, Frame{
 				Op: OpCommitCreate,
 				Args: CommitCreate{
 					CorrelationID: create.CorrelationID,
@@ -920,7 +920,7 @@ func TestRawCreatorSilenceHasNoAutomaticPulse(t *testing.T) {
 			close(ready)
 
 			silentCtx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
-			frame, err = readFrameContext(silentCtx, nc)
+			frame, err = readFrame(silentCtx, nc)
 			cancel()
 			if err == nil {
 				return fmt.Errorf("raw creator sent unsolicited frame %s during silence", frame.Op)
@@ -930,7 +930,7 @@ func TestRawCreatorSilenceHasNoAutomaticPulse(t *testing.T) {
 			}
 			close(silentElapsed)
 
-			frame, err = readFrameContext(ctx, nc)
+			frame, err = readFrame(ctx, nc)
 			if err == nil {
 				return fmt.Errorf("raw close sent frame %s, want EOF without close_conn", frame.Op)
 			}
@@ -984,7 +984,7 @@ func TestRawCompensatorExplicitAckAndEarlyClose(t *testing.T) {
 			}
 			defer nc.Close()
 			ctx := context.Background()
-			frame, err := readFrameContext(ctx, nc)
+			frame, err := readFrame(ctx, nc)
 			if err != nil {
 				return err
 			}
@@ -996,17 +996,17 @@ func TestRawCompensatorExplicitAckAndEarlyClose(t *testing.T) {
 			}); err != nil {
 				return err
 			}
-			if err := writeFrameContext(ctx, nc, okHandshakeResult()); err != nil {
+			if err := writeFrame(ctx, nc, okHandshakeResult()); err != nil {
 				return err
 			}
 
-			if err := writeFrameContext(ctx, nc, Frame{
+			if err := writeFrame(ctx, nc, Frame{
 				Op:   OpCompensationDelivery,
 				Args: HeadDelivery(sessionID, orig, 2, false, headPayload),
 			}); err != nil {
 				return err
 			}
-			ack0, err := readFrameContext(ctx, nc)
+			ack0, err := readFrame(ctx, nc)
 			if err != nil {
 				return err
 			}
@@ -1018,13 +1018,13 @@ func TestRawCompensatorExplicitAckAndEarlyClose(t *testing.T) {
 				return fmt.Errorf("ack0 = %+v", a0)
 			}
 
-			if err := writeFrameContext(ctx, nc, Frame{
+			if err := writeFrame(ctx, nc, Frame{
 				Op:   OpCompensationDelivery,
 				Args: ContinuationDelivery(sessionID, 1, false, cont1Payload),
 			}); err != nil {
 				return err
 			}
-			ack1, err := readFrameContext(ctx, nc)
+			ack1, err := readFrame(ctx, nc)
 			if err != nil {
 				return err
 			}
@@ -1036,7 +1036,7 @@ func TestRawCompensatorExplicitAckAndEarlyClose(t *testing.T) {
 				return fmt.Errorf("ack1 = %+v", a1)
 			}
 
-			if err := writeFrameContext(ctx, nc, Frame{
+			if err := writeFrame(ctx, nc, Frame{
 				Op:   OpCompensationDelivery,
 				Args: ContinuationDelivery(sessionID, 2, true, cont2Payload),
 			}); err != nil {
@@ -1044,7 +1044,7 @@ func TestRawCompensatorExplicitAckAndEarlyClose(t *testing.T) {
 			}
 
 			// No final ack and no close_conn: the client must close raw TCP.
-			frame, err = readFrameContext(ctx, nc)
+			frame, err = readFrame(ctx, nc)
 			if err == nil {
 				return fmt.Errorf("received frame %s after final frame, want raw close", frame.Op)
 			}
@@ -1145,7 +1145,7 @@ func TestDualBrokenCompensatorHelpers(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		frame, err := readFrameContext(ctx, nc)
+		frame, err := readFrame(ctx, nc)
 		if err != nil {
 			_ = nc.Close()
 			return nil, err
@@ -1159,7 +1159,7 @@ func TestDualBrokenCompensatorHelpers(t *testing.T) {
 			_ = nc.Close()
 			return nil, fmt.Errorf("compensator = %q, want %q", hs.Compensator, compName)
 		}
-		if err := writeFrameContext(ctx, nc, okHandshakeResult()); err != nil {
+		if err := writeFrame(ctx, nc, okHandshakeResult()); err != nil {
 			_ = nc.Close()
 			return nil, err
 		}
@@ -1167,7 +1167,7 @@ func TestDualBrokenCompensatorHelpers(t *testing.T) {
 	}
 
 	readAck := func(ctx context.Context, nc net.Conn, session ID, seq uint64) error {
-		frame, err := readFrameContext(ctx, nc)
+		frame, err := readFrame(ctx, nc)
 		if err != nil {
 			return err
 		}
@@ -1188,7 +1188,7 @@ func TestDualBrokenCompensatorHelpers(t *testing.T) {
 		repeats uint64,
 		beforeFinal func() error,
 	) error {
-		if err := writeFrameContext(ctx, nc, Frame{
+		if err := writeFrame(ctx, nc, Frame{
 			Op:   OpCompensationDelivery,
 			Args: HeadDelivery(session, orig, repeats, false, stored[:split1]),
 		}); err != nil {
@@ -1197,7 +1197,7 @@ func TestDualBrokenCompensatorHelpers(t *testing.T) {
 		if err := readAck(ctx, nc, session, 0); err != nil {
 			return err
 		}
-		if err := writeFrameContext(ctx, nc, Frame{
+		if err := writeFrame(ctx, nc, Frame{
 			Op:   OpCompensationDelivery,
 			Args: ContinuationDelivery(session, 1, false, stored[split1:split2]),
 		}); err != nil {
@@ -1206,7 +1206,7 @@ func TestDualBrokenCompensatorHelpers(t *testing.T) {
 		if err := readAck(ctx, nc, session, 1); err != nil {
 			return err
 		}
-		if err := writeFrameContext(ctx, nc, Frame{
+		if err := writeFrame(ctx, nc, Frame{
 			Op:   OpCompensationDelivery,
 			Args: ContinuationDelivery(session, 2, true, stored[split2:]),
 		}); err != nil {
@@ -1230,7 +1230,7 @@ func TestDualBrokenCompensatorHelpers(t *testing.T) {
 			defer nc2.Close()
 
 			if err := sendAttempt(ctx, nc1, active1, 0, func() error {
-				frame, err := readFrameContext(ctx, nc1)
+				frame, err := readFrame(ctx, nc1)
 				if err == nil {
 					return fmt.Errorf("first connection sent frame %s after final, want raw close", frame.Op)
 				}
@@ -1246,7 +1246,7 @@ func TestDualBrokenCompensatorHelpers(t *testing.T) {
 				if err := readAck(ctx, nc2, active2, 2); err != nil {
 					return fmt.Errorf("final ack: %w", err)
 				}
-				frame, err := readFrameContext(ctx, nc2)
+				frame, err := readFrame(ctx, nc2)
 				if err != nil {
 					return err
 				}
@@ -1257,7 +1257,7 @@ func TestDualBrokenCompensatorHelpers(t *testing.T) {
 				if closeArgs.SessionID != active2 {
 					return fmt.Errorf("close_session id = %s, want %s", closeArgs.SessionID, active2)
 				}
-				return writeFrameContext(ctx, nc2, Frame{
+				return writeFrame(ctx, nc2, Frame{
 					Op:   OpCommitClose,
 					Args: CommitSession{SessionID: active2},
 				})

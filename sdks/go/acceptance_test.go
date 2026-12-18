@@ -4,6 +4,7 @@ package mpy6a
 
 import (
 	"bytes"
+	"context"
 	"testing"
 	"time"
 )
@@ -22,7 +23,7 @@ func TestAcceptanceExplicitRepeat(t *testing.T) {
 	finalAppendChunk := bytes.Repeat([]byte{0x10, 0x20, 0x30, 0x40, 0x50}, 480)
 	wantChunks := [][]byte{overwriteChunk, finalAppendChunk}
 
-	session, err := creator.Create(acceptanceCompensatorName, createChunk)
+	session, err := creator.Create(context.Background(), acceptanceCompensatorName, createChunk)
 	if err != nil {
 		t.Fatalf("create session: %v\nshard output:\n%s", err, shard.Output())
 	}
@@ -35,7 +36,7 @@ func TestAcceptanceExplicitRepeat(t *testing.T) {
 	acceptanceMustOverwrite(t, shard, session, overwriteChunk)
 	acceptanceMustAppend(t, shard, session, finalAppendChunk)
 
-	if err := session.Repeat(1); err != nil {
+	if err := session.Repeat(context.Background(), 1); err != nil {
 		t.Fatalf("repeat session: %v\nshard output:\n%s", err, shard.Output())
 	}
 
@@ -63,7 +64,7 @@ func TestAcceptanceAbruptCreatorLoss(t *testing.T) {
 	appendChunk2 := bytes.Repeat([]byte("fill-"), 425)
 	wantChunks := [][]byte{createChunk, appendChunk1, appendChunk2}
 
-	session, err := creator.Create(acceptanceCompensatorName, createChunk)
+	session, err := creator.Create(context.Background(), acceptanceCompensatorName, createChunk)
 	if err != nil {
 		t.Fatalf("create session: %v\nshard output:\n%s", err, shard.Output())
 	}
@@ -71,7 +72,7 @@ func TestAcceptanceAbruptCreatorLoss(t *testing.T) {
 	acceptanceMustAppend(t, shard, session, appendChunk1)
 	acceptanceMustAppend(t, shard, session, appendChunk2)
 
-	if err := creator.Close(); err != nil {
+	if err := creator.Close(context.Background()); err != nil {
 		t.Fatalf("close creator connection: %v\nshard output:\n%s", err, shard.Output())
 	}
 	if creator.Err() == nil {

@@ -2,6 +2,7 @@ package mpy6a
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -23,7 +24,7 @@ func newDeliveryTestConnection(t *testing.T, clk Clock, onError func(error), han
 	c.start(time.Hour)
 	t.Cleanup(func() {
 		_ = serverEnd.Close()
-		c.abandon()
+		c.abandon(context.Background())
 	})
 	return c, serverEnd
 }
@@ -372,7 +373,7 @@ func TestCallbackReentersSDK(t *testing.T) {
 	}
 	callbackDone := make(chan reenterResult, 1)
 	handler := func(_ string, repeats uint64, stored []byte, sess Session) error {
-		err := sess.Append([]byte("from-callback"))
+		err := sess.Append(context.Background(), []byte("from-callback"))
 		callbackDone <- reenterResult{
 			appendErr: err,
 			orig:      sess.OriginalID(),
@@ -415,7 +416,7 @@ func TestCallbackExplicitCloseStopsPulse(t *testing.T) {
 	handlerErr := error(nil)
 	callbackDone := make(chan struct{})
 	handler := func(_ string, _ uint64, _ []byte, sess Session) error {
-		err := sess.Close()
+		err := sess.Close(context.Background())
 		mu.Lock()
 		handlerErr = err
 		mu.Unlock()
@@ -455,7 +456,7 @@ func TestCallbackExplicitRepeatStopsPulse(t *testing.T) {
 	handlerErr := error(nil)
 	callbackDone := make(chan struct{})
 	handler := func(_ string, _ uint64, _ []byte, sess Session) error {
-		err := sess.Repeat(7)
+		err := sess.Repeat(context.Background(), 7)
 		mu.Lock()
 		handlerErr = err
 		mu.Unlock()
@@ -528,7 +529,7 @@ func TestPostReturnAutoPulseSuccessAndNoImplicitDisposition(t *testing.T) {
 	writeServerFrame(t, server, opCommitPulse, wireCommitSession{SessionID: id})
 
 	closeRes := make(chan error, 1)
-	go func() { closeRes <- sess.Close() }()
+	go func() { closeRes <- sess.Close(context.Background()) }()
 	frame = readNextTestFrame(t, server)
 	if frame.Op != opCloseSession || frame.Args.(wireCloseSession).SessionID != id {
 		t.Fatalf("explicit close frame = %+v", frame)
@@ -581,7 +582,7 @@ func TestPostReturnAutoPulseAfterCallbackError(t *testing.T) {
 
 	// Explicit Close still stops it.
 	closeRes := make(chan error, 1)
-	go func() { closeRes <- sess.Close() }()
+	go func() { closeRes <- sess.Close(context.Background()) }()
 	frame = readNextTestFrame(t, server)
 	if frame.Op != opCloseSession || frame.Args.(wireCloseSession).SessionID != id {
 		t.Fatalf("explicit close frame = %+v", frame)

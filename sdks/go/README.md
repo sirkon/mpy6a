@@ -6,10 +6,10 @@ build-time dependency on the Zig tree.
 
 The SDK supports two roles:
 
-- **Direct connections** via `Connect`/`ConnectContext`: create and drive sessions
+- **Direct connections** via `Connect`: create and drive sessions
   on an assigned shard index, and optionally receive compensation deliveries when a
   connection-level compensator name and handler are configured.
-- **Reverse listeners** via `Listen`/`ListenContext`: accept shard-initiated reverse
+- **Reverse listeners** via `Listen`: accept shard-initiated reverse
   connections and handle compensation deliveries for configured compensator names.
 
 ## Package layout and single-public-package rule
@@ -32,14 +32,19 @@ implementation and test file directly under `sdks/go` declares `package mpy6a`.
 Import the package with:
 
 ```go
-import mpy6a "github.com/sirkon/mpy6a/sdks/go"
+import (
+    "context"
+
+    mpy6a "github.com/sirkon/mpy6a/sdks/go"
+)
 ```
 
 ### Direct creator
 
 ```go
+ctx := context.Background()
 mgr := mpy6a.NewClientManager()
-creator, err := mgr.Connect(mpy6a.ConnectOptions{
+creator, err := mgr.Connect(ctx, mpy6a.ConnectOptions{
     Runtime: mpy6a.RuntimeConfig{
         ClientPingTimeoutS:   4,
         ClientPulseRefreshMs: 1000,
@@ -49,20 +54,20 @@ creator, err := mgr.Connect(mpy6a.ConnectOptions{
 if err != nil {
     return err
 }
-defer creator.Close()
+defer creator.Close(ctx)
 
-sess, err := creator.Create("my-compensator", []byte("first chunk"))
+sess, err := creator.Create(ctx, "my-compensator", []byte("first chunk"))
 if err != nil {
     return err
 }
-if err := sess.Append([]byte("second chunk")); err != nil {
+if err := sess.Append(ctx, []byte("second chunk")); err != nil {
     return err
 }
-if err := sess.Overwrite([]byte("replacement chunk")); err != nil {
+if err := sess.Overwrite(ctx, []byte("replacement chunk")); err != nil {
     return err
 }
-// Explicitly queue for compensation, or sess.Close() to delete without compensation.
-if err := sess.Repeat(30); err != nil {
+// Explicitly queue for compensation, or sess.Close(ctx) to delete without compensation.
+if err := sess.Repeat(ctx, 30); err != nil {
     return err
 }
 ```
@@ -78,7 +83,8 @@ deliveries through the same pipeline as reverse connections.
 ### Reverse listener / compensator
 
 ```go
-listener, err := mgr.Listen(mpy6a.ListenOptions{
+ctx := context.Background()
+listener, err := mgr.Listen(ctx, mpy6a.ListenOptions{
     Compensators: []string{"my-compensator"},
     Compensator: func(name string, repeats uint64, stored []byte, sess mpy6a.Session) error {
         // stored is the reassembled stored stream, chunk length prefixes included.
@@ -94,14 +100,14 @@ listener, err := mgr.Listen(mpy6a.ListenOptions{
             _ = chunk
         }
         // Disposition is explicit: returning nil or an error does not close/repeat.
-        return sess.Close() // or sess.Repeat(delayS)
+        return sess.Close(ctx) // or sess.Repeat(ctx, delayS)
     },
     OnError: func(err error) { log.Printf("mpy6a listener error: %v", err) },
 }, mpy6a.Endpoint{Host: "127.0.0.1", Port: 0})
 if err != nil {
     return err
 }
-defer listener.Close()
+defer listener.Close(ctx)
 log.Printf("listening on %s:%d", listener.Addr().Host, listener.Addr().Port)
 ```
 
@@ -152,7 +158,7 @@ cancels earlier. Both handshake directions verify the strict predicates
   index. There is no transparent reconnect, no automatic retry of
   `backpressured`, `no_index_available`, or `not_accepting`, and no resend of
   requests. All returned errors are surfaced to the caller.
-- `SessionCreator.Close()`/`CloseContext()` abandons the connection after a
+- `SessionCreator.Close(ctx)` abandons the connection after a
   best-effort `close_conn`. After a voluntary close of a live connection,
   `SessionCreator.Err()` reports the local closed sentinel (`*LocalError`), never
   nil. A prior transport failure remains the terminal connection error.
@@ -207,7 +213,7 @@ cancels earlier. Both handshake directions verify the strict predicates
 
 ### Listener shutdown
 
-`Listener.Close()`/`CloseContext()`:
+`Listener.Close(ctx)`:
 
 - stops accepting new reverse connections;
 - closes pending greeting sockets and active reverse connections;
@@ -215,8 +221,8 @@ cancels earlier. Both handshake directions verify the strict predicates
 - joins internal I/O, scheduler, and helper goroutines without waiting for user
   callbacks or user `OnError` handlers.
 
-Cancelling the context passed to `ListenContext` triggers the same shutdown. A
-pre-cancelled `CloseContext` returns the context error locally without closing the
+Cancelling the context passed to `Listen` triggers the same shutdown. A
+pre-cancelled `Close` returns the context error locally without closing the
 listener; cancellation after shutdown starts returns the context error while
 shutdown continues in the background.
 
@@ -284,14 +290,8 @@ errors never close or repeat a session.
 
 ## Cancellation semantics
 
-Design-named methods (`Connect`, `Listen`, `Create`, `Append`, `Overwrite`, `Close`,
-`Repeat`) use `context.Background()`. Context variants are:
-
-- `ClientManager.ConnectContext`, `ClientManager.ListenContext`
-- `SessionCreator.CreateContext`, `SessionCreator.CloseContext`
-- `Session.AppendContext`, `Session.OverwriteContext`, `Session.CloseContext`,
-  `Session.RepeatContext`
-- `Listener.CloseContext`
+All transport operations (`Connect`, `Listen`, `Create`, `Append`, `Overwrite`,
+`Close`, `Repeat`) take a context as their first argument.
 
 Semantics:
 
@@ -301,13 +301,13 @@ Semantics:
   pending commit is still consumed. Per-session serialization remains occupied
   until that commit arrives or the connection fails. A late successful commit for
   a cancelled `Close`/`Repeat` still stops pulsing.
-- **Cancelled create cleanup:** if a `CreateContext` that already wrote its
+- **Cancelled create cleanup:** if a `Create` that already wrote its
   `create` frame is cancelled and the `create` later commits successfully, the SDK
   immediately sends `close_session` for the minted session to avoid an orphan
   active session.
-- **Connection cancellation:** `ConnectContext` aborts dialing/handshake and closes
-  the socket once; `ListenContext` cancellation triggers listener shutdown.
-- `CloseContext` cancellation bounds only how long the caller waits for shutdown;
+- **Connection cancellation:** `Connect` aborts dialing/handshake and closes
+  the socket once; `Listen` cancellation triggers listener shutdown.
+- `Close` cancellation bounds only how long the caller waits for shutdown;
   shutdown continues in the background. Pre-cancelled closes return the context
   error without initiating shutdown.
 
