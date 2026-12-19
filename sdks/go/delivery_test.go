@@ -905,6 +905,73 @@ func TestConnectDirectDeliveryRegistration(t *testing.T) {
 	}
 }
 
+func TestConnectionSetCompensatorAfterConnect(t *testing.T) {
+	results := make(chan deliveredResult, 1)
+	opts := pulseTestOptions(newManualClock())
+	opts.CompensatorName = "direct-comp"
+	conn, server := connectTestCreator(t, opts, nil)
+
+	callbackErr := errors.New("first callback")
+	if err := conn.SetCompensator(func(string, uint64, []byte, Session) error {
+		return callbackErr
+	}); err != nil {
+		t.Fatalf("SetCompensator: %v", err)
+	}
+	if err := conn.SetCompensator(func(comp string, repeats uint64, stored []byte, sess Session) error {
+		results <- deliveredResult{
+			compensator: comp,
+			repeats:     repeats,
+			stored:      append([]byte(nil), stored...),
+			session:     sess,
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("SetCompensator replacement: %v", err)
+	}
+
+	id, orig := testSessionID(432), testSessionID(1432)
+	writeDeliveryFrame(t, server, deliveryHead(id, orig, 4, true, []byte("late")))
+	expectDeliveryAck(t, server, id, 0)
+	res := waitTestChan(t, results)
+	if res.compensator != "direct-comp" || res.repeats != 4 || string(res.stored) != "late" {
+		t.Fatalf("delivery result = comp=%q repeats=%d stored=%q", res.compensator, res.repeats, res.stored)
+	}
+	if res.session.OriginalID() != orig || res.session.Repeats() != 4 {
+		t.Fatalf("delivered session metadata: orig=%x repeats=%d", res.session.OriginalID(), res.session.Repeats())
+	}
+}
+
+func TestConnectionSetCompensatorValidation(t *testing.T) {
+	creatorOnly, _ := connectTestCreator(t, pulseTestOptions(newManualClock()), nil)
+	noop := func(string, uint64, []byte, Session) error { return nil }
+	if err := creatorOnly.SetCompensator(noop); err == nil {
+		t.Fatal("SetCompensator on creator-only connection returned nil error")
+	} else {
+		var local *LocalError
+		if !errors.As(err, &local) {
+			t.Fatalf("creator-only SetCompensator error = %T (%v), want *LocalError", err, err)
+		}
+	}
+
+	opts := pulseTestOptions(newManualClock())
+	opts.CompensatorName = "direct-comp"
+	named, _ := connectTestCreator(t, opts, nil)
+	if err := named.SetCompensator(nil); err == nil {
+		t.Fatal("SetCompensator(nil) returned nil error")
+	} else {
+		var local *LocalError
+		if !errors.As(err, &local) {
+			t.Fatalf("nil callback error = %T (%v), want *LocalError", err, err)
+		}
+	}
+	if err := named.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := named.SetCompensator(noop); !errors.Is(err, errClosed) {
+		t.Fatalf("SetCompensator after Close = %v, want closed sentinel", err)
+	}
+}
+
 func TestDeliveryProtocolViolations(t *testing.T) {
 	newViolationCase := func(t *testing.T, setup func(t *testing.T, c *connection, server net.Conn), handler Compensator) (*connection, net.Conn) {
 		t.Helper()

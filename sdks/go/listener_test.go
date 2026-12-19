@@ -454,7 +454,7 @@ func TestDirectDeliveryRegistrationAndCreatorOnly(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 	}
 	select {
-	case <-creatorOnly.(*sessionCreator).conn.Done():
+	case <-creatorOnly.(*directConnection).conn.Done():
 	case <-time.After(2 * time.Second):
 		t.Fatal("creator-only connection did not fail on delivery protocol violation")
 	}

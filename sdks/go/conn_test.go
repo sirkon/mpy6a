@@ -286,7 +286,7 @@ func TestConnectionCloseReturnsClosedSentinel(t *testing.T) {
 	}
 }
 
-func TestSessionCreatorErrFansOutConnectionLoss(t *testing.T) {
+func TestConnectionErrFansOutConnectionLoss(t *testing.T) {
 	clientEnd, serverEnd := net.Pipe()
 	clk := newManualClock()
 	var calls int

@@ -458,7 +458,7 @@ func acceptanceStartListener(t *testing.T, deliveries chan<- acceptanceDelivery,
 	return listener
 }
 
-func acceptanceConnectCreator(t *testing.T, shard *acceptanceShard) SessionCreator {
+func acceptanceConnectCreator(t *testing.T, shard *acceptanceShard) Connection {
 	t.Helper()
 	creator, err := NewClientManager().Connect(context.Background(), ConnectOptions{Runtime: acceptanceRuntime}, shard.endpoint, nil)
 	if err != nil {

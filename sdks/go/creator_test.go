@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-func connectTestCreator(t *testing.T, opts ConnectOptions, clk Clock) (SessionCreator, net.Conn) {
+func connectTestCreator(t *testing.T, opts ConnectOptions, clk Clock) (Connection, net.Conn) {
 	t.Helper()
 	clientEnd, serverEnd := net.Pipe()
 	m := &clientManager{dial: func(ctx context.Context, network, address string) (net.Conn, error) {
@@ -105,7 +105,7 @@ type sessionResult struct {
 	err     error
 }
 
-func startTestCreate(t *testing.T, creator SessionCreator, compensator string, payload []byte) <-chan sessionResult {
+func startTestCreate(t *testing.T, creator Connection, compensator string, payload []byte) <-chan sessionResult {
 	t.Helper()
 	ch := make(chan sessionResult, 1)
 	go func() {
@@ -115,7 +115,7 @@ func startTestCreate(t *testing.T, creator SessionCreator, compensator string, p
 	return ch
 }
 
-func createTestSession(t *testing.T, creator SessionCreator, server net.Conn, compensator string, id U128) Session {
+func createTestSession(t *testing.T, creator Connection, server net.Conn, compensator string, id U128) Session {
 	t.Helper()
 	ch := startTestCreate(t, creator, compensator, nil)
 	frame := readNextTestFrame(t, server)

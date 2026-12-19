@@ -46,9 +46,6 @@ func validateRuntimeConfig(rc RuntimeConfig) error {
 }
 
 func validateConnectOptions(opts ConnectOptions) error {
-	if opts.CompensatorName != "" && opts.Compensator == nil {
-		return localError("compensator name requires a non-nil compensator")
-	}
 	if len(opts.CompensatorName) > maxName {
 		return localError("compensator name exceeds 255 bytes")
 	}
@@ -187,7 +184,7 @@ func (w *handshakeWatch) classify(parent context.Context, err error) error {
 	return &TransportError{Err: err}
 }
 
-func (m *clientManager) Connect(ctx context.Context, opts ConnectOptions, ep Endpoint, omitIndices []uint32) (SessionCreator, error) {
+func (m *clientManager) Connect(ctx context.Context, opts ConnectOptions, ep Endpoint, omitIndices []uint32) (Connection, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -291,11 +288,11 @@ func (m *clientManager) Connect(ctx context.Context, opts ConnectOptions, ep End
 	}
 
 	conn := newConnection(nc, clock, opts.OnError)
-	if opts.CompensatorName != "" && opts.Compensator != nil {
+	if opts.CompensatorName != "" {
 		conn.registerCompensator(opts.CompensatorName, opts.Compensator)
 	}
 	conn.pulseInterval = time.Duration(pulseMs) * time.Millisecond
-	creator := &sessionCreator{
+	connHandle := &directConnection{
 		conn:                conn,
 		indexID:             uint32(result.IndexID),
 		numIndexes:          result.NumIndexes,
@@ -307,5 +304,5 @@ func (m *clientManager) Connect(ctx context.Context, opts ConnectOptions, ep End
 	}
 	handedOff = true
 	conn.start(time.Duration(pingS) * time.Second)
-	return creator, nil
+	return connHandle, nil
 }

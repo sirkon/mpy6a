@@ -16,9 +16,9 @@ const closeConnBestEffortTimeout = 100 * time.Millisecond
 // cannot be queued because the connection has already been closed.
 var errConnectionClosed = errors.New("mpy6a: connection closed")
 
-// errClosedCreator is the local sentinel returned by SessionCreator.Err after
+// errClosedConnection is the local sentinel returned by Connection.Err after
 // a voluntary Close.
-var errClosedCreator = &LocalError{Err: errClosed}
+var errClosedConnection = &LocalError{Err: errClosed}
 
 // onceConn makes Close idempotent across handshake watchers, listener
 // teardown, and connection failure paths so each socket is closed exactly once.
@@ -336,7 +336,7 @@ func (c *connection) fail(err error) error {
 	c.failOnce.Do(func() {
 		c.errMu.Lock()
 		if c.closing {
-			err = errClosedCreator
+			err = errClosedConnection
 		}
 		c.terminalErr = err
 		c.errMu.Unlock()
@@ -832,7 +832,7 @@ func (c *connection) startShutdown(term error, voluntary bool) {
 					_ = c.send(ctx, opCloseConn, wireEmpty{})
 					cancel()
 				}
-				c.fail(errClosedCreator)
+				c.fail(errClosedConnection)
 				c.wg.Wait()
 				c.tasks.stopAndWait()
 			}()
@@ -848,7 +848,7 @@ func (c *connection) startShutdown(term error, voluntary bool) {
 }
 
 func (c *connection) startVoluntaryShutdown() {
-	c.startShutdown(errClosedCreator, true)
+	c.startShutdown(errClosedConnection, true)
 }
 
 // abandon performs a voluntary close but allows the caller to stop waiting when

@@ -704,7 +704,7 @@ func compensationConnectDirectCompensator(
 	label string,
 	deliveries chan<- acceptanceDelivery,
 	errs chan<- error,
-) SessionCreator {
+) Connection {
 	t.Helper()
 	opts := ConnectOptions{
 		CompensatorName: acceptanceCompensatorName,

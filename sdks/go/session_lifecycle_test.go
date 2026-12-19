@@ -167,7 +167,7 @@ func lifecycleSyncReplicasBeforeKill(
 	t *testing.T,
 	cfg *clusterConfig,
 	sup *clusterSupervisor,
-	creator SessionCreator,
+	creator Connection,
 	lostHost int,
 ) {
 	t.Helper()
@@ -324,7 +324,7 @@ func lifecycleConnectCreator(
 	cfg *clusterConfig,
 	sup *clusterSupervisor,
 	hostIndex int,
-) SessionCreator {
+) Connection {
 	t.Helper()
 	endpoint := cfg.hosts[hostIndex].endpoint
 	creator, err := NewClientManager().Connect(context.Background(), ConnectOptions{Runtime: cfg.runtimeConfig()}, endpoint, nil)

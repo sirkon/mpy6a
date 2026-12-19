@@ -338,7 +338,7 @@ func TestCreatorOnErrorReentrantClose(t *testing.T) {
 		return callbackErr
 	}
 	onErrorCh := make(chan error, 1)
-	var creator SessionCreator
+	var creator Connection
 	var once sync.Once
 	opts.OnError = func(err error) {
 		once.Do(func() {
@@ -683,7 +683,7 @@ func isClosed(ch <-chan struct{}) bool {
 	}
 }
 
-func waitTerminalError(t *testing.T, creator SessionCreator) error {
+func waitTerminalError(t *testing.T, creator Connection) error {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
 	for {
@@ -904,7 +904,7 @@ func TestConnectDialDeadlineStopsTimerAndTimesOut(t *testing.T) {
 	opts := pulseTestOptions(clk)
 	opts.Runtime.Clock = clk
 	type result struct {
-		creator SessionCreator
+		creator Connection
 		err     error
 	}
 	resCh := make(chan result, 1)

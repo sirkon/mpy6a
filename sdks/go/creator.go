@@ -36,8 +36,8 @@ func validateOverwriteArgs(sessionID U128, payload []byte) error {
 	return validatePayloadCapacity(opOverwrite, args, payload, "overwrite")
 }
 
-// sessionCreator is the connection-backed SessionCreator handle.
-type sessionCreator struct {
+// directConnection is the connection-backed Connection handle.
+type directConnection struct {
 	conn                *connection
 	indexID             uint32
 	numIndexes          uint16
@@ -49,15 +49,29 @@ type sessionCreator struct {
 	nextCorr            atomic.Uint64
 }
 
-func (c *sessionCreator) Index() uint32 {
+func (c *directConnection) Index() uint32 {
 	return c.indexID
 }
 
-func (c *sessionCreator) Err() error {
+func (c *directConnection) Err() error {
 	return c.conn.Err()
 }
 
-func (c *sessionCreator) Close(ctx context.Context) error {
+func (c *directConnection) SetCompensator(callback Compensator) error {
+	if callback == nil {
+		return localError("compensator callback is nil")
+	}
+	if c.opts.CompensatorName == "" {
+		return localError("connection has no handshake compensator name")
+	}
+	if err := c.conn.Err(); err != nil {
+		return err
+	}
+	c.conn.registerCompensator(c.opts.CompensatorName, callback)
+	return nil
+}
+
+func (c *directConnection) Close(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -67,7 +81,7 @@ func (c *sessionCreator) Close(ctx context.Context) error {
 	return c.conn.abandon(ctx)
 }
 
-func (c *sessionCreator) Create(ctx context.Context, compensator string, payload []byte) (Session, error) {
+func (c *directConnection) Create(ctx context.Context, compensator string, payload []byte) (Session, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -138,7 +152,7 @@ func (c *sessionCreator) Create(ctx context.Context, compensator string, payload
 // cleanupCancelledCreate consumes the late commit_create for a post-write
 // cancelled create. If it committed successfully, it immediately closes the
 // otherwise-orphaned active session.
-func (c *sessionCreator) cleanupCancelledCreate(req *pendingRequest) {
+func (c *directConnection) cleanupCancelledCreate(req *pendingRequest) {
 	c.conn.tasks.spawn(func() {
 		select {
 		case res := <-req.done:

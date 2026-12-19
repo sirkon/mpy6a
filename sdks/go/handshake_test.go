@@ -79,11 +79,6 @@ func TestConnectValidation(t *testing.T) {
 			ep:   Endpoint{Host: "127.0.0.1", Port: 0},
 		},
 		{
-			name: "compensator name without handler",
-			opts: ConnectOptions{CompensatorName: "comp-A"},
-			ep:   validEndpoint(),
-		},
-		{
 			name: "compensator name too long",
 			opts: ConnectOptions{
 				CompensatorName: string(make([]byte, 256)),
@@ -210,7 +205,7 @@ func TestConnectHandshakeSuccess(t *testing.T) {
 	if err := creator.Err(); err != nil {
 		t.Fatalf("Err() = %v, want nil", err)
 	}
-	sc, ok := creator.(*sessionCreator)
+	sc, ok := creator.(*directConnection)
 	if !ok {
 		t.Fatalf("creator type = %T", creator)
 	}
@@ -445,7 +440,7 @@ func TestConnectCancellationDuringHandshake(t *testing.T) {
 	}()
 
 	type result struct {
-		creator SessionCreator
+		creator Connection
 		err     error
 	}
 	resultCh := make(chan result, 1)
@@ -475,7 +470,7 @@ func TestConnectCancellationDuringDial(t *testing.T) {
 	}}
 	ctx, cancel := context.WithCancel(context.Background())
 	type result struct {
-		creator SessionCreator
+		creator Connection
 		err     error
 	}
 	resultCh := make(chan result, 1)
@@ -512,7 +507,7 @@ func TestHandshakeDeadlineFiveSeconds(t *testing.T) {
 	}()
 
 	type result struct {
-		creator SessionCreator
+		creator Connection
 		err     error
 	}
 	resultCh := make(chan result, 1)

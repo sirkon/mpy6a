@@ -31,7 +31,7 @@ The SDK supports two connection roles:
   shard index.
 - **Reverse connections** accepted by `Listen`, used to receive compensation deliveries dialed by
   a shard. Reverse capability is optional for an SDK deployment; a deployment may run only session
-  creators or only compensators.
+  session creators or only compensators.
 
 The SDK maps directly onto the wire protocol:
 
@@ -49,7 +49,7 @@ The SDK maps directly onto the wire protocol:
   followed by chunk bytes. The server cap is `session_max_bytes`, default 16384 stored bytes.
 - `Session.Close()` maps to `close_session`, deleting the session without compensation.
   `Session.Repeat(delayS)` maps to `repeat`, removing the session from the active set and placing
-  it in the compensation queue. Closing a `SessionCreator` connection causes the shard to queue all
+  it in the compensation queue. Closing a `Connection` causes the shard to queue all
   active sessions for compensation; it does not delete them.
 - Compensation delivery frames carry the newly minted active session id, `original_id`,
   `repeats`, `seq_id`, `final`, and a payload slice of the stored byte stream including chunk
@@ -89,9 +89,11 @@ type RuntimeConfig struct {
 type ConnectOptions struct {
 	// Connection-level compensator name sent in `handshake`; empty for creator-only connections.
 	// Non-empty makes this connection eligible for compensation delivery for that name.
-	// Does not restrict SessionCreator.Create.
+	// Does not restrict Connection.Create.
 	CompensatorName string
-	// Optional handler required when CompensatorName is non-empty and deliveries are wanted.
+	// Optional handler for delivered sessions. It may also be installed or replaced
+	// later with Connection.SetCompensator; a handler must be installed before a
+	// delivery arrives.
 	Compensator Compensator
 	// Optional liveness defaults/overrides.
 	Runtime RuntimeConfig
@@ -114,7 +116,7 @@ type BusyReporter interface {
 
 type ClientManager interface {
 	// Direct connection. omitIndices are excluded in handshake.
-	Connect(opts ConnectOptions, ep Endpoint, omitIndices []uint32) !SessionCreator
+	Connect(opts ConnectOptions, ep Endpoint, omitIndices []uint32) !Connection
 	// Reverse listener; returns immediately with a closeable handle.
 	Listen(opts ListenOptions, ep Endpoint) !Listener
 }
@@ -125,13 +127,18 @@ type Listener interface {
 	Addr() Endpoint
 }
 
-type SessionCreator interface {
+type Connection interface {
 	BusyReporter
 	// Assigned index id from handshake_result.
 	Index() uint32
 
 	// Per-session compensator name is mandatory and non-empty; payload is one chunk.
 	Create(compensator string, payload []byte) !Session
+
+	// Installs or replaces the compensation callback for the compensator name
+	// declared in the handshake. Rejected for creator-only connections that
+	// declared no name.
+	SetCompensator(callback Compensator) !_
 
 	// Non-blocking poll of the terminal connection error; nil while the connection is live.
 	Err() !_
@@ -205,7 +212,7 @@ Every session operation that produces a commit frame is synchronous from the cal
 it returns success or a typed error after the matching commit frame is processed. `Create` returns
 `(Session, error)` directly.
 
-`SessionCreator.Err()` is a non-blocking poll of the terminal connection error: it returns nil
+`Connection.Err()` is a non-blocking poll of the terminal connection error: it returns nil
 while the connection is live and the transport error after the connection fails. It does not report
 the last per-operation error.
 
@@ -215,7 +222,7 @@ the last per-operation error.
   callers control retry policy.
 - Mutating operations are serialized per `Session` inside the SDK; `pulse` is exempt.
 - Distinct sessions may pipeline concurrently on one connection.
-- `ClientManager`, `SessionCreator`, `Session`, and `Listener` are safe for concurrent use.
+- `ClientManager`, `Connection`, `Session`, and `Listener` are safe for concurrent use.
 - Caller-driven cancellation is supported where the language provides it.
 
 ### 4.3 Error taxonomy
@@ -271,15 +278,19 @@ serves every name in `ListenOptions.Compensators`. `Close()` stops accepting new
 connections and drains or cancels in-flight connections. A reverse greeting requesting a name not
 in the configured set is rejected with `unsupported_compensator`.
 
-Delivery handlers are restricted to `Listen` by default. A direct `Connect` connection receives
-compensation deliveries only when a non-empty `ConnectOptions.CompensatorName` is configured
-together with a handler. A creator-only connection with an empty handshake name never receives
-deliveries.
+Compensation deliveries do not require a separate compensation channel: any direct `Connect`
+connection whose handshake announced a non-empty `CompensatorName` is eligible for deliveries for
+that name, whether it also creates sessions or is opened solely as a dedicated compensator
+connection. Reverse connections accepted by `Listen` remain an alternative for shards that dial
+the compensator. The callback may be supplied in `ConnectOptions.Compensator` or installed (and
+replaced) later with `Connection.SetCompensator`; it must be installed before the first delivery
+arrives. A creator-only connection with an empty handshake name never receives deliveries, and
+calling `SetCompensator` on it is a local error.
 
 The connection-level `CompensatorName` and per-session create name are independent:
 
 - `ConnectOptions.CompensatorName` selects the connection's pooling and delivery identity; it does
-  not restrict `SessionCreator.Create`.
+  not restrict `Connection.Create`.
 - A direct connection announcing `CompensatorName = "A"` may call `Create("B", payload)` for any
   configured compensator `"B"`, just like a creator-only connection.
 - `Create` validates only that its `compensator` argument is non-empty; whether the name is
@@ -291,11 +302,11 @@ The connection-level `CompensatorName` and per-session create name are independe
 
 ### 6.1 Connection lifecycle
 
-A `SessionCreator` is bound to one physical connection and assigned index. There is no transparent
+A `Connection` is bound to one physical connection and assigned index. There is no transparent
 reconnect and no automatic retry of `no_index_available` or `not_accepting`. On connection loss,
-all `Session` handles owned by that creator fail terminally with a transport error.
+all `Session` handles owned by that connection fail terminally with a transport error.
 
-`SessionCreator.Close()` abandons the connection; the shard queues its active sessions for
+`Connection.Close()` abandons the connection; the shard queues its active sessions for
 compensation (`attempted = false`, due `now + compensation_delay`). `Session.Close()` deletes a
 single session without compensation.
 
@@ -322,7 +333,7 @@ Both compensator-capable handles expose `ReportBusy(cpu, io, mem f32, force Busy
 
 - `Listener.ReportBusy` reports local load to every live reverse-compensation connection accepted
   by that listener.
-- `SessionCreator.ReportBusy` sends the report on its single direct connection and requires a
+- `Connection.ReportBusy` sends the report on its single direct connection and requires a
   non-empty handshake compensator name; calling it on a creator-only connection is a local
   argument/state error.
 - The SDK performs no automatic metric collection. A connection that never reports is green.
@@ -343,7 +354,7 @@ Two scenarios are mandatory behavioral requirements:
    overwrite chunks, call `Session.Repeat(delayS)`, then wait for the shard's reverse dial to the
    `Listener`, callback invocation, and reconstructed data. Finish by calling `Session.Close()` on
    the delivered handle.
-2. **Abrupt creator loss:** create and fill a session, then close or kill the creator connection
+2. **Abrupt connection loss:** create and fill a session, then close or kill the creator connection
    (or send `close_conn`) while the compensator listener remains active. Wait for the shard to
    reverse-dial after its connection-loss queueing pass and `compensation_delay`. An abrupt TCP
    disconnect or `close_conn` queues active sessions on the next shard pass with due time

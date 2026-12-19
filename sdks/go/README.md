@@ -39,12 +39,12 @@ import (
 )
 ```
 
-### Direct creator
+### Direct connection
 
 ```go
 ctx := context.Background()
 mgr := mpy6a.NewClientManager()
-creator, err := mgr.Connect(ctx, mpy6a.ConnectOptions{
+conn, err := mgr.Connect(ctx, mpy6a.ConnectOptions{
     Runtime: mpy6a.RuntimeConfig{
         ClientPingTimeoutS:   4,
         ClientPulseRefreshMs: 1000,
@@ -54,9 +54,9 @@ creator, err := mgr.Connect(ctx, mpy6a.ConnectOptions{
 if err != nil {
     return err
 }
-defer creator.Close(ctx)
+defer conn.Close(ctx)
 
-sess, err := creator.Create(ctx, "my-compensator", []byte("first chunk"))
+sess, err := conn.Create(ctx, "my-compensator", []byte("first chunk"))
 if err != nil {
     return err
 }
@@ -72,13 +72,19 @@ if err := sess.Repeat(ctx, 30); err != nil {
 }
 ```
 
-`creator.Index()` returns the zero-based index assigned by the handshake. `Create`
+`conn.Index()` returns the zero-based index assigned by the handshake. `Create`
 requires a non-empty per-session compensator name; the connection-level
 `ConnectOptions.CompensatorName` is independent and does not restrict `Create`.
 A connection with an empty handshake compensator name is creator-only and never
-receives compensation deliveries. A non-empty handshake name requires a non-nil
-`ConnectOptions.Compensator` and makes the direct connection eligible for
-deliveries through the same pipeline as reverse connections.
+receives compensation deliveries.
+
+Compensation does not need a separate channel: a direct connection with a
+non-empty handshake compensator name can receive deliveries for that name on the
+same connection used for sessions, or on a dedicated connection opened only for
+compensation. Pass `ConnectOptions.Compensator` at connect time or install/replace
+the callback later with `conn.SetCompensator(...)` before any delivery arrives.
+`SetCompensator` is rejected with `LocalError` on a creator-only connection. Reverse
+connections accepted by `Listener` remain an alternative delivery path.
 
 ### Reverse listener / compensator
 
@@ -116,15 +122,15 @@ when port 0 was requested.
 
 ### Busy reporting
 
-Both `Listener` and `SessionCreator` implement `BusyReporter`:
+Both `Listener` and `Connection` implement `BusyReporter`:
 
 ```go
-err := creator.ReportBusy(0.25, 0.5, 0.75, mpy6a.BusyForce(0))
+err := conn.ReportBusy(0.25, 0.5, 0.75, mpy6a.BusyForce(0))
 ```
 
 - `Listener.ReportBusy` broadcasts a `busy` frame to every live reverse connection
   accepted by that listener.
-- `SessionCreator.ReportBusy` sends on the direct connection and requires a
+- `Connection.ReportBusy` sends on the direct connection and requires a
   non-empty handshake compensator name; creator-only connections return a
   `LocalError`.
 - Fractions must be finite `float32` values in `0..1`; force must be `0..3`
@@ -152,18 +158,18 @@ cancels earlier. Both handshake directions verify the strict predicates
 
 ## Lifecycle and ownership rules
 
-### Connections and creators
+### Connections
 
-- A `SessionCreator` is bound to one physical TCP connection and one assigned shard
+- A `Connection` is bound to one physical TCP connection and one assigned shard
   index. There is no transparent reconnect, no automatic retry of
   `backpressured`, `no_index_available`, or `not_accepting`, and no resend of
   requests. All returned errors are surfaced to the caller.
-- `SessionCreator.Close(ctx)` abandons the connection after a
+- `Connection.Close(ctx)` abandons the connection after a
   best-effort `close_conn`. After a voluntary close of a live connection,
-  `SessionCreator.Err()` reports the local closed sentinel (`*LocalError`), never
+  `Connection.Err()` reports the local closed sentinel (`*LocalError`), never
   nil. A prior transport failure remains the terminal connection error.
 - On connection loss, one terminal error is fanned out to all pending operations,
-  session handles, and `SessionCreator.Err()` owned by that connection.
+  session handles, and `Connection.Err()` owned by that connection.
 - Connection failure also clears incomplete delivery reassembly state.
 
 ### Sessions and payloads
@@ -181,7 +187,7 @@ cancels earlier. Both handshake directions verify the strict predicates
 - `Session.Close()` maps to `close_session` (delete without compensation).
   `Session.Repeat(delayS)` maps to `repeat` and requires `delayS > 0`; `Repeat(0)` is
   rejected locally with `LocalError`.
-- `SessionCreator.Close()` does not close individual sessions; active sessions are
+- `Connection.Close()` does not close individual sessions; active sessions are
   queued for compensation by the shard when the connection closes.
 
 ### Compensation deliveries and callback ownership
@@ -235,7 +241,7 @@ All exported error categories support `errors.Is` and `errors.As`.
 | `*ProtocolError` | Protocol refusal from the shard. Carries raw `Code uint16`, raw `Description string`, `Repeatable bool`, and `Closes bool`. |
 | `*TransportError` | I/O or transport failure; wraps the underlying cause via `Unwrap`. |
 | `*TimeoutError` | Timeout or expired deadline, including the 5-second handshake deadline and client liveness failure; wraps its cause. |
-| `*LocalError` | Local argument/state failure, including the closed-creator sentinel, invalid busy arguments, payload/argument validation, and listener-closed errors; wraps its cause. |
+| `*LocalError` | Local argument/state failure, including the closed-connection sentinel, invalid busy arguments, payload/argument validation, and listener-closed errors; wraps its cause. |
 | `*CodecError` | Malformed frames or protocol violations. `Code` retains the wire error code where one exists (`protocol_error` for framing/decoding defects, or the mismatch code for handshake timeout predicate failures); zero means no wire code. |
 
 `ProtocolError` preserves unknown numeric codes unchanged:
@@ -267,7 +273,7 @@ errors never close or repeat a session.
 
 ## Concurrency guarantees
 
-- `ClientManager`, `SessionCreator`, `Session`, and `Listener` are safe for
+- `ClientManager`, `Connection`, `Session`, and `Listener` are safe for
   concurrent use.
 - Each connection has one read loop, one serialized write loop, one liveness loop,
   and one connection-owned pulse scheduler. Frame writes are serialized per
@@ -278,7 +284,7 @@ errors never close or repeat a session.
   pipeline concurrently on one connection.
 - Requests are matched by correlation id for `create` and by session id plus commit
   operation kind for mutations; `commit_pulse` never satisfies a mutation wait.
-- `SessionCreator.Create` supports concurrent pipelined creates matched by
+- `Connection.Create` supports concurrent pipelined creates matched by
   correlation id.
 - The read loop never runs a user callback and never waits for callback
   completion. User callbacks and `OnError` handlers are never invoked while an

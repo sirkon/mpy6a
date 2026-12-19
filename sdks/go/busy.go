@@ -35,7 +35,7 @@ func busyArgs(cpu, io, mem float32, force BusyForce) wireBusy {
 // ReportBusy sends a busy frame on the direct connection. It is only legal
 // when the connection handshake declared a non-empty compensator name;
 // creator-only connections return a LocalError and send nothing.
-func (c *sessionCreator) ReportBusy(cpu, io, mem float32, force BusyForce) error {
+func (c *directConnection) ReportBusy(cpu, io, mem float32, force BusyForce) error {
 	if err := validateBusyArgs(cpu, io, mem, force); err != nil {
 		return err
 	}

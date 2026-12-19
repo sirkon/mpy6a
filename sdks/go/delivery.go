@@ -38,9 +38,9 @@ func newDeliveryManager(conn *connection) *deliveryManager {
 }
 
 // registerCompensator installs the declared/confirmed compensator name and
-// callback used for inbound compensation deliveries on this connection. It is
-// the internal registration hook wired by the Phase 5 listener and direct
-// connection setup.
+// optional callback used for inbound compensation deliveries on this connection.
+// It is the internal registration hook wired by the listener, direct connection
+// setup, and Connection.SetCompensator.
 func (m *deliveryManager) registerCompensator(name string, callback Compensator) {
 	m.mu.Lock()
 	m.compensatorName = name
@@ -58,7 +58,8 @@ func (m *deliveryManager) clear() {
 
 // registerCompensator is the connection-level hook for wiring the delivery
 // consumer. Direct and reverse handshakes call it once the compensator name is
-// confirmed; tests use it to script delivery frames on a live connection.
+// confirmed, and Connection.SetCompensator calls it to install or replace the
+// callback. Tests use it to script delivery frames on a live connection.
 func (c *connection) registerCompensator(name string, callback Compensator) {
 	if c.delivery != nil {
 		c.delivery.registerCompensator(name, callback)

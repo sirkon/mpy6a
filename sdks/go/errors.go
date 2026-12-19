@@ -87,7 +87,7 @@ func (e *TimeoutError) Unwrap() error {
 }
 
 // LocalError represents local argument or state failures, including the
-// closed-creator sentinel, invalid busy reporting arguments, and listener
+// closed-connection sentinel, invalid busy reporting arguments, and listener
 // shutdown errors. The wrapped cause is available through Unwrap.
 type LocalError struct {
 	Err error
@@ -156,7 +156,7 @@ func (e *CodecError) Is(target error) bool {
 	return e.Err != nil && errors.Is(e.Err, t.Err)
 }
 
-var errClosed = errors.New("session creator closed")
+var errClosed = errors.New("connection closed")
 
 func localError(msg string) error {
 	return &LocalError{Err: errors.New(msg)}

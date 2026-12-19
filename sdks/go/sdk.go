@@ -47,7 +47,7 @@ type BusyReporter interface {
 
 // ClientManager creates direct connections and reverse listeners.
 type ClientManager interface {
-	Connect(ctx context.Context, opts ConnectOptions, ep Endpoint, omitIndices []uint32) (SessionCreator, error)
+	Connect(ctx context.Context, opts ConnectOptions, ep Endpoint, omitIndices []uint32) (Connection, error)
 	Listen(ctx context.Context, opts ListenOptions, ep Endpoint) (Listener, error)
 }
 
@@ -58,11 +58,17 @@ type Listener interface {
 	Close(ctx context.Context) error
 }
 
-// SessionCreator creates sessions on its assigned shard index.
-type SessionCreator interface {
+// Connection is a direct shard connection bound to its assigned shard index.
+// It creates and drives sessions, and can also receive compensation deliveries
+// when its handshake declared a non-empty compensator name.
+type Connection interface {
 	BusyReporter
 	Index() uint32
 	Create(ctx context.Context, compensator string, payload []byte) (Session, error)
+	// SetCompensator installs or replaces the compensation callback for the
+	// compensator name declared in the handshake. It is rejected for a
+	// creator-only connection that declared no name.
+	SetCompensator(callback Compensator) error
 	Err() error
 	Close(ctx context.Context) error
 }
@@ -116,11 +122,11 @@ var (
 	_ Timer  = (*realTimer)(nil)
 	_ Ticker = (*realTicker)(nil)
 
-	_ ClientManager  = (*clientManager)(nil)
-	_ Listener       = (*listener)(nil)
-	_ SessionCreator = (*sessionCreator)(nil)
-	_ Session        = (*session)(nil)
-	_ BusyReporter   = (*listener)(nil)
-	_ BusyReporter   = (*sessionCreator)(nil)
-	_ ChunkIterator  = (*chunkIterator)(nil)
+	_ ClientManager = (*clientManager)(nil)
+	_ Listener      = (*listener)(nil)
+	_ Connection    = (*directConnection)(nil)
+	_ Session       = (*session)(nil)
+	_ BusyReporter  = (*listener)(nil)
+	_ BusyReporter  = (*directConnection)(nil)
+	_ ChunkIterator = (*chunkIterator)(nil)
 )
