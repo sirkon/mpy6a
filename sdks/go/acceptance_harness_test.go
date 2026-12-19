@@ -538,27 +538,22 @@ func acceptanceVerifyDelivery(
 	}
 
 	it := Chunks(d.stored)
-	for i, wantChunk := range wantChunks {
-		payload, ok, err := it.Next()
-		if err != nil {
-			t.Fatalf("Chunks.Next chunk %d: %v", i, err)
+	i := 0
+	for payload := range it.Iter() {
+		if i >= len(wantChunks) {
+			t.Fatalf("Chunks returned unexpected extra chunk of %d bytes: %x", len(payload), payload)
 		}
-		if !ok {
-			t.Fatalf("Chunks ended before chunk %d (want %d bytes)", i, len(wantChunk))
-		}
+		wantChunk := wantChunks[i]
 		if !bytes.Equal(payload, wantChunk) {
 			t.Fatalf("Chunks chunk %d = %x, want %x", i, payload, wantChunk)
 		}
-	}
-	payload, ok, err := it.Next()
-	if err != nil {
-		t.Fatalf("Chunks.Next after expected chunks: %v", err)
-	}
-	if ok {
-		t.Fatalf("Chunks returned unexpected extra chunk of %d bytes: %x", len(payload), payload)
+		i++
 	}
 	if err := it.Err(); err != nil {
 		t.Fatalf("Chunks.Err = %v", err)
+	}
+	if i < len(wantChunks) {
+		t.Fatalf("Chunks ended before chunk %d (want %d bytes)", i, len(wantChunks[i]))
 	}
 }
 

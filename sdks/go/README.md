@@ -95,15 +95,11 @@ listener, err := mgr.Listen(ctx, mpy6a.ListenOptions{
     Compensator: func(name string, repeats uint64, stored []byte, sess mpy6a.Session) error {
         // stored is the reassembled stored stream, chunk length prefixes included.
         it := mpy6a.Chunks(stored)
-        for {
-            chunk, ok, err := it.Next()
-            if err != nil {
-                return err
-            }
-            if !ok {
-                break
-            }
+        for chunk := range it.Iter() {
             _ = chunk
+        }
+        if err := it.Err(); err != nil {
+            return err
         }
         // Disposition is explicit: returning nil or an error does not close/repeat.
         return sess.Close(ctx) // or sess.Repeat(ctx, delayS)
@@ -213,9 +209,10 @@ cancels earlier. Both handshake directions verify the strict predicates
 - Ownership of each delivery's assembled `stored` buffer transfers to the callback.
   Callbacks may retain `stored` and slices returned by `Chunks`; the SDK will not
   mutate or reuse them.
-- `Chunks(stored)` is a zero-allocation iterator over `[uvarint(len)][chunk]`
-  entries: each payload aliases `stored`. Empty chunks are supported and malformed
-  streams are reported through `Next`/`Err` as `CodecError`.
+- `Chunks(stored)` iterates over `[uvarint(len)][chunk]` entries with zero
+  allocation per chunk: each yielded payload aliases `stored`. Empty chunks are
+  supported. Malformed streams terminate iteration and are reported through `Err`
+  as `CodecError`.
 
 ### Listener shutdown
 

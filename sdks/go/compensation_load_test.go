@@ -168,30 +168,25 @@ func compensationWaitDelivered(
 func compensationAssertChunks(t *testing.T, label string, stored []byte, wantChunks [][]byte) {
 	t.Helper()
 	it := Chunks(stored)
-	for i, want := range wantChunks {
-		payload, ok, err := it.Next()
-		if err != nil {
-			t.Fatalf("%s: Chunks.Next chunk %d: %v", label, i, err)
+	i := 0
+	for payload := range it.Iter() {
+		if i >= len(wantChunks) {
+			t.Fatalf("%s: Chunks returned unexpected extra chunk of %d bytes: %x", label, len(payload), payload)
 		}
-		if !ok {
-			t.Fatalf("%s: Chunks ended before chunk %d (want %d bytes)", label, i, len(want))
-		}
+		want := wantChunks[i]
 		if !bytes.Equal(payload, want) {
 			t.Fatalf(
 				"%s: Chunks chunk %d differs: got %d bytes, want %d bytes\ngot:  %x\nwant: %x",
 				label, i, len(payload), len(want), payload, want,
 			)
 		}
-	}
-	payload, ok, err := it.Next()
-	if err != nil {
-		t.Fatalf("%s: Chunks.Next after expected chunks: %v", label, err)
-	}
-	if ok {
-		t.Fatalf("%s: Chunks returned unexpected extra chunk of %d bytes: %x", label, len(payload), payload)
+		i++
 	}
 	if err := it.Err(); err != nil {
 		t.Fatalf("%s: Chunks.Err = %v", label, err)
+	}
+	if i < len(wantChunks) {
+		t.Fatalf("%s: Chunks ended before chunk %d (want %d bytes)", label, i, len(wantChunks[i]))
 	}
 }
 

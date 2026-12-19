@@ -136,15 +136,8 @@ func TestChunks(t *testing.T) {
 	stored := []byte{0x03, 'a', 'b', 'c', 0x00, 0x05, 'h', 'e', 'l', 'l', 'o'}
 	it := Chunks(stored)
 	var got [][]byte
-	for {
-		payload, ok, err := it.Next()
-		if err != nil {
-			t.Fatalf("Next: %v", err)
-		}
-		if !ok {
-			break
-		}
-		got = append(got, payload)
+	for chunk := range it.Iter() {
+		got = append(got, chunk)
 	}
 	if err := it.Err(); err != nil {
 		t.Fatalf("Err: %v", err)
@@ -162,8 +155,20 @@ func TestChunks(t *testing.T) {
 		t.Fatal("payload does not alias stored buffer")
 	}
 
-	if _, ok, err := Chunks(stored).Next(); err != nil || !ok {
-		t.Fatalf("first Next() = ok %v, err %v", ok, err)
+	// Repeated Iter after clean EOF yields nothing and Err stays nil.
+	for chunk := range it.Iter() {
+		t.Fatalf("repeated Iter after clean EOF yielded %q", chunk)
+	}
+	if err := it.Err(); err != nil {
+		t.Fatalf("Err after clean EOF = %v", err)
+	}
+
+	first := Chunks(stored)
+	for chunk := range first.Iter() {
+		if !bytes.Equal(chunk, []byte("abc")) {
+			t.Fatalf("first Iter chunk = %q, want abc", chunk)
+		}
+		break
 	}
 
 	for _, bad := range [][]byte{
@@ -172,14 +177,135 @@ func TestChunks(t *testing.T) {
 		{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01}, // overflow
 	} {
 		it := Chunks(bad)
-		if _, ok, err := it.Next(); ok || err == nil {
-			t.Fatalf("malformed stream %x: ok=%v err=%v", bad, ok, err)
+		for chunk := range it.Iter() {
+			t.Fatalf("malformed stream %x yielded %q", bad, chunk)
 		}
+		err := it.Err()
 		var codec *CodecError
-		if !errors.As(it.Err(), &codec) {
-			t.Fatalf("malformed stream %x: Err() = %v, want CodecError", bad, it.Err())
+		if !errors.As(err, &codec) {
+			t.Fatalf("malformed stream %x: Err() = %v, want CodecError", bad, err)
+		}
+		if got := it.Err(); got != err {
+			t.Fatalf("malformed stream %x: repeated Err() = %v, want %v", bad, got, err)
+		}
+		for chunk := range it.Iter() {
+			t.Fatalf("malformed stream %x: Iter after error yielded %q", bad, chunk)
+		}
+		if got := it.Err(); got != err {
+			t.Fatalf("malformed stream %x: Err() after Iter = %v, want %v", bad, got, err)
 		}
 	}
+}
+
+func TestChunksIterStateful(t *testing.T) {
+	// Early break advances past the yielded chunk, and later Iter calls
+	// resume from the current offset rather than restarting from zero.
+	t.Run("resume after break", func(t *testing.T) {
+		stream := append(chunkEncode([]byte("one")), chunkEncode([]byte("two"))...)
+		stream = append(stream, chunkEncode([]byte("three"))...)
+		it := Chunks(stream)
+
+		var first []byte
+		for chunk := range it.Iter() {
+			first = chunk
+			break
+		}
+		if string(first) != "one" {
+			t.Fatalf("first chunk = %q, want one", first)
+		}
+		if err := it.Err(); err != nil {
+			t.Fatalf("Err after break = %v", err)
+		}
+
+		var second []byte
+		for chunk := range it.Iter() {
+			second = chunk
+			break
+		}
+		if string(second) != "two" {
+			t.Fatalf("second chunk = %q, want two", second)
+		}
+		if err := it.Err(); err != nil {
+			t.Fatalf("Err after second break = %v", err)
+		}
+
+		var rest [][]byte
+		for chunk := range it.Iter() {
+			rest = append(rest, chunk)
+		}
+		if len(rest) != 1 || string(rest[0]) != "three" {
+			t.Fatalf("remaining chunks = %q, want [three]", rest)
+		}
+		if err := it.Err(); err != nil {
+			t.Fatalf("Err after clean end = %v", err)
+		}
+
+		for chunk := range it.Iter() {
+			t.Fatalf("Iter after clean end yielded %q", chunk)
+		}
+		if err := it.Err(); err != nil {
+			t.Fatalf("Err after clean end = %v", err)
+		}
+	})
+
+	// Breaking before a malformed suffix leaves Err nil because the suffix
+	// was never decoded; a later Iter resumes and reports the error.
+	t.Run("break before malformed suffix", func(t *testing.T) {
+		stream := append(chunkEncode([]byte("ok")), 0x05)
+		it := Chunks(stream)
+
+		for chunk := range it.Iter() {
+			if string(chunk) != "ok" {
+				t.Fatalf("prefix chunk = %q, want ok", chunk)
+			}
+			break
+		}
+		if err := it.Err(); err != nil {
+			t.Fatalf("Err after break before malformed suffix = %v", err)
+		}
+
+		for chunk := range it.Iter() {
+			t.Fatalf("Iter after break yielded %q, want malformed error", chunk)
+		}
+		err := it.Err()
+		var codec *CodecError
+		if !errors.As(err, &codec) {
+			t.Fatalf("Err after resuming malformed suffix = %v, want CodecError", err)
+		}
+		if got := it.Err(); got != err {
+			t.Fatalf("repeated Err() = %v, want %v", got, err)
+		}
+	})
+
+	// A valid prefix followed by a malformed entry yields the prefix then
+	// stops and reveals the *CodecError through post-loop Err.
+	t.Run("valid prefix then malformed", func(t *testing.T) {
+		stream := append(chunkEncode([]byte("first")), chunkEncode([]byte("second"))...)
+		stream = append(stream, 0x03, 'a') // truncated payload
+		it := Chunks(stream)
+
+		var got [][]byte
+		for chunk := range it.Iter() {
+			got = append(got, chunk)
+		}
+		if len(got) != 2 || string(got[0]) != "first" || string(got[1]) != "second" {
+			t.Fatalf("prefix chunks = %q, want [first second]", got)
+		}
+		err := it.Err()
+		var codec *CodecError
+		if !errors.As(err, &codec) {
+			t.Fatalf("Err = %v, want CodecError", err)
+		}
+		if got := it.Err(); got != err {
+			t.Fatalf("repeated Err() = %v, want %v", got, err)
+		}
+		for chunk := range it.Iter() {
+			t.Fatalf("Iter after sticky error yielded %q", chunk)
+		}
+		if got := it.Err(); got != err {
+			t.Fatalf("Err after Iter = %v, want %v", got, err)
+		}
+	})
 }
 
 func TestNewClientManagerContextStubs(t *testing.T) {
