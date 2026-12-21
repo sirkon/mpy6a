@@ -86,7 +86,7 @@
 ### 4.2 Реестр, конфиг, дайджест (§4.5)
 
 `the compensators block parses the documented example`, `the rendered default document re-parses`,
-`the registry is filled from the config and numbered by alphabet`, `names are numbered by alphabet starting at one`,
+`the registry is filled from the config`, `compensator ids are taken from the config`,
 `an address under two names is refused`, `policy keeps zero at or below yellow and yellow below red`,
 `conns is required and non-empty`, `a name longer than 255 bytes is refused`, `more than 255 addresses is refused`,
 `one name may list one host on several ports`, `the digest is independent of the document order of names`,

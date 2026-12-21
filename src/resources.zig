@@ -733,10 +733,10 @@ pub const Controller = struct {
     /// `compensators` block; key names immutable once created.
     compensators: state.CompensatorMap,
 
-    /// The reverse of the registry: `compensator_names[id - 1]` is the name of
-    /// `compensator_id` `id`. A delivery slot carries the number, and this is
-    /// what turns it back into an endpoint. The strings are the config's.
-    compensator_names: [][]const u8,
+    /// The reverse of the registry: maps a `compensator_id` to its name. A
+    /// delivery slot carries the number, and this is what turns it back into an
+    /// endpoint. The strings are the config's.
+    compensator_names: std.AutoHashMapUnmanaged(u16, []const u8),
 
     /// SHA-256 of the registry topology (§4.4 of the design). Every host of the
     /// group must derive the same value; the peer greeting exchanges it.
@@ -883,7 +883,7 @@ pub const Controller = struct {
             .snapshot_slots = undefined,
             .elephant_cursor = std.atomic.Value(u32).init(0),
             .compensators = state.CompensatorMap.init(allocator),
-            .compensator_names = &.{},
+            .compensator_names = .empty,
             .compensators_digest = @splat(0),
             .threads = threads,
             .thread_ctx = thread_ctx,
@@ -903,7 +903,7 @@ pub const Controller = struct {
         errdefer self.compensators.deinit();
 
         try self.fillCompensators(cfg.compensators);
-        errdefer allocator.free(self.compensator_names);
+        errdefer self.compensator_names.deinit(allocator);
 
         try self.ring_factory.init(allocator, cfg.sqpoll_threads);
         errdefer self.ring_factory.deinit();
@@ -961,7 +961,7 @@ pub const Controller = struct {
         self.allocator.free(self.client_accepting);
         self.allocator.free(self.peer_accepting);
 
-        self.allocator.free(self.compensator_names);
+        self.compensator_names.deinit(self.allocator);
         self.compensators.deinit();
         self.cross_slots.deinit();
         self.snapshot_slots.deinit();
@@ -3927,13 +3927,11 @@ pub const Controller = struct {
     }
 
     /// Resolves the config's `compensators` block into the registry. Names keep
-    /// their config bytes; `id` is the alphabetical position from one, which is
-    /// what every host derives independently from the same document. The
-    /// digest is computed once here.
+    /// their config bytes; `id` is the declared unique value, the same on every
+    /// host. The digest is computed once here.
     fn fillCompensators(self: *Self, compensators: config.Compensators) !void {
         const entries = compensators.entries;
-        self.compensator_names = try self.allocator.alloc([]const u8, entries.len);
-        errdefer self.allocator.free(self.compensator_names);
+        errdefer self.compensator_names.deinit(self.allocator);
 
         const endpoints = try self.allocator.alloc(state.CompensatorEndpoint, entries.len);
         defer self.allocator.free(endpoints);
@@ -3941,14 +3939,14 @@ pub const Controller = struct {
         for (entries, 0..) |entry, idx| {
             const endpoint: state.CompensatorEndpoint = .{
                 .name = entry.name,
-                .id = @intCast(idx + 1),
+                .id = entry.id,
                 .addrs = entry.conns,
                 .yellow = entry.policy.yellow,
                 .red = entry.policy.red,
                 .backpressure = entry.backpressure,
             };
             endpoints[idx] = endpoint;
-            self.compensator_names[idx] = entry.name;
+            try self.compensator_names.put(self.allocator, entry.id, entry.name);
             try self.compensators.put(entry.name, endpoint);
         }
 
@@ -3976,8 +3974,8 @@ pub const Controller = struct {
     /// The name behind a `compensator_id`, or null for `0` and for numbers
     /// outside the registry.
     pub fn compensatorNameOf(self: *const Self, id: u16) ?[]const u8 {
-        if (id == 0 or id > self.compensator_names.len) return null;
-        return self.compensator_names[id - 1];
+        if (id == 0) return null;
+        return self.compensator_names.get(id);
     }
 
     /// Encodes the persisted part of a session: `original_id`,

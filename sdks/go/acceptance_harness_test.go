@@ -175,6 +175,7 @@ max_client_conns = 1024
 compensator_dials = 64
 compensators = fixed {
   %s = {
+    id = 1
     conns = fixed { "%s" }
     policy = { yellow = { cpu = 0.5 mem = 0.5 io = 0.5 } red = { cpu = 0.7 mem = 0.7 io = 0.7 } }
     backpressure = respect_red

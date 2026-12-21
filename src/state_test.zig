@@ -99,6 +99,11 @@ test "the digest covers the topology and nothing else" {
     var renamed = first;
     renamed.name = "beta";
     try std.testing.expect(!std.mem.eql(u8, &base, &file.digestCompensators(&.{renamed})));
+
+    // A different id is a different registry.
+    var reidentified = first;
+    reidentified.id = 2;
+    try std.testing.expect(!std.mem.eql(u8, &base, &file.digestCompensators(&.{reidentified})));
 }
 
 test "ring keeps tail minus head at most N" {

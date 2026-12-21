@@ -6335,12 +6335,14 @@ test "respect_red queues without delivering, ignore_red delivers to a red link" 
     cfg.compensators = .{ .entries = &.{
         .{
             .name = "loose",
+            .id = 1,
             .conns = &.{.{ .host = "10.0.0.2", .port = 20302 }},
             .policy = policy,
             .backpressure = .ignore_red,
         },
         .{
             .name = "strict",
+            .id = 2,
             .conns = &.{.{ .host = "10.0.0.1", .port = 20301 }},
             .policy = policy,
             .backpressure = .respect_red,

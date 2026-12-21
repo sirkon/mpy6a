@@ -56,9 +56,8 @@ pub const Backpressure = enum {
 /// config, resolved once at startup. Key names are immutable once created, a
 /// hard requirement of the source design.
 ///
-/// `id` is the name's position in alphabetical order, `1..N`; `0` means "no
-/// name". The config does not carry it, and every host derives the same value
-/// from the same document.
+/// `id` is declared in the config, is unique across the registry, and is the
+/// same on every host; `0` means "no name" and cannot be configured.
 pub const CompensatorEndpoint = struct {
     name: []const u8,
     id: u16,
@@ -77,14 +76,13 @@ pub const CompensatorMap = verztable.HashMapWithFns(
     eqlCompensatorName,
 );
 
-/// The registry digest: SHA-256 over the canonical dense form of the
-/// topology. `endpoints` must be in ascending name order (that is, in `id`
-/// order).
+/// The registry digest: SHA-256 over the canonical form of the topology.
+/// `endpoints` must be in ascending name order; their ids need not be dense.
 ///
-/// For every name: `uvarint(len(name)) || name || uvarint(len(addrs))`, then
-/// for every address in the declared order `uvarint(len(host)) || host ||
-/// u16(port)` little-endian. The address order is the `addr_idx`, so it takes
-/// part; `policy` and `backpressure` do not.
+/// For every name: `uvarint(len(name)) || name || u16(id) little-endian ||
+/// uvarint(len(addrs))`, then for every address in the declared order
+/// `uvarint(len(host)) || host || u16(port)` little-endian. The address order
+/// is the `addr_idx`, so it takes part; `policy` and `backpressure` do not.
 pub fn digestCompensators(endpoints: []const CompensatorEndpoint) [32]u8 {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     var scratch: [10]u8 = undefined;
@@ -92,6 +90,9 @@ pub fn digestCompensators(endpoints: []const CompensatorEndpoint) [32]u8 {
     for (endpoints) |endpoint| {
         hasher.update(scratch[0 .. binary.putUvarint(&scratch, endpoint.name.len) catch unreachable]);
         hasher.update(endpoint.name);
+        var id: [2]u8 = undefined;
+        std.mem.writeInt(u16, &id, endpoint.id, .little);
+        hasher.update(&id);
         hasher.update(scratch[0 .. binary.putUvarint(&scratch, endpoint.addrs.len) catch unreachable]);
         for (endpoint.addrs) |addr| {
             hasher.update(scratch[0 .. binary.putUvarint(&scratch, addr.host.len) catch unreachable]);
@@ -152,6 +153,7 @@ pub const SessionData = struct {
     ///
     ///     compensators = fixed {
     ///         marker = {
+    ///             id = 1
     ///             conns = fixed { "10.0.0.1:20301" }
     ///             policy = {
     ///                 yellow = { cpu = 0.5 mem = 0.5 io = 0.5 }

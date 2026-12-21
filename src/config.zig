@@ -75,6 +75,7 @@ pub inline fn milliseconds(n: i64) Milliseconds {
 /// ```text
 /// compensators = fixed {
 ///   name1 = {
+///     id = 1
 ///     conns = fixed { "10.0.0.2:60009" "10.0.0.3:60009" }
 ///     policy = {
 ///       yellow = { cpu = 0.5 mem = 0.5 io = 0.5 }
@@ -86,14 +87,15 @@ pub inline fn milliseconds(n: i64) Milliseconds {
 /// ```
 ///
 /// The block is a flat list rather than a dictionary so the canonical order is
-/// explicit: names sort by bytes and every host derives the same
-/// `compensator_id` from the same document. `conns` keeps its declared order,
-/// which is the `addr_idx` of a delivery slot.
+/// explicit: names sort by bytes. `id` is declared per entry, is unique, and is
+/// the `compensator_id` every host derives from the same document. `conns` keeps
+/// its declared order, which is the `addr_idx` of a delivery slot.
 pub const Compensators = struct {
     entries: []const Entry = &.{},
 
     pub const Entry = struct {
         name: []const u8,
+        id: u16,
         conns: []const state.NetworkAddr,
         policy: Policy,
         backpressure: state.Backpressure = .respect_red,
@@ -107,6 +109,7 @@ pub const Compensators = struct {
     /// The one-name registry the fixtures use: `marker` at `10.0.0.1:20301`.
     pub const marker: Compensators = .{ .entries = &.{.{
         .name = "marker",
+        .id = 1,
         .conns = &.{.{ .host = "10.0.0.1", .port = 20301 }},
         .policy = .{
             .yellow = .{ .cpu = 0.5, .io = 0.5, .mem = 0.5 },
@@ -182,7 +185,7 @@ pub const Compensators = struct {
 
         try w.writeAll("fixed {");
         for (self.entries) |entry| {
-            try w.print(" {s} = {{ conns = fixed {{", .{entry.name});
+            try w.print(" {s} = {{ id = {d} conns = fixed {{", .{ entry.name, entry.id });
             for (entry.conns) |addr| {
                 try w.print(" \"{s}:{d}\"", .{ addr.host, addr.port });
             }
@@ -234,12 +237,15 @@ pub const Compensators = struct {
             ),
         };
 
+        var id: ?u16 = null;
         var conns: ?[]const state.NetworkAddr = null;
         var policy: ?Policy = null;
         var backpressure: state.Backpressure = .respect_red;
 
         for (fields) |field| {
-            if (std.mem.eql(u8, field.key, "conns")) {
+            if (std.mem.eql(u8, field.key, "id")) {
+                id = try decodeId(source_arena, name, field.value, diag);
+            } else if (std.mem.eql(u8, field.key, "conns")) {
                 conns = try decodeConns(source_arena, value_arena, name, field.value, diag);
             } else if (std.mem.eql(u8, field.key, "policy")) {
                 policy = try decodePolicy(source_arena, name, field.value, diag);
@@ -268,6 +274,12 @@ pub const Compensators = struct {
 
         return .{
             .name = try value_arena.dupe(u8, name),
+            .id = id orelse return fail(
+                diag,
+                source_arena,
+                "compensator '{s}' requires 'id'",
+                .{name},
+            ),
             .conns = conns orelse return fail(
                 diag,
                 source_arena,
@@ -282,6 +294,43 @@ pub const Compensators = struct {
             ),
             .backpressure = backpressure,
         };
+    }
+
+    fn decodeId(
+        source_arena: std.mem.Allocator,
+        name: []const u8,
+        node: siggy.AstNode,
+        diag: *siggy.Diagnostic,
+    ) !u16 {
+        const text = switch (node) {
+            .literal => |text| text,
+            else => return fail(
+                diag,
+                source_arena,
+                "compensator '{s}' expects 'id' to be a decimal integer literal",
+                .{name},
+            ),
+        };
+        if (!isDecimalIntegerLiteral(text)) return fail(
+            diag,
+            source_arena,
+            "compensator '{s}' expects 'id' to be a decimal integer literal",
+            .{name},
+        );
+        return std.fmt.parseInt(u16, text, 10) catch 0;
+    }
+
+    fn isDecimalIntegerLiteral(text: []const u8) bool {
+        if (text.len == 0) return false;
+        var start: usize = 0;
+        if (text[0] == '-' or text[0] == '+') {
+            start = 1;
+            if (text.len == 1) return false;
+        }
+        for (text[start..]) |c| {
+            if (c < '0' or c > '9') return false;
+        }
+        return true;
     }
 
     fn decodeConns(
@@ -560,7 +609,7 @@ pub const Config = struct {
     compensator_dials: u16 = 64,
 
     /// The compensator registry: name → addresses and backpressure policy, plus
-    /// the name's alphabetical `compensator_id`.
+    /// the declared unique `id`.
     compensators: Compensators = .{},
 
     /// Write-ahead log parameters. Required: no valid document leaves the WAL
@@ -922,6 +971,8 @@ pub const ParseError = error{
     InvalidClusterMode,
     InvalidCompensators,
     InvalidCompensatorName,
+    InvalidCompensatorId,
+    InvalidCompensatorDuplicateId,
     InvalidCompensatorConns,
     InvalidCompensatorPolicy,
     InvalidCompensatorDuplicateAddress,
@@ -1142,7 +1193,7 @@ const max_config_bytes: usize = 32768;
 
 /// Validates a parsed config against a CPU count. No allocation, so the same
 /// function serves the comptime default check and the runtime `fromText`.
-fn validate(config: Config, cpu_cores: u16) ParseError!void {
+pub fn validate(config: Config, cpu_cores: u16) ParseError!void {
     if (config.port == 0) return error.InvalidPort;
 
     if (config.indexes == 0 or config.indexes > cpu_cores) {
@@ -1228,7 +1279,7 @@ const wal_block: u32 = 1 << 20;
 /// address count under a name, and the policy ranges. `decode` has already
 /// sorted the entries, so duplicate names show up as a non-ascending pair.
 /// No allocation, so it serves both the comptime check and `fromText`.
-fn validateCompensators(compensators: Compensators) ParseError!void {
+pub fn validateCompensators(compensators: Compensators) ParseError!void {
     if (compensators.entries.len > state.MAX_COMPENSATORS) {
         return error.InvalidCompensators;
     }
@@ -1241,6 +1292,11 @@ fn validateCompensators(compensators: Compensators) ParseError!void {
             std.mem.order(u8, compensators.entries[idx - 1].name, entry.name) != .lt)
         {
             return error.InvalidCompensatorName;
+        }
+
+        if (entry.id == 0) return error.InvalidCompensatorId;
+        for (compensators.entries[0..idx]) |previous| {
+            if (previous.id == entry.id) return error.InvalidCompensatorDuplicateId;
         }
 
         if (entry.conns.len == 0 or entry.conns.len > state.MAX_COMPENSATOR_ADDRS) {
@@ -1459,10 +1515,12 @@ pub const cluster_doc = "wal = shmem { dir = \"wal\" shm = \"/dev/shm/mpy6a.cfg\
 pub const compensators_doc =
     \\compensators = fixed {
     \\  viper = {
+    \\    id = 2
     \\    conns = fixed { "10.0.0.2:60009" "10.0.0.3:60009" }
     \\    policy = { yellow = { cpu = 0.5 mem = 0.5 io = 0.5 } red = { cpu = 0.7 mem = 0.7 io = 0.7 } }
     \\  }
     \\  marker = {
+    \\    id = 1
     \\    conns = fixed { "10.0.0.1:60009" }
     \\    policy = { yellow = { cpu = 0.2 mem = 0.2 io = 0.2 } red = { cpu = 0.9 mem = 0.9 io = 0.9 } }
     \\    backpressure = ignore_red
@@ -1470,14 +1528,14 @@ pub const compensators_doc =
     \\}
 ;
 
-/// The digest a controller derives from a parsed block: names number by
-/// alphabetical position from one, exactly as `Controller.init` does.
+/// The digest a controller derives from a parsed block, exactly as
+/// `Controller.init` does.
 pub fn digestOf(compensators: Compensators) [32]u8 {
     var endpoints: [state.MAX_COMPENSATORS]state.CompensatorEndpoint = undefined;
     for (compensators.entries, 0..) |entry, idx| {
         endpoints[idx] = .{
             .name = entry.name,
-            .id = @intCast(idx + 1),
+            .id = entry.id,
             .addrs = entry.conns,
             .yellow = entry.policy.yellow,
             .red = entry.policy.red,

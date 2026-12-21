@@ -2416,6 +2416,7 @@ fn awaitHandoffPost(ctx: *Ctx, deadline_ns: u64) ?u32 {
 pub fn dialRegistry(entry: *config.Compensators.Entry, conns: []const state.NetworkAddr) config.Compensators {
     entry.* = .{
         .name = "grant",
+        .id = 1,
         .conns = conns,
         .policy = .{
             .yellow = .{ .cpu = 0.5, .io = 0.5, .mem = 0.5 },

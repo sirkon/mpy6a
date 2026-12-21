@@ -749,6 +749,8 @@ test "the compensators block parses the documented example" {
     // Names come back in byte order regardless of the document order.
     try testing.expectEqualStrings("marker", entries[0].name);
     try testing.expectEqualStrings("viper", entries[1].name);
+    try testing.expectEqual(@as(u16, 1), entries[0].id);
+    try testing.expectEqual(@as(u16, 2), entries[1].id);
 
     // `conns` keeps its declared order: that is the `addr_idx`.
     try testing.expectEqual(@as(usize, 2), entries[1].conns.len);
@@ -768,21 +770,117 @@ test "conns is required and non-empty" {
 
     const empty_conns =
         file.wal_doc ++
-        \\compensators = fixed { a = { conns = fixed { } policy = { yellow = { cpu = 0.5 io = 0.5 mem = 0.5 } red = { cpu = 0.7 io = 0.7 mem = 0.7 } } } }
+        \\compensators = fixed { a = { id = 1 conns = fixed { } policy = { yellow = { cpu = 0.5 io = 0.5 mem = 0.5 } red = { cpu = 0.7 io = 0.7 mem = 0.7 } } } }
         ;
     try testing.expectError(error.InvalidCompensatorConns, manager.fromText(empty_conns));
 
     const no_conns =
         file.wal_doc ++
-        \\compensators = fixed { a = { policy = { yellow = { cpu = 0.5 io = 0.5 mem = 0.5 } red = { cpu = 0.7 io = 0.7 mem = 0.7 } } } }
+        \\compensators = fixed { a = { id = 1 policy = { yellow = { cpu = 0.5 io = 0.5 mem = 0.5 } red = { cpu = 0.7 io = 0.7 mem = 0.7 } } } }
         ;
     try testing.expectError(error.ParseSiggy, manager.fromText(no_conns));
 
     const no_policy =
         file.wal_doc ++
-        \\compensators = fixed { a = { conns = fixed { "10.0.0.1:1" } } }
+        \\compensators = fixed { a = { id = 1 conns = fixed { "10.0.0.1:1" } } }
         ;
     try testing.expectError(error.ParseSiggy, manager.fromText(no_policy));
+}
+
+test "id is required" {
+    var manager = file.testManager();
+    defer manager.deinit();
+
+    const missing =
+        file.wal_doc ++
+        \\compensators = fixed { a = { conns = fixed { "10.0.0.1:1" } policy = { yellow = { cpu = 0.5 io = 0.5 mem = 0.5 } red = { cpu = 0.7 io = 0.7 mem = 0.7 } } } }
+        ;
+    try testing.expectError(error.ParseSiggy, manager.fromText(missing));
+}
+
+test "explicit and sparse compensator ids are accepted" {
+    var manager = file.testManager();
+    defer manager.deinit();
+
+    const doc =
+        \\compensators = fixed {
+        \\  a = { id = 7 conns = fixed { "10.0.0.1:1" } policy = { yellow = { cpu = 0.5 io = 0.5 mem = 0.5 } red = { cpu = 0.7 io = 0.7 mem = 0.7 } } }
+        \\  b = { id = 65535 conns = fixed { "10.0.0.2:2" } policy = { yellow = { cpu = 0.5 io = 0.5 mem = 0.5 } red = { cpu = 0.7 io = 0.7 mem = 0.7 } } }
+        \\}
+    ;
+    const config = try manager.fromText(file.wal_doc ++ doc);
+    try testing.expectEqual(@as(usize, 2), config.compensators.entries.len);
+    try testing.expectEqual(@as(u16, 7), config.compensators.entries[0].id);
+    try testing.expectEqual(@as(u16, 65535), config.compensators.entries[1].id);
+}
+
+test "out-of-range numeric compensator ids are semantic errors" {
+    var manager = file.testManager();
+    defer manager.deinit();
+
+    const values = [_][]const u8{ "0", "-1", "65536", "999999999999999999999999999999" };
+    for (values) |value| {
+        const doc = try std.fmt.allocPrint(
+            testing.allocator,
+            "{s}compensators = fixed {{ a = {{ id = {s} conns = fixed {{ \"10.0.0.1:1\" }} policy = {{ yellow = {{ cpu = 0.5 io = 0.5 mem = 0.5 }} red = {{ cpu = 0.7 io = 0.7 mem = 0.7 }} }} }} }}\n",
+            .{ file.wal_doc, value },
+        );
+        defer testing.allocator.free(doc);
+        try testing.expectError(error.InvalidCompensatorId, manager.fromText(doc));
+    }
+}
+
+test "non-numeric and quoted compensator ids are parse errors" {
+    var manager = file.testManager();
+    defer manager.deinit();
+
+    const values = [_][]const u8{ "abc", "1.5", "\"1\"" };
+    for (values) |value| {
+        const doc = try std.fmt.allocPrint(
+            testing.allocator,
+            "{s}compensators = fixed {{ a = {{ id = {s} conns = fixed {{ \"10.0.0.1:1\" }} policy = {{ yellow = {{ cpu = 0.5 io = 0.5 mem = 0.5 }} red = {{ cpu = 0.7 io = 0.7 mem = 0.7 }} }} }} }}\n",
+            .{ file.wal_doc, value },
+        );
+        defer testing.allocator.free(doc);
+        try testing.expectError(error.ParseSiggy, manager.fromText(doc));
+    }
+}
+
+test "duplicate compensator ids are refused" {
+    var manager = file.testManager();
+    defer manager.deinit();
+
+    const doc =
+        \\compensators = fixed {
+        \\  a = { id = 5 conns = fixed { "10.0.0.1:1" } policy = { yellow = { cpu = 0.5 io = 0.5 mem = 0.5 } red = { cpu = 0.7 io = 0.7 mem = 0.7 } } }
+        \\  b = { id = 5 conns = fixed { "10.0.0.2:2" } policy = { yellow = { cpu = 0.5 io = 0.5 mem = 0.5 } red = { cpu = 0.7 io = 0.7 mem = 0.7 } } }
+        \\}
+    ;
+    try testing.expectError(error.InvalidCompensatorDuplicateId, manager.fromText(file.wal_doc ++ doc));
+}
+
+test "programmatic configs validate compensator ids" {
+    const policy = file.Compensators.Policy{
+        .yellow = .{ .cpu = 0.5, .io = 0.5, .mem = 0.5 },
+        .red = .{ .cpu = 0.7, .io = 0.7, .mem = 0.7 },
+    };
+    const conns_a = [_]state.NetworkAddr{.{ .host = "10.0.0.1", .port = 1 }};
+    const conns_b = [_]state.NetworkAddr{.{ .host = "10.0.0.2", .port = 2 }};
+
+    var cfg = file.canonical;
+    cfg.compensators = .{ .entries = &.{.{
+        .name = "a",
+        .id = 0,
+        .conns = &conns_a,
+        .policy = policy,
+    }} };
+    try testing.expectError(error.InvalidCompensatorId, file.validate(cfg, file.check_cpu_cores));
+
+    cfg.compensators = .{ .entries = &.{
+        .{ .name = "a", .id = 1, .conns = &conns_a, .policy = policy },
+        .{ .name = "b", .id = 1, .conns = &conns_b, .policy = policy },
+    } };
+    try testing.expectError(error.InvalidCompensatorDuplicateId, file.validate(cfg, file.check_cpu_cores));
 }
 
 test "a name longer than 255 bytes is refused" {
@@ -796,7 +894,7 @@ test "a name longer than 255 bytes is refused" {
     try w.writeAll(file.wal_doc);
     try w.writeAll("compensators = fixed { ");
     try w.writeAll(long[0..]);
-    try w.writeAll(" = { conns = fixed { \"10.0.0.1:1\" } policy = { yellow = { cpu = 0.5 io = 0.5 mem = 0.5 } red = { cpu = 0.7 io = 0.7 mem = 0.7 } } } }\n");
+    try w.writeAll(" = { id = 1 conns = fixed { \"10.0.0.1:1\" } policy = { yellow = { cpu = 0.5 io = 0.5 mem = 0.5 } red = { cpu = 0.7 io = 0.7 mem = 0.7 } } } }\n");
 
     try testing.expectError(error.InvalidCompensatorName, manager.fromText(doc.written()));
 }
@@ -809,7 +907,7 @@ test "more than 255 addresses is refused" {
     defer doc.deinit();
     const w = &doc.writer;
     try w.writeAll(file.wal_doc);
-    try w.writeAll("compensators = fixed { a = { conns = fixed {");
+    try w.writeAll("compensators = fixed { a = { id = 1 conns = fixed {");
     for (0..256) |idx| {
         try w.print(" \"10.0.0.{d}:1\"", .{idx % 256});
     }
@@ -824,7 +922,7 @@ test "one name may list one host on several ports" {
 
     const doc =
         \\compensators = fixed {
-        \\  a = { conns = fixed { "10.0.0.1:1" "10.0.0.1:2" } policy = { yellow = { cpu = 0.5 io = 0.5 mem = 0.5 } red = { cpu = 0.7 io = 0.7 mem = 0.7 } } }
+        \\  a = { id = 1 conns = fixed { "10.0.0.1:1" "10.0.0.1:2" } policy = { yellow = { cpu = 0.5 io = 0.5 mem = 0.5 } red = { cpu = 0.7 io = 0.7 mem = 0.7 } } }
         \\}
     ;
     const config = try manager.fromText(file.wal_doc ++ doc);
@@ -834,8 +932,8 @@ test "one name may list one host on several ports" {
     // share it as long as no `host:port` repeats.
     const split =
         \\compensators = fixed {
-        \\  a = { conns = fixed { "10.0.0.1:1" } policy = { yellow = { cpu = 0.5 io = 0.5 mem = 0.5 } red = { cpu = 0.7 io = 0.7 mem = 0.7 } } }
-        \\  b = { conns = fixed { "10.0.0.1:2" } policy = { yellow = { cpu = 0.5 io = 0.5 mem = 0.5 } red = { cpu = 0.7 io = 0.7 mem = 0.7 } } }
+        \\  a = { id = 1 conns = fixed { "10.0.0.1:1" } policy = { yellow = { cpu = 0.5 io = 0.5 mem = 0.5 } red = { cpu = 0.7 io = 0.7 mem = 0.7 } } }
+        \\  b = { id = 2 conns = fixed { "10.0.0.1:2" } policy = { yellow = { cpu = 0.5 io = 0.5 mem = 0.5 } red = { cpu = 0.7 io = 0.7 mem = 0.7 } } }
         \\}
     ;
     const both = try manager.fromText(file.wal_doc ++ split);
@@ -848,8 +946,8 @@ test "an address under two names is refused" {
 
     const doc =
         \\compensators = fixed {
-        \\  a = { conns = fixed { "10.0.0.1:1" } policy = { yellow = { cpu = 0.5 io = 0.5 mem = 0.5 } red = { cpu = 0.7 io = 0.7 mem = 0.7 } } }
-        \\  b = { conns = fixed { "10.0.0.1:1" } policy = { yellow = { cpu = 0.5 io = 0.5 mem = 0.5 } red = { cpu = 0.7 io = 0.7 mem = 0.7 } } }
+        \\  a = { id = 1 conns = fixed { "10.0.0.1:1" } policy = { yellow = { cpu = 0.5 io = 0.5 mem = 0.5 } red = { cpu = 0.7 io = 0.7 mem = 0.7 } } }
+        \\  b = { id = 2 conns = fixed { "10.0.0.1:1" } policy = { yellow = { cpu = 0.5 io = 0.5 mem = 0.5 } red = { cpu = 0.7 io = 0.7 mem = 0.7 } } }
         \\}
     ;
     try testing.expectError(error.InvalidCompensatorDuplicateAddress, manager.fromText(file.wal_doc ++ doc));
@@ -857,8 +955,8 @@ test "an address under two names is refused" {
     // `localhost` and its loopback literal are the same address.
     const alias =
         \\compensators = fixed {
-        \\  a = { conns = fixed { "localhost:1" } policy = { yellow = { cpu = 0.5 io = 0.5 mem = 0.5 } red = { cpu = 0.7 io = 0.7 mem = 0.7 } } }
-        \\  b = { conns = fixed { "127.0.0.1:1" } policy = { yellow = { cpu = 0.5 io = 0.5 mem = 0.5 } red = { cpu = 0.7 io = 0.7 mem = 0.7 } } }
+        \\  a = { id = 1 conns = fixed { "localhost:1" } policy = { yellow = { cpu = 0.5 io = 0.5 mem = 0.5 } red = { cpu = 0.7 io = 0.7 mem = 0.7 } } }
+        \\  b = { id = 2 conns = fixed { "127.0.0.1:1" } policy = { yellow = { cpu = 0.5 io = 0.5 mem = 0.5 } red = { cpu = 0.7 io = 0.7 mem = 0.7 } } }
         \\}
     ;
     try testing.expectError(error.InvalidCompensatorDuplicateAddress, manager.fromText(file.wal_doc ++ alias));
@@ -868,7 +966,7 @@ test "policy keeps zero at or below yellow and yellow below red" {
     var manager = file.testManager();
     defer manager.deinit();
 
-    const prefix = file.wal_doc ++ "compensators = fixed { a = { conns = fixed { \"10.0.0.1:1\" } policy = { ";
+    const prefix = file.wal_doc ++ "compensators = fixed { a = { id = 1 conns = fixed { \"10.0.0.1:1\" } policy = { ";
     // Yellow above red on one parameter.
     try testing.expectError(
         error.InvalidCompensatorPolicy,
@@ -898,11 +996,13 @@ test "the digest is independent of the document order of names" {
     const reversed =
         \\compensators = fixed {
         \\  marker = {
+        \\    id = 1
         \\    conns = fixed { "10.0.0.1:60009" }
         \\    policy = { yellow = { cpu = 0.2 mem = 0.2 io = 0.2 } red = { cpu = 0.9 mem = 0.9 io = 0.9 } }
         \\    backpressure = ignore_red
         \\  }
         \\  viper = {
+        \\    id = 2
         \\    conns = fixed { "10.0.0.2:60009" "10.0.0.3:60009" }
         \\    policy = { yellow = { cpu = 0.5 mem = 0.5 io = 0.5 } red = { cpu = 0.7 mem = 0.7 io = 0.7 } }
         \\  }
@@ -916,10 +1016,41 @@ test "the digest is independent of the document order of names" {
     // Two hosts rendering the same document agree too.
     const rendered = try first.compensators.encode(testing.allocator);
     defer testing.allocator.free(rendered);
+    try testing.expect(std.mem.indexOf(u8, rendered, "marker = { id = 1 conns") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "viper = { id = 2 conns") != null);
     const again_doc = try std.fmt.allocPrint(testing.allocator, "{s}compensators = {s}\n", .{ file.wal_doc, rendered });
     defer testing.allocator.free(again_doc);
     const again = try manager.fromText(again_doc);
     try testing.expectEqualSlices(u8, &file.digestOf(first.compensators), &file.digestOf(again.compensators));
+}
+
+test "changing only an id changes the digest" {
+    var manager = file.testManager();
+    defer manager.deinit();
+
+    const reidentified =
+        \\compensators = fixed {
+        \\  viper = {
+        \\    id = 3
+        \\    conns = fixed { "10.0.0.2:60009" "10.0.0.3:60009" }
+        \\    policy = { yellow = { cpu = 0.5 mem = 0.5 io = 0.5 } red = { cpu = 0.7 mem = 0.7 io = 0.7 } }
+        \\  }
+        \\  marker = {
+        \\    id = 1
+        \\    conns = fixed { "10.0.0.1:60009" }
+        \\    policy = { yellow = { cpu = 0.2 mem = 0.2 io = 0.2 } red = { cpu = 0.9 mem = 0.9 io = 0.9 } }
+        \\    backpressure = ignore_red
+        \\  }
+        \\}
+    ;
+
+    const first = try manager.fromText(file.wal_doc ++ file.compensators_doc);
+    const second = try manager.fromText(file.wal_doc ++ reidentified);
+    try testing.expect(!std.mem.eql(
+        u8,
+        &file.digestOf(first.compensators),
+        &file.digestOf(second.compensators),
+    ));
 }
 
 test "a reordered conns list under one name changes the digest" {
@@ -929,6 +1060,7 @@ test "a reordered conns list under one name changes the digest" {
     const reordered =
         \\compensators = fixed {
         \\  viper = {
+        \\    id = 2
         \\    conns = fixed { "10.0.0.3:60009" "10.0.0.2:60009" }
         \\    policy = { yellow = { cpu = 0.5 mem = 0.5 io = 0.5 } red = { cpu = 0.7 mem = 0.7 io = 0.7 } }
         \\  }
@@ -1064,8 +1196,9 @@ test "the repository config document parses" {
     const config = try manager.fromFile("mpy6a.cfg");
 
     try testing.expectEqual(@as(usize, 1), config.compensators.entries.len);
-    try testing.expectEqualStrings("name1", config.compensators.entries[0].name);
-    try testing.expectEqual(@as(usize, 2), config.compensators.entries[0].conns.len);
+    try testing.expectEqualStrings("test", config.compensators.entries[0].name);
+    try testing.expectEqual(@as(u16, 1), config.compensators.entries[0].id);
+    try testing.expectEqual(@as(usize, 1), config.compensators.entries[0].conns.len);
     try testing.expectEqual(state.Backpressure.respect_red, config.compensators.entries[0].backpressure);
     try testing.expectEqual(5 * std.time.ns_per_s, config.client_handshake_timeout.value());
     try testing.expectEqual(@as(u16, 1024), config.max_client_conns);

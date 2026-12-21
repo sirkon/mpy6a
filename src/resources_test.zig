@@ -591,7 +591,7 @@ test "repeat leaves a queued blob and unknown or foreign sessions alone" {
     try std.testing.expectEqualSlices(u8, before, (try st.replay_queue.peek()).?);
 }
 
-test "the registry is filled from the config and numbered by alphabet" {
+test "the registry is filled from the config" {
     var ctx: file.TestController = .{};
     try ctx.init();
     defer ctx.deinit();
@@ -614,7 +614,7 @@ test "the registry is filled from the config and numbered by alphabet" {
     try std.testing.expectEqualSlices(u8, &expected, &ctx.ctrl.compensators_digest);
 }
 
-test "names are numbered by alphabet starting at one" {
+test "compensator ids are taken from the config" {
     const entry = config.Compensators.Entry;
     var cfg: config.Config = .{
         .indexes = 1,
@@ -627,6 +627,7 @@ test "names are numbered by alphabet starting at one" {
         .compensators = .{ .entries = &.{
             entry{
                 .name = "alpha",
+                .id = 7,
                 .conns = &.{.{ .host = "10.0.0.1", .port = 1 }},
                 .policy = .{
                     .yellow = .{ .cpu = 0.5, .io = 0.5, .mem = 0.5 },
@@ -635,6 +636,7 @@ test "names are numbered by alphabet starting at one" {
             },
             entry{
                 .name = "bravo",
+                .id = 65535,
                 .conns = &.{
                     .{ .host = "10.0.0.2", .port = 2 },
                     .{ .host = "10.0.0.3", .port = 2 },
@@ -646,6 +648,7 @@ test "names are numbered by alphabet starting at one" {
             },
             entry{
                 .name = "zulu",
+                .id = 3,
                 .conns = &.{.{ .host = "10.0.0.4", .port = 3 }},
                 .policy = .{
                     .yellow = .{ .cpu = 0.5, .io = 0.5, .mem = 0.5 },
@@ -660,15 +663,17 @@ test "names are numbered by alphabet starting at one" {
     try ctrl.init(std.testing.allocator, &cfg);
     defer ctrl.deinit();
 
-    try std.testing.expectEqual(@as(u16, 1), ctrl.compensatorIdOf("alpha"));
-    try std.testing.expectEqual(@as(u16, 2), ctrl.compensatorIdOf("bravo"));
+    try std.testing.expectEqual(@as(u16, 7), ctrl.compensatorIdOf("alpha"));
+    try std.testing.expectEqual(@as(u16, 65535), ctrl.compensatorIdOf("bravo"));
     try std.testing.expectEqual(@as(u16, 3), ctrl.compensatorIdOf("zulu"));
-    try std.testing.expectEqualStrings("alpha", ctrl.compensatorNameOf(1).?);
-    try std.testing.expectEqualStrings("bravo", ctrl.compensatorNameOf(2).?);
+    try std.testing.expectEqualStrings("alpha", ctrl.compensatorNameOf(7).?);
+    try std.testing.expectEqualStrings("bravo", ctrl.compensatorNameOf(65535).?);
     try std.testing.expectEqualStrings("zulu", ctrl.compensatorNameOf(3).?);
+    try std.testing.expect(ctrl.compensatorNameOf(0) == null);
+    try std.testing.expect(ctrl.compensatorNameOf(2) == null);
 
-    // The digest covers names and addresses in id order; two hosts handing the
-    // same document to `init` derive the same bytes.
+    // The digest covers names, ids and addresses in name order; two hosts
+    // handing the same document to `init` derive the same bytes.
     const first = ctrl.compensators_digest;
 
     var twin: file.Controller = undefined;
@@ -683,6 +688,7 @@ test "names are numbered by alphabet starting at one" {
         cfg.compensators.entries[0],
         entry{
             .name = "bravo",
+            .id = 65535,
             .conns = &.{
                 .{ .host = "10.0.0.3", .port = 2 },
                 .{ .host = "10.0.0.2", .port = 2 },
@@ -705,6 +711,7 @@ test "names are numbered by alphabet starting at one" {
     retuned.compensators = .{ .entries = &.{
         entry{
             .name = "alpha",
+            .id = 7,
             .conns = &.{.{ .host = "10.0.0.1", .port = 1 }},
             .policy = .{
                 .yellow = .{ .cpu = 0.1, .io = 0.1, .mem = 0.1 },
@@ -720,6 +727,21 @@ test "names are numbered by alphabet starting at one" {
     try third.init(std.testing.allocator, &retuned);
     defer third.deinit();
     try std.testing.expectEqualSlices(u8, &first, &third.compensators_digest);
+
+    // Changing only the id changes the digest.
+    var reidentified = cfg;
+    var changed = cfg.compensators.entries[0];
+    changed.id = 8;
+    reidentified.compensators = .{ .entries = &.{
+        changed,
+        cfg.compensators.entries[1],
+        cfg.compensators.entries[2],
+    } };
+
+    var fourth: file.Controller = undefined;
+    try fourth.init(std.testing.allocator, &reidentified);
+    defer fourth.deinit();
+    try std.testing.expect(!std.mem.eql(u8, &first, &fourth.compensators_digest));
 }
 
 test "unknown compensators are rejected before any state change" {
