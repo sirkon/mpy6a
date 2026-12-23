@@ -8,51 +8,111 @@
 //!
 //! The snapshot procedure's file work lives in `snapshot.Elephant`; this file
 //! keeps the loop and the four non-snapshot variants.
+//!
+//! Shutdown is two-phase for the same reason the other threads are: a soft
+//! demand drains the snapshot jobs already started (the controller-wide
+//! `snapshot_slots` pool still holds their slots), while a hard demand stops
+//! at the next CQE boundary without waiting for the pool.
 
 const std = @import("std");
+const zigring = @import("zigring");
 const resources = @import("resources.zig");
 const messages = @import("messages.zig");
 const logging = @import("logging.zig");
 const cross_task = @import("cross_task.zig");
 const snapshot = @import("snapshot.zig");
 
+/// The elephant's shutdown phase. `soft_draining` keeps serving cross-task
+/// snapshot messages until no started job holds a snapshot slot; hard stops
+/// immediately.
+pub const Phase = enum { serving, soft_draining };
+
+/// One elephant's completion loop, named so tests can drive the real loop
+/// logic one CQE at a time without spawning a thread.
+pub const Loop = struct {
+    elephant: snapshot.Elephant,
+    phase: Phase = .serving,
+
+    pub fn init(ctrl: *resources.Controller, ring_idx: u16, log: *logging.Logger) Loop {
+        return .{
+            .elephant = .{
+                .ctrl = ctrl,
+                .log = log,
+                .ring_idx = ring_idx,
+            },
+        };
+    }
+
+    /// Processes one completion. Returns `true` when the elephant has sent
+    /// `ShutdownDoneIdx` and must leave the service loop.
+    ///
+    /// Soft demands finish the current handler and then let started snapshot
+    /// jobs drain: while the controller-wide `snapshot_slots` pool still has a
+    /// slot handed out, the elephant keeps taking ring messages. Hard demands
+    /// report at once, without consulting the pool.
+    pub fn handleCQE(self: *Loop, cqe: zigring.CQE) bool {
+        const ctrl = self.elephant.ctrl;
+        const log = self.elephant.log;
+        const ring_idx = self.elephant.ring_idx;
+
+        switch (cqe.taskIdx()) {
+            // Launch broadcast: an elephant never touches the socket.
+            messages.StartWorkIdx => {},
+            messages.CrossTaskMessageIdx => {
+                const slot_idx: u32 = @intCast(cqe.res);
+                const task = ctrl.cross_slots.at(slot_idx).*;
+                ctrl.cross_slots.release(slot_idx);
+                if (!self.elephant.handle(task)) {
+                    handleOther(task, log, ring_idx);
+                }
+            },
+            messages.ShutdownDemandIdx => switch (cqe.res) {
+                messages.SoftShutdownMsgResult => {
+                    if (self.phase == .serving) {
+                        self.phase = .soft_draining;
+                        log.info("elephant soft shutdown; draining snapshot jobs", .{
+                            .ring_idx = ring_idx,
+                        });
+                    }
+                },
+                messages.HardShutdownMsgResult => {
+                    log.info("elephant stopping", .{ .ring_idx = ring_idx });
+                    reportDone(&ctrl.rings[ring_idx], ctrl, ring_idx);
+                    return true;
+                },
+                // `MSG_RING` hands the sender's `msg_result` over verbatim, so
+                // an unknown value is a vocabulary mismatch, not a stop.
+                else => log.warn("elephant ignored an unknown shutdown demand", .{
+                    .ring_idx = ring_idx,
+                    .res = cqe.res,
+                }),
+            },
+            else => {},
+        }
+
+        if (self.phase == .soft_draining and !ctrl.snapshotWorkOutstanding()) {
+            log.info("elephant stopping", .{ .ring_idx = ring_idx });
+            reportDone(&ctrl.rings[ring_idx], ctrl, ring_idx);
+            return true;
+        }
+        return false;
+    }
+};
+
 /// Runs the elephant thread to completion. `role` is the role the thread derived
 /// from its `ring_idx` before reporting `INITIALIZED`.
 pub fn run(ctrl: *resources.Controller, role: resources.Role, logger: *resources.LoggerStuff) void {
-    const ring = &ctrl.rings[role.elephant.ring_idx];
+    const ring_idx = role.elephant.ring_idx;
+    const ring = &ctrl.rings[ring_idx];
     const log = &logger.logger;
 
-    log.info("elephant started", .{ .ring_idx = role.elephant.ring_idx });
+    log.info("elephant started", .{ .ring_idx = ring_idx });
 
-    var self = snapshot.Elephant{
-        .ctrl = ctrl,
-        .log = log,
-        .ring_idx = role.elephant.ring_idx,
-    };
+    var loop = Loop.init(ctrl, ring_idx, log);
 
     while (true) {
         while (ring.ring.popCQE()) |cqe| {
-            switch (cqe.taskIdx()) {
-                // Launch broadcast: an elephant never touches the socket.
-                messages.StartWorkIdx => {},
-                messages.CrossTaskMessageIdx => {
-                    const slot_idx: u32 = @intCast(cqe.res);
-                    const task = ctrl.cross_slots.at(slot_idx).*;
-                    ctrl.cross_slots.release(slot_idx);
-                    if (self.handle(task)) continue;
-                    handleOther(task, log, role.elephant.ring_idx);
-                },
-                messages.ShutdownDemandIdx => {
-                    // There is no multi-step operation in the skeleton, so the
-                    // current unit of work is already finished by the time the
-                    // demand is observed. A real elephant would drain its
-                    // in-flight operation before this report.
-                    log.info("elephant stopping", .{ .ring_idx = role.elephant.ring_idx });
-                    reportDone(ring, ctrl, role.elephant.ring_idx);
-                    return;
-                },
-                else => {},
-            }
+            if (loop.handleCQE(cqe)) return;
         }
         ring.ring.park();
     }
@@ -93,5 +153,11 @@ fn reportDone(ring: *resources.RingStuff, ctrl: *resources.Controller, ring_idx:
         // for the poller has to be submitted here.
         ring.submitPending();
         return;
+    }
+}
+
+comptime {
+    if (@import("builtin").is_test) {
+        @import("elephant_test.zig").run(@This());
     }
 }

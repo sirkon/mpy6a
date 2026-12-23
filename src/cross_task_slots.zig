@@ -127,6 +127,19 @@ pub fn SlotPool(comptime Payload: type) type {
         /// Number of slots currently on the free-list; bounded so a corrupted list
         /// makes a test fail instead of hanging.
         pub fn freeCount(self: *const Self) usize {
+            return self.freeCountUnlocked();
+        }
+
+        /// Number of slots currently handed out, read under the pool mutex so
+        /// another thread's acquire/release cannot race the walk.
+        pub fn inUseCount(self: *Self) usize {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            const free = self.freeCountUnlocked();
+            return if (free > self.tasks.len) 0 else self.tasks.len - free;
+        }
+
+        fn freeCountUnlocked(self: *const Self) usize {
             var count: usize = 0;
             var cur = self.head;
             while (cur >= 0) : (cur = self.nexts[@intCast(cur)]) {

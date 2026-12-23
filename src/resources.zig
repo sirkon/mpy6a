@@ -203,6 +203,70 @@ pub const StopGuard = struct {
     signal_fd: res_handle.OwnedFd,
 };
 
+/// Blocks the stop signals in the calling thread, saves the mask in effect and
+/// creates a non-blocking descriptor that reports them. Process entry calls
+/// this before parsing the CLI, loading the config, initializing the
+/// controller or spawning any worker: pthreads inherit the mask, so no worker
+/// can swallow a stop signal.
+fn openStopGuardImpl() !StopGuard {
+    var mask = posix.sigemptyset();
+    posix.sigaddset(&mask, posix.SIG.INT);
+    posix.sigaddset(&mask, posix.SIG.TERM);
+    posix.sigaddset(&mask, posix.SIG.HUP);
+
+    var previous: posix.sigset_t = undefined;
+    posix.sigprocmask(posix.SIG.BLOCK, &mask, &previous);
+
+    // Non-blocking reads let the drain helper consume every queued record
+    // until the kernel reports EAGAIN.
+    const flags = std.os.linux.SFD.CLOEXEC | std.os.linux.SFD.NONBLOCK;
+    const fd = posix.signalfd(-1, &mask, flags) catch |err| {
+        posix.sigprocmask(posix.SIG.SETMASK, &previous, null);
+        return err;
+    };
+    return .{ .mask = previous, .signal_fd = res_handle.adopt(fd) };
+}
+
+/// Process-level entry point; it does not depend on a controller instance.
+pub fn openStopGuard() !StopGuard {
+    return openStopGuardImpl();
+}
+
+/// Reads `signalfd_siginfo` records until the descriptor reports EAGAIN,
+/// returning the signal number of the first queued record. Every record is
+/// consumed, so a mask restoration after this call cannot deliver a signal
+/// that already reached the descriptor.
+pub fn drainStopSignals(guard: *const StopGuard) !?u32 {
+    if (!guard.signal_fd.isHeld()) return null;
+    const signal_fd = res_handle.borrow(&guard.signal_fd);
+    var first: ?u32 = null;
+    while (true) {
+        var info: std.os.linux.signalfd_siginfo = undefined;
+        const n = posix.read(signal_fd, std.mem.asBytes(&info)) catch |err| switch (err) {
+            error.WouldBlock => break,
+            else => return err,
+        };
+        if (n != @sizeOf(std.os.linux.signalfd_siginfo)) return error.SignalReadShort;
+        if (first == null) first = info.signo;
+    }
+    return first;
+}
+
+/// Drains any queued stop signals, closes the guard's descriptor and restores
+/// the mask that was in effect before `openStopGuard`. Called only once every
+/// worker has stopped and the controller has been deinitialized.
+fn closeStopGuardImpl(guard: *StopGuard) void {
+    if (guard.signal_fd.isHeld()) {
+        _ = drainStopSignals(guard) catch {};
+        _ = res_handle.close(&guard.signal_fd);
+    }
+    posix.sigprocmask(posix.SIG.SETMASK, &guard.mask, null);
+}
+
+pub fn closeStopGuard(guard: *StopGuard) void {
+    closeStopGuardImpl(guard);
+}
+
 /// A value padded to a whole cache line, so neighbouring flags of one array
 /// never share a line and one index's update does not invalidate another's
 /// (designs/front-singleton-impl.md §6).
@@ -803,6 +867,15 @@ pub const Controller = struct {
     /// a connection's own pair.
     client_handshake_bufs: []u8 = &.{},
 
+    /// Long-lived backing storage for the front's three tables (handshakes,
+    /// handoffs, dials). They hold buffers and deadline specs that a canceled
+    /// operation may still reference after a hard shutdown reports, so the
+    /// controller keeps them until `deinit` rather than freeing them when the
+    /// front thread returns.
+    front_handshake_storage: []u64 = &.{},
+    front_handoff_storage: []u64 = &.{},
+    front_dial_storage: []u64 = &.{},
+
     /// Test seam: `rewriteRegistry` stops after the staging file's commit and
     /// reports the rename as failed — the "pending write landed, line never
     /// committed" crash shape (designs/SNAPSHOTS-steps.md §J2). Production
@@ -954,6 +1027,12 @@ pub const Controller = struct {
         }
         self.allocator.free(self.client_pools);
         if (self.client_handshake_bufs.len != 0) self.allocator.free(self.client_handshake_bufs);
+        if (self.front_handshake_storage.len != 0) self.allocator.free(self.front_handshake_storage);
+        if (self.front_handoff_storage.len != 0) self.allocator.free(self.front_handoff_storage);
+        if (self.front_dial_storage.len != 0) self.allocator.free(self.front_dial_storage);
+        self.front_handshake_storage = &.{};
+        self.front_handoff_storage = &.{};
+        self.front_dial_storage = &.{};
 
         self.allocator.free(self.thread_ctx);
         self.allocator.free(self.threads);
@@ -2611,25 +2690,11 @@ pub const Controller = struct {
         return res_handle.adopt(fd);
     }
 
-    /// Blocks the stop signals in the calling thread, saves the mask in effect
-    /// and creates the descriptor that reports them. The process thread calls
-    /// this before any worker starts: pthreads inherit the mask, so no worker
-    /// can swallow one.
+    /// Controller-side forwarder kept for the fixture tests; process entry uses
+    /// the controller-independent `openStopGuard` function.
     pub fn openStopGuard(self: *Self) !StopGuard {
         _ = self;
-        var mask = posix.sigemptyset();
-        posix.sigaddset(&mask, posix.SIG.INT);
-        posix.sigaddset(&mask, posix.SIG.TERM);
-        posix.sigaddset(&mask, posix.SIG.HUP);
-
-        var previous: posix.sigset_t = undefined;
-        posix.sigprocmask(posix.SIG.BLOCK, &mask, &previous);
-
-        const fd = posix.signalfd(-1, &mask, std.os.linux.SFD.CLOEXEC) catch |err| {
-            posix.sigprocmask(posix.SIG.SETMASK, &previous, null);
-            return err;
-        };
-        return .{ .mask = previous, .signal_fd = res_handle.adopt(fd) };
+        return openStopGuardImpl();
     }
 
     /// Blocks until a stop cause arrives on the guard's signal descriptor or
@@ -2639,17 +2704,19 @@ pub const Controller = struct {
     ///
     /// The init ring is idle after `waitForInitialized`, so its only expected
     /// completion is `ProcessStopRequestIdx`; anything else is dropped with a
-    /// log line rather than trusted.
+    /// log line rather than trusted. The signal descriptor is drained to EAGAIN
+    /// before returning, so no queued record survives to mask restoration.
     pub fn awaitStopCause(self: *Self, guard: *const StopGuard, ring: *RingStuff) !StopCause {
-        _ = self;
-        const signal_fd = res_handle.borrow(&guard.signal_fd);
+        const total: u32 = 1 + @as(u32, self.cfg.indexes) + self.cfg.elephants;
         var fds = [2]posix.pollfd{
             // The signal descriptor first: a stop signal outranks a stop request.
-            .{ .fd = signal_fd, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = res_handle.borrow(&guard.signal_fd), .events = posix.POLL.IN, .revents = 0 },
             .{ .fd = ring.ring.fd, .events = posix.POLL.IN, .revents = 0 },
         };
 
         while (true) {
+            fds[0].revents = 0;
+            fds[1].revents = 0;
             _ = try posix.poll(&fds, -1);
 
             // A broken descriptor would make `poll` return at once forever.
@@ -2657,35 +2724,34 @@ pub const Controller = struct {
             if (fds[0].revents & broken != 0) return error.SignalFdClosed;
             if (fds[1].revents & broken != 0) return error.InitRingClosed;
 
+            var cause: ?StopCause = null;
             if (fds[0].revents & posix.POLL.IN != 0) {
-                var info: std.os.linux.signalfd_siginfo = undefined;
-                const n = try posix.read(signal_fd, std.mem.asBytes(&info));
-                if (n != @sizeOf(std.os.linux.signalfd_siginfo)) return error.SignalReadShort;
-                return .{ .signal = info.signo };
+                if (try drainStopSignals(guard)) |signo| cause = .{ .signal = signo };
             }
 
             if (fds[1].revents & posix.POLL.IN != 0) {
                 while (ring.ring.popCQE()) |cqe| {
                     const task_idx = cqe.taskIdx();
                     if (task_idx == messages.ProcessStopRequestIdx) {
-                        if (cqe.res < 0 or cqe.res > std.math.maxInt(u16)) {
+                        if (cqe.res < 0 or @as(u32, @intCast(cqe.res)) >= total) {
                             std.debug.print("process-stop request has an invalid sender: {d}\n", .{cqe.res});
                             continue;
                         }
-                        return .{ .process_stop = @intCast(cqe.res) };
+                        if (cause == null) cause = .{ .process_stop = @intCast(cqe.res) };
+                        continue;
                     }
                     std.debug.print("dropping unexpected init-ring completion {d}\n", .{task_idx});
                 }
             }
+
+            if (cause) |c| return c;
         }
     }
 
-    /// Closes the guard's descriptor and restores the mask that was in effect
-    /// before `openStopGuard`.
+    /// Controller-side forwarder kept for the fixture tests.
     pub fn closeStopGuard(self: *Self, guard: *StopGuard) void {
         _ = self;
-        _ = res_handle.close(&guard.signal_fd);
-        posix.sigprocmask(posix.SIG.SETMASK, &guard.mask, null);
+        closeStopGuardImpl(guard);
     }
 
     // ========================================================================
@@ -3911,6 +3977,16 @@ pub const Controller = struct {
         self.allocator.free(job.wal_path);
         self.allocator.free(job.snapshot_path);
         self.allocator.destroy(job);
+    }
+
+    /// Whether any process-wide snapshot slot is still held by a started
+    /// procedure. A slot stays handed out from the index tick that starts the
+    /// job until the terminal elephant releases it, so an occupied slot covers
+    /// both `in_flight` work and a cleanup (`rollback`) job. The read goes
+    /// through the pool mutex, so the elephant can poll it while an index
+    /// acquires or a terminal handler releases.
+    pub fn snapshotWorkOutstanding(self: *Self) bool {
+        return self.snapshot_slots.inUseCount() != 0;
     }
 
     /// The next elephant ring, in round-robin order over all elephants.

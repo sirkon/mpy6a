@@ -1419,3 +1419,198 @@ test "a request for an unknown name or a foreign index opens nothing" {
         acceptDial(only, zigring.monotonicNs() + 50 * std.time.ns_per_ms),
     );
 }
+
+test "a soft shutdown keeps live front work and refuses new client routing" {
+    var fx: HandoffFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    fx.openGates();
+
+    var handshakes: [1]file.PeerHandshake = .{.{ .state = .reading }};
+    var handoffs: [1]file.ClientHandoff = .{.{ .state = .greeting }};
+    var dials: [1]file.CompDial = .{.{ .state = .connecting }};
+
+    handshakes[0].fd = try fx.connect();
+    handshakes[0].read_idx = 1001;
+    handshakes[0].deadline_idx = 1002;
+    handoffs[0].fd = try fx.connect();
+    handoffs[0].read_idx = 2001;
+    handoffs[0].deadline_idx = 2002;
+    dials[0].fd = try fx.connect();
+    dials[0].op_idx = 3001;
+    dials[0].deadline_idx = 3002;
+    defer {
+        fx.ctrl.closeSocket(&handshakes[0].fd);
+        fx.ctrl.closeSocket(&handoffs[0].fd);
+        fx.ctrl.closeSocket(&dials[0].fd);
+    }
+
+    var ctx = fx.ctx(&handoffs);
+    ctx.handshakes = &handshakes;
+    ctx.dials = &dials;
+
+    file.handleCqe(&ctx, .{
+        .user_data = messages.ShutdownDemandIdx,
+        .res = messages.SoftShutdownMsgResult,
+        .flags = 0,
+    });
+
+    try std.testing.expect(ctx.draining);
+    try std.testing.expect(!ctx.hard);
+    try std.testing.expect(!file.readyToReport(&ctx));
+
+    // Live work stays alive: descriptors are held and no read or deadline was
+    // cancelled, so each finishes or times out through its normal path.
+    try std.testing.expect(handshakes[0].fd.isHeld());
+    try std.testing.expectEqual(file.PeerHandshake.State.reading, handshakes[0].state);
+    try std.testing.expect(!handshakes[0].read_cancel_requested and !handshakes[0].read_cancel_sent);
+    try std.testing.expect(!handshakes[0].deadline_cancel_requested and !handshakes[0].deadline_cancel_sent);
+
+    try std.testing.expect(handoffs[0].fd.isHeld());
+    try std.testing.expectEqual(file.ClientHandoff.State.greeting, handoffs[0].state);
+    try std.testing.expect(!handoffs[0].read_cancel_requested and !handoffs[0].read_cancel_sent);
+    try std.testing.expect(!handoffs[0].deadline_cancel_requested and !handoffs[0].deadline_cancel_sent);
+
+    try std.testing.expect(dials[0].fd.isHeld());
+    try std.testing.expectEqual(file.CompDial.State.connecting, dials[0].state);
+    try std.testing.expect(!dials[0].op_cancel_requested and !dials[0].op_cancel_sent);
+    try std.testing.expect(!dials[0].deadline_cancel_requested and !dials[0].deadline_cancel_sent);
+
+    // New clients are refused even though both index gates are open.
+    switch (file.chooseClientIndex(&ctx, .{})) {
+        .refused => |code| try std.testing.expectEqual(client_protocol.Code.not_accepting, code),
+        .index => return error.ClientRoutedDuringSoftShutdown,
+    }
+}
+
+test "a hard shutdown force-closes front work and reports without waiting for cancels" {
+    var fx: HandoffFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    try fx.openRings(1);
+
+    // The controller owns the tables' backing storage, so they stay valid past
+    // the report until `ctrl.deinit()` releases them.
+    const handshakes = try file.allocFrontTable(
+        file.PeerHandshake,
+        &fx.ctrl,
+        2,
+        &fx.ctrl.front_handshake_storage,
+    );
+    for (handshakes) |*entry| entry.* = .{};
+    const handoffs = try file.allocFrontTable(
+        file.ClientHandoff,
+        &fx.ctrl,
+        1,
+        &fx.ctrl.front_handoff_storage,
+    );
+    for (handoffs) |*entry| entry.* = .{};
+    const dials = try file.allocFrontTable(
+        file.CompDial,
+        &fx.ctrl,
+        1,
+        &fx.ctrl.front_dial_storage,
+    );
+    for (dials) |*entry| entry.* = .{};
+
+    handshakes[0] = .{ .state = .reading };
+    handshakes[0].fd = try fx.connect();
+    handshakes[0].read_idx = 1001;
+    handshakes[0].deadline_idx = 1002;
+    handshakes[1] = .{ .state = .replying };
+    handshakes[1].fd = try fx.connect();
+    handshakes[1].reply_idx = 1003;
+
+    handoffs[0] = .{ .state = .greeting };
+    handoffs[0].fd = try fx.connect();
+    handoffs[0].read_idx = 2001;
+    handoffs[0].deadline_idx = 2002;
+
+    dials[0] = .{ .state = .connecting };
+    dials[0].fd = try fx.connect();
+    dials[0].op_idx = 3001;
+    dials[0].deadline_idx = 3002;
+    defer {
+        fx.ctrl.closeSocket(&handshakes[0].fd);
+        fx.ctrl.closeSocket(&handshakes[1].fd);
+        fx.ctrl.closeSocket(&handoffs[0].fd);
+        fx.ctrl.closeSocket(&dials[0].fd);
+    }
+
+    var ctx = fx.postingCtx(handoffs);
+    ctx.handshakes = handshakes;
+    ctx.dials = dials;
+
+    file.handleCqe(&ctx, .{
+        .user_data = messages.ShutdownDemandIdx,
+        .res = messages.HardShutdownMsgResult,
+        .flags = 0,
+    });
+
+    try std.testing.expect(ctx.draining and ctx.hard);
+
+    for (handshakes) |entry| {
+        try std.testing.expectEqual(file.PeerHandshake.State.done, entry.state);
+        try std.testing.expect(!entry.fd.isHeld());
+    }
+    try std.testing.expect(handshakes[0].read_cancel_sent);
+    try std.testing.expect(handshakes[0].deadline_cancel_sent);
+    try std.testing.expect(handshakes[1].reply_cancel_sent);
+
+    try std.testing.expectEqual(file.ClientHandoff.State.done, handoffs[0].state);
+    try std.testing.expect(!handoffs[0].fd.isHeld());
+    try std.testing.expect(handoffs[0].read_cancel_sent);
+    try std.testing.expect(handoffs[0].deadline_cancel_sent);
+
+    try std.testing.expectEqual(file.CompDial.State.done, dials[0].state);
+    try std.testing.expect(!dials[0].fd.isHeld());
+    try std.testing.expect(dials[0].op_cancel_sent);
+    try std.testing.expect(dials[0].deadline_cancel_sent);
+
+    // No cancel CQE was pumped: the operations are still marked busy, yet the
+    // pushed cancellations and closed descriptors let the front report.
+    try std.testing.expect(handshakes[0].read_idx != null);
+    try std.testing.expect(handshakes[0].deadline_idx != null);
+    try std.testing.expect(dials[0].op_idx != null);
+    try std.testing.expect(file.readyToReport(&ctx));
+
+    try std.testing.expect(fx.ctrl.front_handshake_storage.len != 0);
+    try std.testing.expect(fx.ctrl.front_handoff_storage.len != 0);
+    try std.testing.expect(fx.ctrl.front_dial_storage.len != 0);
+}
+
+test "a hard demand promotes a soft front in place" {
+    var fx: HandoffFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    try fx.openRings(1);
+
+    var handshakes: [1]file.PeerHandshake = .{.{ .state = .reading }};
+    handshakes[0].fd = try fx.connect();
+    handshakes[0].read_idx = 4001;
+    defer fx.ctrl.closeSocket(&handshakes[0].fd);
+
+    var handoffs: [1]file.ClientHandoff = @splat(.{});
+    var ctx = fx.postingCtx(&handoffs);
+    ctx.handshakes = &handshakes;
+
+    file.handleCqe(&ctx, .{
+        .user_data = messages.ShutdownDemandIdx,
+        .res = messages.SoftShutdownMsgResult,
+        .flags = 0,
+    });
+    try std.testing.expect(ctx.draining and !ctx.hard);
+    try std.testing.expect(handshakes[0].fd.isHeld());
+    try std.testing.expect(!handshakes[0].read_cancel_sent);
+
+    file.handleCqe(&ctx, .{
+        .user_data = messages.ShutdownDemandIdx,
+        .res = messages.HardShutdownMsgResult,
+        .flags = 0,
+    });
+    try std.testing.expect(ctx.hard);
+    try std.testing.expectEqual(file.PeerHandshake.State.done, handshakes[0].state);
+    try std.testing.expect(!handshakes[0].fd.isHeld());
+    try std.testing.expect(handshakes[0].read_cancel_sent);
+    try std.testing.expect(file.readyToReport(&ctx));
+}

@@ -408,6 +408,9 @@ pub const Host = struct {
     ring_idx: u16,
     index_idx: u16,
     data_sets: []state.IndexState,
+    /// The thread is soft-draining: the ticker must not start a new snapshot
+    /// procedure. One already running still finishes on the control plane.
+    soft_draining: bool = false,
     /// The thread's consensus log replicas. The snapshot clones the pair's
     /// own log and every log's horizon; an empty slice keeps the sections
     /// empty, which is what a thread without consensus has.
@@ -433,6 +436,20 @@ pub const State = struct {
     /// One tick of the snapshot ticker (§1.2).
     pub fn onTick(self: *State, host: Host) void {
         self.tickPass(host);
+    }
+
+    /// Hard shutdown drops the in-progress procedure: the thread leaves on its
+    /// next pass without waiting for a reply the elephant may never send.
+    /// Resources still held by the job and its window belong to the process
+    /// exit; no late reply can re-arm a continuation after this. Serving stops
+    /// here too, so a snapshot tick still queued in the same drain cannot
+    /// start a replacement procedure after the drop.
+    pub fn abandonProcedure(self: *State, host: Host) void {
+        if (self.pending_push) |pending| host.ctrl.cross_slots.release(pending.slot_idx);
+        self.pending_push = null;
+        self.drain = null;
+        self.procedure = null;
+        self.serve = .stopped;
     }
 
     /// Dispatches one elephant→index reply by variant (§3.4).
@@ -598,7 +615,9 @@ pub const State = struct {
         self.ticks +%= 1;
 
         // Rung 10: a stopped thread's files do not grow, and a window or a
-        // pending push is one operation already in flight (§1.2, §4).
+        // pending push is one operation already in flight (§1.2, §4). A soft
+        // drain suppresses new procedure starts; a running one still finishes.
+        if (host.soft_draining) return;
         if (self.serve != .serving) return;
         if (self.procedure != null) return;
         if (self.pending_push != null) return;
@@ -1363,6 +1382,8 @@ pub fn flushWriterOnRing(ring: *resources.RingStuff, writer: *wal.WalWriteFile) 
 /// ring's own storage; a failed arm disables snapshots on this thread only, and
 /// the thread keeps serving.
 pub fn armTicker(host: Host) void {
+    // A soft-draining thread never starts a new procedure from the ticker.
+    if (host.soft_draining) return;
     const ring = host.ring;
     ring.tick_spec = .{
         .sec = @intCast(@divExact(host.ctrl.cfg.snapshots.interval.value(), std.time.ns_per_s)),

@@ -1996,6 +1996,87 @@ test "a hard demand stops the index at once" {
     try testing.expect(fixture.frame.stopping);
 }
 
+test "a corrupt registry process stop and hard demand drop the waiting snapshot procedure" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = try file.testConfig(dir, 1, 1, .{ .slots = 2, .registry_keep = 2 });
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+    try ctrl.initRing(1, 1);
+    defer ctrl.rings[1].deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer file.dropTestLogger(&ctrl, logger);
+
+    var sets = [_]state.IndexState{undefined};
+    try ctrl.initIndexState(&sets[0]);
+    defer ctrl.deinitIndexState(&sets[0]);
+
+    var frame = file.testFrame(&ctrl, 1, logger, &sets);
+
+    // The index is in the dump step, waiting for the elephant's F2 reply.
+    const k = try ctrl.snapshot_slots.acquire();
+    const job = try ctrl.mintSnapshotJob(0, 0, 0x2f, k, 1);
+    defer {
+        ctrl.snapshot_slots.at(k).status = .idle;
+        ctrl.snapshot_slots.release(k);
+        ctrl.releaseSnapshotJob(job);
+    }
+    ctrl.snapshot_slots.at(k).* = .{ .status = .in_flight, .job = @intFromPtr(job) };
+    job.phase = .dump_sent;
+    frame.snap.procedure = job;
+
+    var live: state.IndexState = undefined;
+    try ctrl.initIndexState(&live);
+    defer ctrl.deinitIndexState(&live);
+    live.state = 0x2f;
+    _ = try ctrl.applyIndexOp(&live, .{ .create = .{ .compensator = "marker", .payload = "snapshotted" } });
+    job.clone = try ctrl.cloneIndexState(&live, job.arena.allocator());
+
+    try ctrl.ensureIndexDir(0);
+    const registry = try ctrl.registryPath(0);
+    defer testing.allocator.free(registry);
+    try resources.writeRawFile(registry, "not a registry line\n");
+
+    var el = snapshot.Elephant{ .ctrl = &ctrl, .log = &logger.logger, .ring_idx = 2 };
+    el.dumpSnapshot(job);
+
+    // The elephant asks the process to stop and sends no reply to the index.
+    const stop = file.cqeBefore(&ctrl.init_ring.ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
+        return error.MissingStopRequest;
+    try testing.expectEqual(messages.ProcessStopRequestIdx, stop.taskIdx());
+    try testing.expectEqual(@as(i32, 2), stop.res);
+    try testing.expect(ctrl.rings[1].ring.popCQE() == null);
+
+    // Main turns that request into an immediate hard demand. The index drops
+    // the procedure instead of waiting for a reply that will never come.
+    try ctrl.init_ring.ring.pushMsgRingFd(
+        ctrl.rings[1].ring.fd,
+        messages.ShutdownDemandIdx,
+        messages.HardShutdownMsgResult,
+        .{},
+    );
+    const demand = file.cqeBefore(&ctrl.rings[1].ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
+        return error.ShutdownDemandCqeTimeout;
+    try testing.expectEqual(messages.ShutdownDemandIdx, demand.taskIdx());
+    file.stepCQE(&frame, demand);
+
+    try testing.expect(frame.stopping);
+    try testing.expect(frame.snap.procedure == null);
+    try testing.expect(frame.snap.drain == null);
+    try testing.expect(frame.snap.pending_push == null);
+
+    // A late dump completion cannot re-arm a continuation for the dropped job.
+    frame.snap.onReply(frame.host(), .{ .SnapshotDumped = .{} });
+    try testing.expect(frame.snap.drain == null);
+}
+
 test "a repeated demand does not reset the drain" {
     const testing = std.testing;
 
@@ -14571,7 +14652,6 @@ test "phase 7 all candidates out_of_date emits one deduplicated failure and no c
     try testing.expectEqual(@as(usize, 0), completed_events);
 }
 
-
 // ============================================================================
 // Phase 8: isolation, capture, restart, and epoch-reset interaction
 // ============================================================================
@@ -15079,7 +15159,6 @@ test "phase 8 epoch reset cancels requester and responder sessions and reissues 
     }
 }
 
-
 // ============================================================================
 // Phase 9: structured lifecycle logging and deduplication
 // ============================================================================
@@ -15550,4 +15629,583 @@ test "phase 9 responder failure logs once and maps to requester failure diagnost
         try testing.expectEqualStrings("wal_read_error", failed.text("reason") orelse return error.MissingField);
         try testing.expectEqualStrings("catch_up_failed", failed.text("message") orelse return error.MissingMessage);
     }
+}
+
+// ============================================================================
+// Phase 5: index soft quiescing
+// ============================================================================
+
+test "soft draining refuses creates and client repeats on a live connection" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    try fx.install(1, null);
+    const slot = installedSlot(&fx);
+    const pool = fx.frame.pool.?;
+    const session_id = try createSession(&fx, deadline, "live");
+    const tail_before = fx.logic.logs[0].status.tail;
+    const sessions_before = fx.set.sessions.count();
+
+    fx.frame.soft_draining = true;
+
+    // A create is refused with the repeatable protocol code, not a close.
+    try sendOp(&fx, .create, .{ .create = .{
+        .correlation_id = 21,
+        .compensator = "marker",
+        .payload = "new",
+    } });
+    driveIndex(&fx, deadline);
+    const create_answer = try readOp(&fx, deadline);
+    try testing.expectEqual(client_protocol.Op.commit_create, create_answer.op);
+    try testing.expectEqual(client_protocol.Code.not_accepting, create_answer.code.?);
+    try testing.expectEqual(@as(u64, 21), create_answer.correlation_id);
+    try testing.expect(pool.at(slot).?.live);
+    try testing.expectEqual(tail_before, fx.logic.logs[0].status.tail);
+    try testing.expectEqual(sessions_before, fx.set.sessions.count());
+
+    // A client repeat is refused too, even before the argument checks.
+    try sendOp(&fx, .repeat, .{ .repeat = .{ .session_id = session_id, .timeout_secs = 0 } });
+    driveIndex(&fx, deadline);
+    const repeat_answer = try readOp(&fx, deadline);
+    try testing.expectEqual(client_protocol.Op.commit_repeat, repeat_answer.op);
+    try testing.expectEqual(client_protocol.Code.not_accepting, repeat_answer.code.?);
+    try testing.expect(pool.at(slot).?.live);
+    try testing.expectEqual(tail_before, fx.logic.logs[0].status.tail);
+    try testing.expect(fx.set.sessions.get(session_id) != null);
+    try testing.expectEqual(@as(usize, 0), fx.set.replay_queue.count());
+
+    // The same live connection still serves an existing session's operation.
+    try sendOp(&fx, .append, .{ .append = .{ .session_id = session_id, .payload = "more" } });
+    driveIndex(&fx, deadline);
+    const append_answer = try readOp(&fx, deadline);
+    try testing.expectEqual(client_protocol.Op.commit_append, append_answer.op);
+    try testing.expectEqual(@as(?client_protocol.Code, null), append_answer.code);
+    try testing.expect(pool.at(slot).?.live);
+}
+
+test "soft draining allows existing session operations and control frames" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    try fx.install(1, null);
+    const slot = installedSlot(&fx);
+    const pool = fx.frame.pool.?;
+    const keep_id = try createSession(&fx, deadline, "keep");
+    const close_id = try createSession(&fx, deadline, "close");
+
+    fx.frame.soft_draining = true;
+
+    try sendOp(&fx, .append, .{ .append = .{ .session_id = keep_id, .payload = "add" } });
+    driveIndex(&fx, deadline);
+    const append_answer = try readOp(&fx, deadline);
+    try testing.expectEqual(client_protocol.Op.commit_append, append_answer.op);
+    try testing.expectEqual(@as(?client_protocol.Code, null), append_answer.code);
+
+    try sendOp(&fx, .overwrite, .{ .overwrite = .{ .session_id = keep_id, .payload = "new" } });
+    driveIndex(&fx, deadline);
+    const overwrite_answer = try readOp(&fx, deadline);
+    try testing.expectEqual(client_protocol.Op.commit_overwrite, overwrite_answer.op);
+    try testing.expectEqual(@as(?client_protocol.Code, null), overwrite_answer.code);
+
+    try sendOp(&fx, .pulse, .{ .pulse = .{ .session_id = keep_id } });
+    driveIndex(&fx, deadline);
+    const pulse_answer = try readOp(&fx, deadline);
+    try testing.expectEqual(client_protocol.Op.commit_pulse, pulse_answer.op);
+    try testing.expectEqual(@as(?client_protocol.Code, null), pulse_answer.code);
+
+    try sendOp(&fx, .ping, .ping);
+    driveIndex(&fx, deadline);
+    const ping_answer = try readOp(&fx, deadline);
+    try testing.expectEqual(client_protocol.Op.commit_ping, ping_answer.op);
+
+    try sendOp(&fx, .busy, .{ .busy = .{ .cpu = 0.1, .io = 0.2, .mem = 0.3 } });
+    driveIndex(&fx, deadline);
+    try testing.expect(pool.at(slot).?.live);
+
+    try sendOp(&fx, .close_session, .{ .close_session = .{ .session_id = close_id } });
+    driveIndex(&fx, deadline);
+    const close_answer = try readOp(&fx, deadline);
+    try testing.expectEqual(client_protocol.Op.commit_close, close_answer.op);
+    try testing.expectEqual(@as(?client_protocol.Code, null), close_answer.code);
+    try testing.expect(fx.set.sessions.get(close_id) == null);
+
+    try sendOp(&fx, .close_conn, .close_conn);
+    driveIndex(&fx, deadline);
+    try testing.expect(!pool.at(slot).?.live);
+    // Closing the connection is not refused; its owner session is repeated
+    // internally so the outcome reaches the log even under the soft drain.
+    try testing.expect(fx.set.sessions.get(keep_id) == null);
+    try testing.expectEqual(@as(usize, 1), fx.set.replay_queue.count());
+}
+
+test "a soft-draining compensation tick plans no record and sends no request" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+
+    try queueSession(&fx, "marker", 77, 1);
+    const tail_before = fx.logic.logs[0].status.tail;
+    const free_before = fx.ctrl.cross_slots.freeCount();
+    const pending_before = fx.frame.pool.?.pending_len;
+    const queue_before = try testing.allocator.dupe(u8, (try fx.set.replay_queue.peek()).?);
+    defer testing.allocator.free(queue_before);
+
+    fx.frame.soft_draining = true;
+    file.compensationTick(&fx.frame);
+
+    try testing.expectEqual(tail_before, fx.logic.logs[0].status.tail);
+    try testing.expectEqual(free_before, fx.ctrl.cross_slots.freeCount());
+    try testing.expectEqual(pending_before, fx.frame.pool.?.pending_len);
+    try testing.expectEqual(@as(usize, 1), fx.set.replay_queue.count());
+    try testing.expectEqualSlices(u8, queue_before, (try fx.set.replay_queue.peek()).?);
+
+    // The same due head plans and requests once the soft drain is lifted, so
+    // the suppression is the gate and not an empty queue.
+    fx.frame.soft_draining = false;
+    file.compensationTick(&fx.frame);
+    try testing.expect(fx.logic.logs[0].status.tail > tail_before);
+    try testing.expectEqual(@as(usize, 1), fx.frame.pool.?.pending_len);
+}
+
+test "soft draining starts no delivery while riding ones finish and pending stays" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.initWith(try file.testConfigLongAck(dir));
+    defer fx.deinit();
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    const pool = fx.frame.pool.?;
+
+    try fx.install(1, null);
+    const ride_id = try createSession(&fx, deadline, "ride");
+    const timeout_id = try createSession(&fx, deadline, "timeout");
+    const pending_id = try createSession(&fx, deadline, "pending");
+
+    try compensateQueued(&fx, ride_id, 1000);
+    try compensateQueued(&fx, timeout_id, 3000);
+    driveIndex(&fx, deadline);
+    _ = try readDelivery(&fx, 0, deadline);
+    _ = try readDelivery(&fx, 0, deadline);
+    try testing.expectEqual(resources.Delivery.Stage.riding, pool.findDelivery(1000).?.stage);
+    try testing.expectEqual(resources.Delivery.Stage.riding, pool.findDelivery(3000).?.stage);
+
+    // One compensated session not yet picked up, and one pool attempt already
+    // `.pending`, both present when the soft drain starts.
+    try compensateQueued(&fx, pending_id, 2000);
+    const pending = pool.addDelivery(2000) orelse return error.DeliveryListFull;
+    try testing.expectEqual(resources.Delivery.Stage.pending, pending.stage);
+    try testing.expectEqual(@as(usize, 1), fx.logic.compensated_len);
+
+    const tail_before = fx.logic.logs[0].status.tail;
+    fx.frame.soft_draining = true;
+    file.drainClientConns(&fx.frame);
+
+    // No new delivery starts and the driver's compensated mention is not taken.
+    try testing.expectEqual(resources.Delivery.Stage.pending, pool.findDelivery(2000).?.stage);
+    try testing.expectEqual(@as(usize, 1), fx.logic.compensated_len);
+    try testing.expectEqual(@as(usize, 3), pool.delivery_len);
+    try testing.expectEqual(tail_before, fx.logic.logs[0].status.tail);
+
+    // A riding attempt completes under the soft drain.
+    try sendAck(&fx, 1000, 0);
+    driveIndex(&fx, deadline);
+    try testing.expect(pool.findDelivery(1000) == null);
+    try testing.expect(fx.set.sessions.get(1000) != null);
+
+    // A riding attempt times out and its terminal repeat is still recorded, so
+    // the outcome of the started attempt reaches the log.
+    const timed_out = pool.findDelivery(3000) orelse return error.MissingDelivery;
+    timed_out.ack_due_ns = 1;
+    timed_out.retransmits = @intCast(fx.cfg.compensation_max_retransmits);
+    file.drainClientConns(&fx.frame);
+    try testing.expectEqual(resources.Delivery.Stage.failed, pool.findDelivery(3000).?.stage);
+    file.drainClientConns(&fx.frame);
+    try testing.expect(pool.findDelivery(3000) == null);
+    try testing.expect(fx.set.sessions.get(3000) == null);
+    try testing.expectEqual(@as(usize, 1), fx.set.replay_queue.count());
+    const blob = (try fx.set.replay_queue.peek()).?;
+    try testing.expectEqual(@as(u32, 1), try replay_queue.retryCountOf(blob));
+
+    // The pending attempt is still untouched and the compensated mention is
+    // still unpicked, so both survive the drain.
+    try testing.expectEqual(resources.Delivery.Stage.pending, pool.findDelivery(2000).?.stage);
+    try testing.expectEqual(@as(usize, 1), fx.logic.compensated_len);
+    try testing.expect(fx.set.sessions.get(2000) != null);
+}
+
+test "soft drain withholds the report until riding, snapshot and WAL tails settle" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const pool = fx.frame.pool.?;
+    fx.frame.soft_draining = true;
+
+    // An open session withholds the report.
+    fx.set.state = 1;
+    _ = try fx.ctrl.applyIndexOp(&fx.set, .{
+        .create = .{ .compensator = "marker", .payload = "open" },
+    });
+    try testing.expect(!file.softDrainReady(&fx.frame));
+    try testing.expect(!file.finishSoftDrain(&fx.frame));
+    _ = try fx.ctrl.applyIndexOp(&fx.set, .{ .close = .{ .session_id = 1 } });
+    try testing.expect(file.softDrainReady(&fx.frame));
+
+    // A riding delivery withholds the report.
+    const delivery = pool.addDelivery(999) orelse return error.DeliveryListFull;
+    delivery.stage = .riding;
+    try testing.expect(!file.softDrainReady(&fx.frame));
+    try testing.expect(!file.finishSoftDrain(&fx.frame));
+    pool.removeDelivery(pool.deliveryIndexOf(999) orelse return error.MissingDelivery);
+
+    // An active snapshot procedure withholds the report until its terminal
+    // reply clears it.
+    const k = try fx.ctrl.snapshot_slots.acquire();
+    const job = try fx.ctrl.mintSnapshotJob(0, 0, 0x77, k, fx.frame.ring_idx);
+    fx.frame.snap.procedure = job;
+    try testing.expect(!file.softDrainReady(&fx.frame));
+    try testing.expect(!file.finishSoftDrain(&fx.frame));
+    fx.frame.snap.procedure = null;
+    file.dropTestJob(&fx.ctrl, job);
+
+    // An unflushed WAL tail on this index's own writer withholds the report.
+    const writer = try openPairWriter(&fx.ctrl, 0, 0, 0x6000);
+    var op: [494]u8 = undefined;
+    @memset(&op, 0x66);
+    try writer.write(0x6001, 0x6000, &op);
+    try writer.write(0x6002, 0x6001, &op);
+    file.pumpWalFlush(&fx.frame, writer);
+    try testing.expect(writer.flush_in_flight);
+    try testing.expect(!file.softDrainReady(&fx.frame));
+    try testing.expect(!file.finishSoftDrain(&fx.frame));
+    try testing.expect(!fx.ctrl.init_ring.ring.checkCQNotEmpty());
+
+    // Once the tail flush completes, the report goes out.
+    file.drainWriterQuiet(&fx.frame, writer);
+    try testing.expect(writer.isQuiet());
+    try testing.expect(file.softDrainReady(&fx.frame));
+    try testing.expect(file.finishSoftDrain(&fx.frame));
+    const cqe = file.cqeBefore(&fx.ctrl.init_ring.ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
+        return error.ShutdownDoneCqeTimeout;
+    try testing.expectEqual(messages.ShutdownDoneIdx, cqe.taskIdx());
+    try testing.expectEqual(@as(i32, 1), cqe.res);
+}
+
+test "index soft reportDone does not precede the snapshot procedure's terminal reply" {
+    const testing = std.testing;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var fx: file.DemandFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+
+    // A started procedure holds its snapshot slot and the index frame tracks it
+    // until the elephant's terminal `SnapshotDone` reply is consumed.
+    const k = try fx.ctrl.snapshot_slots.acquire();
+    const job = try fx.ctrl.mintSnapshotJob(0, 0, 0x88, k, fx.frame.ring_idx);
+    fx.ctrl.snapshot_slots.at(k).* = .{ .status = .in_flight, .job = @intFromPtr(job) };
+    fx.frame.snap.procedure = job;
+
+    try fx.demand(messages.SoftShutdownMsgResult);
+    try testing.expect(fx.frame.soft_draining);
+    try testing.expect(!file.softDrainReady(&fx.frame));
+    try testing.expect(!file.finishSoftDrain(&fx.frame));
+    try testing.expect(fx.ctrl.init_ring.ring.popCQE() == null);
+
+    // The terminal elephant releases the pool slot before replying; the index
+    // still withholds its report because the procedure has not seen the reply.
+    fx.ctrl.snapshot_slots.at(k).status = .idle;
+    fx.ctrl.snapshot_slots.release(k);
+    try testing.expect(!file.softDrainReady(&fx.frame));
+    try testing.expect(!file.finishSoftDrain(&fx.frame));
+    try testing.expect(fx.ctrl.init_ring.ring.popCQE() == null);
+
+    // The elephant's terminal reply arrives as an ordinary cross-task message.
+    const slot_idx = try fx.ctrl.cross_slots.acquire();
+    fx.ctrl.cross_slots.at(slot_idx).* = .{ .SnapshotDone = .{} };
+    try fx.ctrl.rings[0].ring.pushMsgRingFd(
+        fx.ctrl.rings[1].ring.fd,
+        messages.CrossTaskMessageIdx,
+        slot_idx,
+        .{},
+    );
+    const reply = file.cqeBefore(&fx.ctrl.rings[1].ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
+        return error.TerminalReplyCqeTimeout;
+    try testing.expectEqual(messages.CrossTaskMessageIdx, reply.taskIdx());
+    try testing.expect(!file.softDrainReady(&fx.frame));
+    file.stepCQE(&fx.frame, reply);
+    try testing.expect(fx.frame.snap.procedure == null);
+    fx.ctrl.releaseSnapshotJob(job);
+
+    // Only after the terminal reply does the soft report go out.
+    try testing.expect(file.softDrainReady(&fx.frame));
+    try testing.expect(file.finishSoftDrain(&fx.frame));
+    const done = file.cqeBefore(&fx.ctrl.init_ring.ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
+        return error.ShutdownDoneCqeTimeout;
+    try testing.expectEqual(messages.ShutdownDoneIdx, done.taskIdx());
+    try testing.expectEqual(@as(i32, 1), done.res);
+}
+
+test "the shutdown tail flush skips other indices, blocked and faulted writers" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+
+    const writer = try openPairWriter(&fx.ctrl, 0, 0, 0x6100);
+    var op: [494]u8 = undefined;
+    @memset(&op, 0x61);
+
+    try writer.write(0x6101, 0x6100, &op);
+    try writer.write(0x6102, 0x6101, &op);
+    file.pumpWalFlush(&fx.frame, writer);
+    try testing.expect(writer.flush_in_flight);
+
+    // A writer owned by another index is never touched by this index's flush.
+    writer.index_idx = 1;
+    file.flushOwnWalTails(&fx.frame);
+    try testing.expect(writer.flush_in_flight);
+    writer.index_idx = 0;
+
+    // The reporting index's own tail drains within the bound.
+    file.flushOwnWalTails(&fx.frame);
+    try testing.expect(writer.isQuiet());
+    try testing.expectEqual(@as(u64, 1), writer.flushed_upto);
+
+    // A parked flush whose submission is blocked by a full slot table is
+    // skipped immediately instead of hanging the stop.
+    try writer.write(0x6103, 0x6102, &op);
+    try writer.write(0x6104, 0x6103, &op);
+    const cap: usize = @intCast(fx.frame.ring.slots.capacity);
+    const taken = try testing.allocator.alloc(u64, cap);
+    defer testing.allocator.free(taken);
+    for (taken) |*slot| slot.* = try fx.frame.ring.slots.add(.idle);
+    file.pumpWalFlush(&fx.frame, writer);
+    try testing.expect(writer.flush_pending and !writer.flush_in_flight);
+    file.flushOwnWalTails(&fx.frame);
+    try testing.expect(writer.flush_pending);
+    for (taken) |slot| fx.frame.ring.slots.del(slot);
+
+    // Freeing the slots lets the bounded flush retry and finish the tail.
+    file.flushOwnWalTails(&fx.frame);
+    try testing.expect(writer.isQuiet());
+    try testing.expectEqual(@as(u64, 2), writer.flushed_upto);
+
+    // A faulted writer is skipped too.
+    writer.faulted = true;
+    writer.flush_pending = true;
+    file.flushOwnWalTails(&fx.frame);
+    try testing.expect(writer.flush_pending);
+    writer.flush_pending = false;
+    writer.faulted = false;
+}
+
+test "soft draining suppresses snapshot procedures while chain and catch-up continue" {
+    const testing = std.testing;
+
+    // Snapshot ticker: a writer over the barrier would start a procedure, but
+    // the soft drain suppresses both the tick and the late arm.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+        defer testing.allocator.free(dir);
+
+        var cfg = try file.testConfig(dir, 1, 1, .{
+            .size_barrier = config.mib(1),
+            .interval = config.seconds(3600),
+            .slots = 2,
+        });
+        var ctrl: resources.Controller = undefined;
+        try ctrl.init(testing.allocator, &cfg);
+        defer ctrl.deinit();
+        try ctrl.initRing(1, 1);
+        defer ctrl.rings[1].deinit();
+        try ctrl.initRing(2, 1);
+        defer ctrl.rings[2].deinit();
+
+        const logger = try ctrl.getLogger(1);
+        defer file.dropTestLogger(&ctrl, logger);
+
+        var sets = [_]state.IndexState{undefined};
+        try ctrl.initIndexState(&sets[0]);
+        defer ctrl.deinitIndexState(&sets[0]);
+
+        var frame = file.testFrame(&ctrl, 1, logger, &sets);
+        const writer = try openPairWriter(&ctrl, 0, 0, 0x7000);
+        writer.current = @intCast(@divFloor(config.mib(1).value(), @as(u64, writer.lba)) + 1);
+        const free_slots = ctrl.snapshot_slots.freeCount();
+
+        frame.soft_draining = true;
+        frame.ring.tick_spec = .{ .sec = 0, .nsec = 0 };
+        snapshot.armTicker(frame.host());
+        try testing.expect(frame.ring.tick_spec.sec == 0 and frame.ring.tick_spec.nsec == 0);
+        frame.snap.onTick(frame.host());
+        try testing.expectEqual(@as(u32, 1), frame.snap.ticks);
+        try testing.expect(frame.snap.procedure == null);
+        try testing.expectEqual(free_slots, ctrl.snapshot_slots.freeCount());
+        try testing.expect(ctrl.rings[2].ring.popCQE() == null);
+
+        // Outside the drain the same extent starts a procedure, proving the
+        // suppression is what kept it from starting above.
+        frame.soft_draining = false;
+        frame.snap.onTick(frame.host());
+        const job = frame.snap.procedure orelse return error.SnapshotNotStarted;
+        try testing.expectEqual(free_slots - 1, ctrl.snapshot_slots.freeCount());
+        const create_cqe = file.cqeBefore(&ctrl.rings[2].ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
+            return error.SnapshotDispatchTimeout;
+        try testing.expectEqual(messages.CrossTaskMessageIdx, create_cqe.taskIdx());
+        const create_slot: u32 = @intCast(create_cqe.res);
+        try testing.expectEqual(@intFromPtr(job), ctrl.cross_slots.at(create_slot).SnapshotCreate.job);
+        ctrl.cross_slots.release(create_slot);
+        frame.snap.procedure = null;
+        file.dropTestJob(&ctrl, job);
+    }
+
+    // Chain tick continues under soft draining.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+        defer testing.allocator.free(dir);
+
+        var f: SurvivorFixture = undefined;
+        try f.init(dir, 0, 0, 1);
+        defer f.deinit();
+
+        try f.apply(1, .{ .create = .{ .compensator = "marker", .payload = "a" } }, 1);
+        try f.apply(1, .{ .create = .{ .compensator = "marker", .payload = "b" } }, 3);
+        try f.apply(1, .{ .create = .{ .compensator = "marker", .payload = "c" } }, 5);
+        try f.apply(1, .{ .repeat = .{ .session_id = 5, .retry_time = 0x33, .attempted = false } }, 7);
+        try f.apply(0, .{ .isolate = .{ .host_id = 1, .lost_host_state_id = 7 } }, 1);
+        try testing.expect(f.logic.chainOf(1, 0) != null);
+        f.logic.carrier = .{};
+        _ = try f.attachHealthy(2, zigring.monotonicNs());
+
+        f.frame.soft_draining = true;
+        const tail_before = f.logic.logs[0].status.tail;
+        file.chainTickAt(&f.frame, 1_000_000_000);
+        try testing.expectEqual(tail_before + 1, f.logic.logs[0].status.tail);
+        const op = try survivorChainOpOf(f.logic.logs[0].entry(tail_before));
+        switch (op) {
+            .capture => {},
+            else => return error.ExpectedCapture,
+        }
+        try f.pumpSends();
+    }
+
+    // Catch-up requesting continues under soft draining.
+    {
+        var replica: file.ReplicaFixture = undefined;
+        try replica.init(0);
+        defer replica.deinit();
+
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const entry = try replica.attach(1, outward);
+        const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+        replica.frame.soft_draining = true;
+        file.queueCatchUpLog(&replica.frame, 1);
+        file.catchUpTickAt(&replica.frame, 1_000_000_000);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+        const request = try readSentCatchFrame(outward[1], &frame_buf);
+        try testing.expectEqual(cluster_transport.OP_DELIVER_LOG, request.op);
+        try testing.expectEqual(@as(u8, 1), request.host_id);
+    }
+}
+
+test "a hard demand leaves a queued snapshot tick without a replacement procedure" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = try file.testConfig(dir, 1, 1, .{
+        .size_barrier = config.mib(1),
+        .interval = config.seconds(3600),
+        .slots = 2,
+    });
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+    try ctrl.initRing(1, 1);
+    defer ctrl.rings[1].deinit();
+    try ctrl.initRing(2, 1);
+    defer ctrl.rings[2].deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer file.dropTestLogger(&ctrl, logger);
+
+    var sets = [_]state.IndexState{undefined};
+    try ctrl.initIndexState(&sets[0]);
+    defer ctrl.deinitIndexState(&sets[0]);
+
+    var frame = file.testFrame(&ctrl, 1, logger, &sets);
+    const writer = try openPairWriter(&ctrl, 0, 0, 0x7100);
+    writer.current = @intCast(@divFloor(config.mib(1).value(), @as(u64, writer.lba)) + 1);
+    const free_slots = ctrl.snapshot_slots.freeCount();
+
+    file.stepCQE(&frame, .{
+        .user_data = messages.ShutdownDemandIdx,
+        .res = messages.HardShutdownMsgResult,
+        .flags = 0,
+    });
+    try testing.expect(frame.stopping);
+    try testing.expectEqual(snapshot.Serve.stopped, frame.snap.serve);
+
+    // A tick still queued behind the demand cannot start a replacement.
+    frame.snap.onTick(frame.host());
+    try testing.expect(frame.snap.procedure == null);
+    try testing.expectEqual(free_slots, ctrl.snapshot_slots.freeCount());
+    try testing.expect(ctrl.rings[2].ring.popCQE() == null);
 }

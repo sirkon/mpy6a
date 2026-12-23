@@ -41,8 +41,9 @@ pub const Ctx = struct {
     peer_accept_task_idx: ?u64 = null,
     peer_cancel_task_idx: ?u64 = null,
     /// The per-front peer-handshake table, one entry per
-    /// `cluster.handshake_slots`, empty for a dark transport. Released only
-    /// after every completion it armed has been consumed.
+    /// `cluster.handshake_slots`, empty for a dark transport. Entries stay
+    /// reserved until their completions land on soft; on hard the controller
+    /// keeps the backing storage until `deinit` for late cancels.
     handshakes: []PeerHandshake = &.{},
     /// The client-hand-off table, one entry per `cfg.pendingHandoffs()`. An
     /// entry holds an accepted descriptor until an index adopts it.
@@ -52,7 +53,14 @@ pub const Ctx = struct {
     /// posted.
     dials: []CompDial = &.{},
     round_robin: u16 = 0,
+    /// True once a shutdown demand was accepted. Under a soft demand
+    /// (`hard == false`) existing handshakes, handoffs and dials keep running
+    /// to their normal completions; under a hard demand they are force-closed
+    /// and the report no longer waits for their cancel CQEs.
     draining: bool = false,
+    /// True when the drain is in the hard phase. A hard demand promotes an
+    /// already-soft front in place; the drain itself is one-way.
+    hard: bool = false,
 
     fn front(self: *const Ctx) @TypeOf(self.role.front) {
         return self.role.front;
@@ -90,6 +98,8 @@ pub const PeerHandshake = struct {
     deadline_cancel_requested: bool = false,
     deadline_cancel_sent: bool = false,
     reply_idx: ?u64 = null,
+    reply_cancel_requested: bool = false,
+    reply_cancel_sent: bool = false,
 
     /// The one hand-over post the front keeps while its `MSG_RING` is refused;
     /// the cross-task slot travels with it and is released only on abandonment.
@@ -242,6 +252,31 @@ pub const CompDial = struct {
     }
 };
 
+/// Allocates one front table in the controller's long-lived backing storage.
+/// A hard shutdown reports before every canceled completion has landed, so a
+/// table whose inline buffers may still be kernel targets must outlive the
+/// front thread and is released only by `Controller.deinit()`.
+pub fn allocFrontTable(
+    comptime T: type,
+    ctrl: *resources.Controller,
+    count: usize,
+    storage: *[]u64,
+) ![]T {
+    comptime {
+        if (@alignOf(T) > @alignOf(u64)) @compileError("front table alignment exceeds u64");
+    }
+    if (count == 0) {
+        storage.* = &.{};
+        return &.{};
+    }
+    const bytes = count * @sizeOf(T);
+    const words = @divTrunc(bytes + @sizeOf(u64) - 1, @sizeOf(u64));
+    const raw = try ctrl.allocator.alloc(u64, words);
+    storage.* = raw;
+    const ptr: [*]T = @ptrCast(@alignCast(raw.ptr));
+    return ptr[0..count];
+}
+
 /// Runs the front thread to completion. `role` is the role the thread derived
 /// from its `ring_idx` before reporting `INITIALIZED`.
 pub fn run(ctrl: *resources.Controller, role: resources.Role, logger: *resources.LoggerStuff) void {
@@ -261,62 +296,77 @@ pub fn run(ctrl: *resources.Controller, role: resources.Role, logger: *resources
     };
 
     // The hand-off table is the front's accept budget: `pending_handoffs`
-    // entries, allocated once, released only once the loop is gone.
-    const handoffs = ctrl.allocator.alloc(ClientHandoff, ctrl.cfg.pendingHandoffs()) catch |err| {
+    // entries, allocated once in controller-owned storage so a late CQE after
+    // a hard report can never touch freed table memory.
+    const handoffs = allocFrontTable(
+        ClientHandoff,
+        ctrl,
+        ctrl.cfg.pendingHandoffs(),
+        &ctrl.front_handoff_storage,
+    ) catch |err| {
         ctx.log.err("could not allocate the client handoff table", .{ .err = @errorName(err) });
         std.process.exit(1);
     };
     for (handoffs) |*entry| entry.* = .{};
     ctx.handoffs = handoffs;
-    defer ctrl.allocator.free(handoffs);
 
     // The dial table is the front's compensation budget: one entry per
-    // `compensator_dials`, allocated once and released only once the loop is
-    // gone.
+    // `compensator_dials`, also held by the controller until `deinit`.
     const dial_count = @max(ctx.ctrl.cfg.compensator_dials, 1);
-    const dials = ctrl.allocator.alloc(CompDial, dial_count) catch |err| {
+    const dials = allocFrontTable(
+        CompDial,
+        ctrl,
+        dial_count,
+        &ctrl.front_dial_storage,
+    ) catch |err| {
         ctx.log.err("could not allocate the compensator dial table", .{ .err = @errorName(err) });
         std.process.exit(1);
     };
     for (dials) |*entry| entry.* = .{};
     ctx.dials = dials;
-    defer ctrl.allocator.free(dials);
 
     ctx.log.info("front started", .{ .ring_idx = front.ring_idx });
 
     // The handshake table exists exactly when the peer listener does. Its
-    // buffers and specs live until every completion armed against them has
-    // been consumed, which the loop below guarantees before `run` returns.
+    // buffers and specs live in controller-owned storage held until `deinit`,
+    // so a hard report may return with cancellations still in flight.
     if (ctrl.cfg.cluster) |cluster| {
-        const handshakes = ctrl.allocator.alloc(PeerHandshake, cluster.handshake_slots) catch |err| {
+        const handshakes = allocFrontTable(
+            PeerHandshake,
+            ctrl,
+            cluster.handshake_slots,
+            &ctrl.front_handshake_storage,
+        ) catch |err| {
             ctx.log.err("could not allocate the peer handshake table", .{ .err = @errorName(err) });
             std.process.exit(1);
         };
         for (handshakes) |*entry| entry.* = .{};
         ctx.handshakes = handshakes;
     }
-    defer if (ctx.handshakes.len != 0) ctrl.allocator.free(ctx.handshakes);
 
     while (true) {
         while (ctx.ring.ring.popCQE()) |cqe| handleCqe(&ctx, cqe);
         // A refused cancel or a refused hand-over post never parks: its SQ has
         // room again once the poller drains it, and nothing else may wake us.
         requestHandshakeCancels(&ctx);
+        requestHandoffCancels(&ctx);
         requestDialCancels(&ctx);
         // The front reports on its own account: the children report to the
-        // process directly, so the handshake cancellations are the only thing
-        // it still waits for.
+        // process directly. Soft drains wait for the tables' own completions;
+        // hard drains stop waiting once cancels are pushed and fds are closed.
         if (readyToReport(&ctx)) {
             reportDone(&ctx);
             return;
         }
-        if (!ctx.draining) {
+        // Started posts keep running through a soft drain; a hard drain has
+        // already abandoned them.
+        if (!ctx.hard) {
             retryPosts(&ctx);
             retryHandoffs(&ctx);
             retryDialPosts(&ctx);
         }
         if (hasPendingPost(&ctx) or hasPendingHandoff(&ctx) or hasUnsentCancel(&ctx) or
-            hasPendingDialPost(&ctx) or hasUnsentDialCancel(&ctx))
+            hasUnsentHandoffCancel(&ctx) or hasPendingDialPost(&ctx) or hasUnsentDialCancel(&ctx))
         {
             std.atomic.spinLoopHint();
             continue;
@@ -352,10 +402,9 @@ pub fn handleCqe(ctx: *Ctx, cqe: zigring.CQE) void {
     }
 
     if (task_idx == messages.ShutdownDemandIdx) {
-        // Soft and hard are one action for the front: it refuses new work and
-        // reports. `res` is read by the indexes, which stop differently; a
-        // repeated demand is cut by `ctx.draining`.
-        beginShutdown(ctx);
+        // `res` names the phase: soft cancels accepts and lets started work
+        // finish; hard also force-closes the tables.
+        beginShutdown(ctx, cqe.res);
         return;
     }
 
@@ -802,8 +851,10 @@ pub fn handleReplySend(ctx: *Ctx, task_idx: u64, entry_idx: u32, cqe: zigring.CQ
     const entry = handshakeEntry(ctx, entry_idx) orelse return;
     if (entry.reply_idx != task_idx) return;
     entry.reply_idx = null;
+    entry.reply_cancel_requested = false;
+    entry.reply_cancel_sent = false;
 
-    if (cqe.res != cluster_transport.REPLY_LEN) {
+    if (entry.state != .done and cqe.res != cluster_transport.REPLY_LEN) {
         ctx.log.warn("peer reject reply did not leave whole", .{
             .ring_idx = ctx.front().ring_idx,
             .fd = ctx.ctrl.borrowSocket(&entry.fd),
@@ -843,7 +894,7 @@ fn peerSourceOk(ctx: *const Ctx, fd: posix.fd_t, host_idx: u8) bool {
 fn tryPost(ctx: *Ctx, entry_idx: u32) void {
     const entry = &ctx.handshakes[entry_idx];
     if (entry.state != .posting) return;
-    if (ctx.draining) {
+    if (ctx.hard) {
         closeForShutdown(ctx, entry_idx);
         return;
     }
@@ -1263,7 +1314,7 @@ fn onClientAckSent(ctx: *Ctx, task_idx: u64, entry_idx: u32, cqe: zigring.CQE) v
 fn tryHandoff(ctx: *Ctx, entry_idx: u32) void {
     const entry = &ctx.handoffs[entry_idx];
     if (entry.state != .posting) return;
-    if (ctx.draining) {
+    if (ctx.hard) {
         closeHandoffForShutdown(ctx, entry_idx);
         return;
     }
@@ -1485,6 +1536,8 @@ pub fn closeHandoffsForShutdown(ctx: *Ctx) void {
 /// client no frame to answer with.
 pub fn startDial(ctx: *Ctx, request: cross_task.Payload.CompensationRequest) void {
     if (ctx.draining) {
+        // A soft or hard drain starts no new dial: only already-started ones
+        // run to their normal timeout.
         ctx.log.warn("compensation request dropped: the front is draining", .{
             .ring_idx = ctx.front().ring_idx,
             .compensator_id = request.compensator_id,
@@ -1927,7 +1980,7 @@ fn finishDial(ctx: *Ctx, entry_idx: u32, failed: bool) void {
 fn tryDialPost(ctx: *Ctx, entry_idx: u32) void {
     const entry = &ctx.dials[entry_idx];
     if (entry.state != .posting) return;
-    if (ctx.draining) {
+    if (ctx.hard) {
         abandonDial(ctx, entry_idx);
         return;
     }
@@ -2133,20 +2186,17 @@ fn shardPulseMillis(cfg: *const config.Config) u64 {
     return @intCast(@divTrunc(ns, std.time.ns_per_ms));
 }
 
-/// Drops a handshake the front cannot finish before it stops. A reply already
-/// in flight keeps the descriptor until its own completion closes it; closing
-/// the number underneath the send would risk closing a reused descriptor.
+/// Force-closes a handshake for hard shutdown: every outstanding operation is
+/// canceled, the post slot is released, and the descriptor is closed even when
+/// a send is still in flight. The entry stays reserved (and its table storage
+/// alive until `Controller.deinit()`) so late cancels are harmless.
 fn closeForShutdown(ctx: *Ctx, entry_idx: u32) void {
     const entry = &ctx.handshakes[entry_idx];
     if (entry.state == .free or entry.state == .done) {
         cancelRead(ctx, entry);
         cancelDeadline(ctx, entry);
+        cancelReply(ctx, entry);
         maybeRelease(ctx, entry_idx);
-        return;
-    }
-    if (entry.state == .replying and entry.reply_idx != null) {
-        cancelRead(ctx, entry);
-        cancelDeadline(ctx, entry);
         return;
     }
     if (entry.post_slot) |slot| {
@@ -2163,6 +2213,7 @@ fn closeEntry(ctx: *Ctx, entry_idx: u32) void {
     const entry = &ctx.handshakes[entry_idx];
     cancelRead(ctx, entry);
     cancelDeadline(ctx, entry);
+    cancelReply(ctx, entry);
     ctx.ctrl.closeSocket(&entry.fd);
     entry.state = .done;
     maybeRelease(ctx, entry_idx);
@@ -2186,6 +2237,12 @@ fn cancelDeadline(ctx: *Ctx, entry: *PeerHandshake) void {
     tryCancelDeadline(ctx, entry);
 }
 
+fn cancelReply(ctx: *Ctx, entry: *PeerHandshake) void {
+    if (entry.reply_idx == null) return;
+    entry.reply_cancel_requested = true;
+    tryCancelReply(ctx, entry);
+}
+
 fn tryCancelRead(ctx: *Ctx, entry: *PeerHandshake) void {
     if (!entry.read_cancel_requested or entry.read_cancel_sent) return;
     const target = entry.read_idx orelse return;
@@ -2196,6 +2253,12 @@ fn tryCancelDeadline(ctx: *Ctx, entry: *PeerHandshake) void {
     if (!entry.deadline_cancel_requested or entry.deadline_cancel_sent) return;
     const target = entry.deadline_idx orelse return;
     entry.deadline_cancel_sent = pushCancelRequest(ctx, target);
+}
+
+fn tryCancelReply(ctx: *Ctx, entry: *PeerHandshake) void {
+    if (!entry.reply_cancel_requested or entry.reply_cancel_sent) return;
+    const target = entry.reply_idx orelse return;
+    entry.reply_cancel_sent = pushCancelRequest(ctx, target);
 }
 
 fn pushCancelRequest(ctx: *Ctx, target: u64) bool {
@@ -2213,6 +2276,7 @@ fn requestHandshakeCancels(ctx: *Ctx) void {
     for (ctx.handshakes) |*entry| {
         tryCancelRead(ctx, entry);
         tryCancelDeadline(ctx, entry);
+        tryCancelReply(ctx, entry);
     }
 }
 
@@ -2220,6 +2284,7 @@ fn hasUnsentCancel(ctx: *const Ctx) bool {
     for (ctx.handshakes) |entry| {
         if (entry.read_cancel_requested and !entry.read_cancel_sent and entry.read_idx != null) return true;
         if (entry.deadline_cancel_requested and !entry.deadline_cancel_sent and entry.deadline_idx != null) return true;
+        if (entry.reply_cancel_requested and !entry.reply_cancel_sent and entry.reply_idx != null) return true;
     }
     return false;
 }
@@ -2231,22 +2296,60 @@ fn handshakesQuiescent(ctx: *const Ctx) bool {
     return true;
 }
 
+/// Hard-phase handshake readiness: once a slot has been force-closed and every
+/// outstanding operation's cancel has been pushed, the slot no longer blocks
+/// the report even if neither cancellation CQE has landed yet.
+fn handshakesHardReady(ctx: *const Ctx) bool {
+    for (ctx.handshakes) |entry| {
+        if (entry.state == .free) continue;
+        if (entry.state != .done or entry.fd.isHeld() or entry.post_slot != null) return false;
+        if (entry.read_idx != null and !entry.read_cancel_sent) return false;
+        if (entry.deadline_idx != null and !entry.deadline_cancel_sent) return false;
+        if (entry.reply_idx != null and !entry.reply_cancel_sent) return false;
+    }
+    return true;
+}
+
+fn handoffsHardReady(ctx: *const Ctx) bool {
+    for (ctx.handoffs) |entry| {
+        if (entry.state == .free) continue;
+        if (entry.state != .done or entry.fd.isHeld() or entry.post_slot != null) return false;
+        if (entry.read_idx != null and !entry.read_cancel_sent) return false;
+        if (entry.reply_idx != null and !entry.reply_cancel_sent) return false;
+        if (entry.deadline_idx != null and !entry.deadline_cancel_sent) return false;
+    }
+    return true;
+}
+
+fn dialsHardReady(ctx: *const Ctx) bool {
+    for (ctx.dials) |entry| {
+        if (entry.state == .free) continue;
+        if (entry.state != .done or entry.fd.isHeld() or entry.post_slot != null) return false;
+        if (entry.op_idx != null and !entry.op_cancel_sent) return false;
+        if (entry.deadline_idx != null and !entry.deadline_cancel_sent) return false;
+    }
+    return true;
+}
+
 /// Whether the front may report its own stop.
 ///
 /// Nothing here waits for a child: every index reports to the process on its
-/// own account, so only the tables this front owns keep the report back. Each
-/// entry of them returns to `free` only once every completion it armed has
-/// landed, which is why the three are asked together.
+/// own account, so only the tables this front owns keep the report back. On a
+/// soft drain each entry must return to `free` after all its completions land.
+/// On a hard drain a force-closed entry no longer blocks once its cancels are
+/// pushed and its descriptor is closed; the table storage itself is kept by
+/// the controller until `deinit()` so those late CQEs are still harmless.
 pub fn readyToReport(ctx: *const Ctx) bool {
-    return ctx.draining and handshakesQuiescent(ctx) and handoffsQuiescent(ctx) and dialsQuiescent(ctx);
+    if (!ctx.draining) return false;
+    if (ctx.hard) {
+        return handshakesHardReady(ctx) and handoffsHardReady(ctx) and dialsHardReady(ctx);
+    }
+    return handshakesQuiescent(ctx) and handoffsQuiescent(ctx) and dialsQuiescent(ctx);
 }
 
-fn beginShutdown(ctx: *Ctx) void {
-    if (ctx.draining) return;
-    ctx.draining = true;
-    ctx.log.info("front shutdown started", .{ .ring_idx = ctx.front().ring_idx });
-
-    // 1. Cancel the multishot accepts.
+/// Cancels both accept multishots. Shared by soft and hard phases: neither
+/// arm may route another connection once the drain starts.
+fn cancelAccepts(ctx: *Ctx) void {
     if (ctx.listening) {
         ctx.listening = false;
         const accept_idx = ctx.accept_task_idx.?;
@@ -2262,8 +2365,8 @@ fn beginShutdown(ctx: *Ctx) void {
         }
     }
 
-    // 1b. Cancel the peer accept arm the same way. Its completions are matched
-    // by their own task index, so the two cancels never collide.
+    // The peer accept arm is cancelled the same way. Its completions are
+    // matched by their own task index, so the two cancels never collide.
     if (ctx.peer_listening) {
         ctx.peer_listening = false;
         const peer_idx = ctx.peer_accept_task_idx.?;
@@ -2278,27 +2381,61 @@ fn beginShutdown(ctx: *Ctx) void {
             ctx.log.warn("could not allocate a peer cancel slot", .{ .err = @errorName(err) });
         }
     }
+}
 
-    // 1c. Stop posting peer hand-overs and retire the connections this front
-    // still owns. Their reads and deadlines are cancelled and the entries stay
-    // reserved until those completions land.
+/// Applies one `ShutdownDemandIdx` according to its phase value.
+///
+/// Soft cancels both accept multishots and refuses new client routing, but
+/// leaves already-started peer handshakes, accepted client handoffs and
+/// compensator dials running within their normal timeouts. Hard also
+/// force-closes every active table entry and refuses new operations. A hard
+/// demand after a soft one promotes the same drain in place.
+pub fn beginShutdown(ctx: *Ctx, res: i32) void {
+    const Phase = enum { soft, hard };
+    const phase: Phase = switch (res) {
+        messages.SoftShutdownMsgResult => .soft,
+        messages.HardShutdownMsgResult => .hard,
+        else => {
+            // `MSG_RING` hands the value over verbatim, so an unknown value is
+            // a vocabulary mismatch, not a stop.
+            ctx.log.warn("front ignored an unknown shutdown demand", .{
+                .ring_idx = ctx.front().ring_idx,
+                .res = res,
+            });
+            return;
+        },
+    };
+
+    if (phase == .soft and ctx.draining) return;
+    if (phase == .hard and ctx.hard) return;
+
+    const first = !ctx.draining;
+    ctx.draining = true;
+    if (phase == .hard) ctx.hard = true;
+    if (first) {
+        ctx.log.info("front shutdown started", .{ .ring_idx = ctx.front().ring_idx });
+        cancelAccepts(ctx);
+    } else {
+        ctx.log.info("front hard shutdown started", .{ .ring_idx = ctx.front().ring_idx });
+    }
+
+    if (phase != .hard) return;
+
+    // Hard phase: stop posting and force-close every connection this front
+    // still owns. Each close pushes its cancellations and closes the
+    // descriptor; `readyToReport` will not wait for those cancel CQEs.
     var handshake_idx: u32 = 0;
     while (handshake_idx < ctx.handshakes.len) : (handshake_idx += 1) {
         closeForShutdown(ctx, handshake_idx);
     }
 
-    // 1d. No client hand-over starts or completes from here on: the entries
-    // give their slots back and close the descriptors no index will adopt.
+    // No client hand-over starts or completes from here on: the entries give
+    // their slots back and close the descriptors no index will adopt.
     closeHandoffsForShutdown(ctx);
 
-    // 1e. The dials are local to this front too: their descriptors are closed
-    // and no link or failure slot is posted, because the indexes are draining.
+    // The dials are local to this front too: their descriptors are closed and
+    // no link or failure slot is posted.
     closeDialsForShutdown(ctx);
-
-    // 2. Session creation stops: nothing is routed from now on. Operations and
-    // pulses still pass, and the skeleton has neither. The indexes are told to
-    // drain by the process' own demand, not by this front, and the escalation
-    // to the hard demand belongs to the process' clock, not this loop.
 }
 
 /// Starts the direct greeting of a freshly accepted connection (§4.1). The

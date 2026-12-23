@@ -285,6 +285,106 @@ test "awaitStopCause drops a foreign init-ring completion" {
     try std.testing.expect(f.ctrl.init_ring.ring.popCQE() == null);
 }
 
+fn stopMaskHas(sig: posix.SIG) bool {
+    var current: posix.sigset_t = undefined;
+    posix.sigprocmask(posix.SIG.BLOCK, null, &current);
+    return posix.sigismember(&current, sig);
+}
+
+test "drainStopSignals consumes every queued stop signal to EAGAIN" {
+    // Ignoring the stop signals keeps a failed assertion from killing the test
+    // run when `closeStopGuard` restores the mask.
+    const ignore: posix.Sigaction = .{
+        .handler = .{ .handler = posix.SIG.IGN },
+        .mask = posix.sigemptyset(),
+        .flags = 0,
+    };
+    var prev_int: posix.Sigaction = undefined;
+    var prev_term: posix.Sigaction = undefined;
+    var prev_hup: posix.Sigaction = undefined;
+    posix.sigaction(posix.SIG.INT, &ignore, &prev_int);
+    defer posix.sigaction(posix.SIG.INT, &prev_int, null);
+    posix.sigaction(posix.SIG.TERM, &ignore, &prev_term);
+    defer posix.sigaction(posix.SIG.TERM, &prev_term, null);
+    posix.sigaction(posix.SIG.HUP, &ignore, &prev_hup);
+    defer posix.sigaction(posix.SIG.HUP, &prev_hup, null);
+
+    var guard = try resources.openStopGuard();
+    defer resources.closeStopGuard(&guard);
+
+    try posix.raise(posix.SIG.INT);
+    try posix.raise(posix.SIG.TERM);
+    try posix.raise(posix.SIG.HUP);
+
+    const first = try resources.drainStopSignals(&guard);
+    try std.testing.expect(first != null);
+    const signo = first.?;
+    try std.testing.expect(
+        signo == @backingInt(posix.SIG.INT) or
+            signo == @backingInt(posix.SIG.TERM) or
+            signo == @backingInt(posix.SIG.HUP),
+    );
+
+    // All queued records were consumed: the next read reaches EAGAIN and the
+    // descriptor is no longer readable.
+    try std.testing.expectEqual(@as(?u32, null), try resources.drainStopSignals(&guard));
+    var fds = [1]posix.pollfd{.{
+        .fd = res_handle.borrow(&guard.signal_fd),
+        .events = posix.POLL.IN,
+        .revents = 0,
+    }};
+    try std.testing.expectEqual(@as(usize, 0), try posix.poll(&fds, 0));
+}
+
+test "the signal mask stays blocked through ctrl.deinit until guard close" {
+    var before: posix.sigset_t = undefined;
+    posix.sigprocmask(posix.SIG.BLOCK, null, &before);
+    const before_term = posix.sigismember(&before, posix.SIG.TERM);
+    const before_int = posix.sigismember(&before, posix.SIG.INT);
+    const before_hup = posix.sigismember(&before, posix.SIG.HUP);
+
+    var guard = try resources.openStopGuard();
+    var guard_open = true;
+    defer if (guard_open) resources.closeStopGuard(&guard);
+
+    try std.testing.expect(stopMaskHas(posix.SIG.TERM));
+    try std.testing.expect(stopMaskHas(posix.SIG.INT));
+    try std.testing.expect(stopMaskHas(posix.SIG.HUP));
+
+    var f: file.StopFixture = undefined;
+    try f.init();
+    f.deinit();
+
+    // `ctrl.deinit()` must not restore the stop mask beneath live resources;
+    // the guard is the only owner of that restoration.
+    try std.testing.expect(stopMaskHas(posix.SIG.TERM));
+    try std.testing.expect(stopMaskHas(posix.SIG.INT));
+    try std.testing.expect(stopMaskHas(posix.SIG.HUP));
+
+    resources.closeStopGuard(&guard);
+    guard_open = false;
+
+    try std.testing.expectEqual(before_term, stopMaskHas(posix.SIG.TERM));
+    try std.testing.expectEqual(before_int, stopMaskHas(posix.SIG.INT));
+    try std.testing.expectEqual(before_hup, stopMaskHas(posix.SIG.HUP));
+}
+
+test "500 ms and 750 ms timeouts produce one tick and a nonzero init deadline" {
+    for ([_]u64{ 500 * std.time.ns_per_ms, 750 * std.time.ns_per_ms }) |timeout_ns| {
+        try std.testing.expectEqual(@as(u32, 1), file.tickCount(timeout_ns));
+        const spec = file.initDeadlineSpec(timeout_ns);
+        try std.testing.expect(spec.sec != 0 or spec.nsec != 0);
+        try std.testing.expectEqual(
+            @as(i64, @intCast(timeout_ns)),
+            spec.sec * std.time.ns_per_s + spec.nsec,
+        );
+    }
+
+    // Whole-second values keep their existing tick counts.
+    try std.testing.expectEqual(@as(u32, 2), file.tickCount(std.time.ns_per_s));
+    try std.testing.expectEqual(@as(u32, 16), file.tickCount(8 * std.time.ns_per_s));
+}
+
 test "waitForInitialized disarms the startup deadline" {
     var f: file.StopFixture = undefined;
     try f.init();
@@ -299,12 +399,540 @@ test "waitForInitialized disarms the startup deadline" {
     );
 
     var reported: [max_threads]bool = @splat(false);
-    try file.waitForInitialized(&f.ctrl, 1, &reported);
+    try std.testing.expect(try file.waitForInitialized(&f.ctrl, null, 1, &reported) == null);
     try std.testing.expect(reported[0]);
 
     // Past the deadline the canceled ticker must leave no completion behind.
     file.sleepNs(1200 * std.time.ns_per_ms);
     try std.testing.expect(f.ctrl.init_ring.ring.popCQE() == null);
+}
+
+/// A forked child whose stderr is captured through a pipe. `spawn` returns
+/// null in the child after redirecting its stderr; the child body exits with
+/// `std.process.exit`.
+const ForkedChild = struct {
+    pid: posix.pid_t,
+    read_fd: posix.fd_t,
+
+    fn spawn() !?ForkedChild {
+        var fds: [2]posix.fd_t = undefined;
+        const pipe_res = std.os.linux.pipe2(&fds, .{ .CLOEXEC = true });
+        if (std.os.linux.errno(pipe_res) != .SUCCESS) return error.PipeFailed;
+
+        const raw_pid = std.os.linux.fork();
+        const fork_err = std.os.linux.errno(raw_pid);
+        if (fork_err != .SUCCESS) {
+            _ = std.os.linux.close(fds[0]);
+            _ = std.os.linux.close(fds[1]);
+            return error.ForkFailed;
+        }
+        if (raw_pid == 0) {
+            _ = std.os.linux.close(fds[0]);
+            const dup_res = std.os.linux.dup2(fds[1], 2);
+            if (std.os.linux.errno(dup_res) != .SUCCESS) std.process.exit(97);
+            if (fds[1] != 2) _ = std.os.linux.close(fds[1]);
+            return null;
+        }
+        _ = std.os.linux.close(fds[1]);
+        return .{ .pid = @intCast(raw_pid), .read_fd = fds[0] };
+    }
+
+    fn waitStatus(self: *ForkedChild, timeout_ns: u64) !u32 {
+        const deadline = zigring.monotonicNs() + timeout_ns;
+        while (true) {
+            var status: i32 = 0;
+            const rc = std.os.linux.waitpid(self.pid, &status, std.os.linux.W.NOHANG);
+            const err = std.os.linux.errno(rc);
+            if (err == .SUCCESS) {
+                if (rc != 0) return @bitCast(status);
+            } else if (err != .INTR) {
+                return error.WaitFailed;
+            }
+            if (zigring.monotonicNs() >= deadline) {
+                _ = std.os.linux.kill(self.pid, posix.SIG.KILL);
+                _ = std.os.linux.waitpid(self.pid, &status, 0);
+                return error.ChildTimeout;
+            }
+            file.sleepNs(1 * std.time.ns_per_ms);
+        }
+    }
+
+    fn collect(self: *ForkedChild) ![]u8 {
+        defer _ = std.os.linux.close(self.read_fd);
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(std.testing.allocator);
+        var buf: [4096]u8 = undefined;
+        while (true) {
+            const rc = std.os.linux.read(self.read_fd, &buf, buf.len);
+            const err = std.os.linux.errno(rc);
+            if (err == .INTR) continue;
+            if (err != .SUCCESS) return error.ReadFailed;
+            if (rc == 0) break;
+            try out.appendSlice(std.testing.allocator, buf[0..rc]);
+        }
+        return out.toOwnedSlice(std.testing.allocator);
+    }
+};
+
+fn ignoreSignal(sig: posix.SIG) posix.Sigaction {
+    const ignore: posix.Sigaction = .{
+        .handler = .{ .handler = posix.SIG.IGN },
+        .mask = posix.sigemptyset(),
+        .flags = 0,
+    };
+    var previous: posix.Sigaction = undefined;
+    posix.sigaction(sig, &ignore, &previous);
+    return previous;
+}
+
+fn restoreSignal(sig: posix.SIG, previous: posix.Sigaction) void {
+    posix.sigaction(sig, &previous, null);
+}
+
+fn initFixtureRings(f: *file.StopFixture, total: u16) !void {
+    for (0..total) |i| {
+        try f.ctrl.initRing(@intCast(i), 1);
+    }
+}
+
+fn deinitFixtureRings(f: *file.StopFixture, total: u16) void {
+    for (0..total) |i| {
+        f.ctrl.rings[i].deinit();
+    }
+}
+
+const FlakySender = struct {
+    remaining_full: u32 = 0,
+    attempts: usize = 0,
+    sent: usize = 0,
+    last_task_idx: u64 = 0,
+    last_res: u32 = 0,
+
+    pub fn push(self: *FlakySender, target_fd: posix.fd_t, task_idx: u64, res: u32) !void {
+        _ = target_fd;
+        self.attempts += 1;
+        if (self.remaining_full > 0) {
+            self.remaining_full -= 1;
+            return error.RingFull;
+        }
+        self.sent += 1;
+        self.last_task_idx = task_idx;
+        self.last_res = res;
+    }
+};
+
+const UnexpectedSender = struct {
+    pub fn push(
+        self: *UnexpectedSender,
+        target_fd: posix.fd_t,
+        task_idx: u64,
+        res: u32,
+    ) error{Unexpected}!void {
+        _ = self;
+        _ = target_fd;
+        _ = task_idx;
+        _ = res;
+        return error.Unexpected;
+    }
+};
+
+const RingResponder = struct {
+    const Mode = enum { any_demand, hard_only };
+
+    ctrl: *resources.Controller,
+    total: u16,
+    mode: Mode,
+    running: std.atomic.Value(bool),
+    hard_seen: std.atomic.Value(bool),
+    reported: [max_threads]bool = @splat(false),
+    reported_count: u16 = 0,
+
+    fn run(self: *RingResponder) void {
+        while (self.running.load(.acquire) and self.reported_count < self.total) {
+            var did_work = false;
+            var ring_idx: u16 = 0;
+            while (ring_idx < self.total) : (ring_idx += 1) {
+                if (self.reported[ring_idx]) continue;
+                while (self.ctrl.rings[ring_idx].ring.popCQE()) |cqe| {
+                    did_work = true;
+                    if (cqe.taskIdx() != messages.ShutdownDemandIdx) continue;
+                    if (cqe.res == messages.HardShutdownMsgResult) {
+                        self.hard_seen.store(true, .release);
+                        self.report(ring_idx);
+                    } else if (cqe.res == messages.SoftShutdownMsgResult and self.mode == .any_demand) {
+                        self.report(ring_idx);
+                    }
+                }
+            }
+            if (!did_work) file.sleepNs(200 * std.time.ns_per_us);
+        }
+    }
+
+    fn report(self: *RingResponder, ring_idx: u16) void {
+        if (self.reported[ring_idx]) return;
+        const worker_ring = &self.ctrl.rings[ring_idx];
+        while (true) {
+            worker_ring.ring.pushMsgRingFd(
+                self.ctrl.init_ring.ring.fd,
+                messages.ShutdownDoneIdx,
+                ring_idx,
+                .{},
+            ) catch |err| switch (err) {
+                error.RingFull => {
+                    std.atomic.spinLoopHint();
+                    continue;
+                },
+                error.Unexpected => {},
+            };
+            break;
+        }
+        worker_ring.submitPending();
+        self.reported[ring_idx] = true;
+        self.reported_count += 1;
+    }
+};
+
+const SignalTimer = struct {
+    pid: posix.pid_t,
+    tid: posix.pid_t,
+    delay_ns: u64,
+
+    fn run(self: *SignalTimer) void {
+        file.sleepNs(self.delay_ns);
+        _ = std.os.linux.tgkill(self.pid, self.tid, posix.SIG.TERM);
+    }
+};
+
+test "broadcastStartWork spins through RingFull" {
+    var f: file.StopFixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    const total: u16 = 3;
+    for (0..total) |i| f.ctrl.rings[i].ring.fd = @intCast(10 + i);
+
+    // Six refusals: the first ring spins through all six before succeeding,
+    // the next two succeed on their first attempt.
+    var sender = FlakySender{ .remaining_full = 6 };
+    try file.broadcastStartWorkWith(&f.ctrl, total, 42, &sender);
+
+    try std.testing.expectEqual(@as(usize, 3), sender.sent);
+    try std.testing.expectEqual(@as(usize, 9), sender.attempts);
+    try std.testing.expectEqual(messages.StartWorkIdx, sender.last_task_idx);
+    try std.testing.expectEqual(@as(u32, 42), sender.last_res);
+}
+
+test "broadcastDemand spins through RingFull and skips stopped rings" {
+    var f: file.StopFixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    const total: u16 = 3;
+    for (0..total) |i| f.ctrl.rings[i].ring.fd = @intCast(20 + i);
+
+    var stopped: [max_threads]bool = @splat(false);
+    _ = file.markStopped(&stopped, total, 1);
+
+    var sender = FlakySender{ .remaining_full = 1 };
+    try file.broadcastDemandWith(&f.ctrl, total, &stopped, messages.HardShutdownMsgResult, &sender);
+
+    // Ring 1 already reported and is skipped; ring 0 hit RingFull once, ring 2
+    // succeeded on the first try.
+    try std.testing.expectEqual(@as(usize, 2), sender.sent);
+    try std.testing.expectEqual(@as(usize, 3), sender.attempts);
+    try std.testing.expectEqual(messages.ShutdownDemandIdx, sender.last_task_idx);
+    try std.testing.expectEqual(messages.HardShutdownMsgResult, sender.last_res);
+
+    var failing = UnexpectedSender{};
+    try std.testing.expectError(
+        error.Unexpected,
+        file.broadcastDemandWith(&f.ctrl, total, &stopped, messages.HardShutdownMsgResult, &failing),
+    );
+}
+
+test "a successful shutdown leaves no stale ShutdownTickIdx on the init ring" {
+    var f: file.StopFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const total: u16 = 3;
+    var rings_ready: u16 = 0;
+    defer {
+        var i: u16 = 0;
+        while (i < rings_ready) : (i += 1) f.ctrl.rings[i].deinit();
+    }
+    try initFixtureRings(&f, total);
+    rings_ready = total;
+
+    var responder = RingResponder{
+        .ctrl = &f.ctrl,
+        .total = total,
+        .mode = .any_demand,
+        .running = std.atomic.Value(bool).init(true),
+        .hard_seen = std.atomic.Value(bool).init(false),
+    };
+    const responder_thread = try std.Thread.spawn(.{}, RingResponder.run, .{&responder});
+    defer {
+        responder.running.store(false, .release);
+        responder_thread.join();
+    }
+
+    try file.shutdown(&f.ctrl, total);
+
+    // A canceled ticker's final completion may race the return; wait past the
+    // tick interval and verify the reused init ring stayed completely clean.
+    try std.testing.expect(f.ctrl.init_ring.ring.popCQE() == null);
+    file.sleepNs(1200 * std.time.ns_per_ms);
+    try std.testing.expect(f.ctrl.init_ring.ring.popCQE() == null);
+}
+
+test "a repeated signal during the soft window triggers the hard broadcast immediately" {
+    var f: file.StopFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    f.cfg.shutdown_timeout = config.seconds(1);
+
+    const total: u16 = 3;
+    var rings_ready: u16 = 0;
+    defer {
+        var i: u16 = 0;
+        while (i < rings_ready) : (i += 1) f.ctrl.rings[i].deinit();
+    }
+    try initFixtureRings(&f, total);
+    rings_ready = total;
+
+    const previous_term = ignoreSignal(posix.SIG.TERM);
+    defer restoreSignal(posix.SIG.TERM, previous_term);
+
+    var guard = try resources.openStopGuard();
+    defer resources.closeStopGuard(&guard);
+
+    var responder = RingResponder{
+        .ctrl = &f.ctrl,
+        .total = total,
+        .mode = .hard_only,
+        .running = std.atomic.Value(bool).init(true),
+        .hard_seen = std.atomic.Value(bool).init(false),
+    };
+    const responder_thread = try std.Thread.spawn(.{}, RingResponder.run, .{&responder});
+    defer {
+        responder.running.store(false, .release);
+        responder_thread.join();
+    }
+
+    var timer = SignalTimer{
+        .pid = std.os.linux.getpid(),
+        .tid = std.os.linux.gettid(),
+        .delay_ns = 100 * std.time.ns_per_ms,
+    };
+    const timer_thread = try std.Thread.spawn(.{}, SignalTimer.run, .{&timer});
+    defer timer_thread.join();
+
+    const started_at = zigring.monotonicNs();
+    try file.shutdownWith(&f.ctrl, total, .{ .guard = &guard });
+    const elapsed = zigring.monotonicNs() - started_at;
+
+    // The soft window is 1 s (two 500 ms ticks); the repeated signal must cut
+    // it immediately, so the hard-only responder reports around 100 ms.
+    try std.testing.expect(responder.hard_seen.load(.acquire));
+    try std.testing.expect(elapsed < 750 * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(?u32, null), try resources.drainStopSignals(&guard));
+}
+
+test "a fatal process stop during the soft window escalates to hard immediately" {
+    var f: file.StopFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    f.cfg.shutdown_timeout = config.seconds(1);
+
+    const total: u16 = 3;
+    var rings_ready: u16 = 0;
+    defer {
+        var i: u16 = 0;
+        while (i < rings_ready) : (i += 1) f.ctrl.rings[i].deinit();
+    }
+    try initFixtureRings(&f, total);
+    rings_ready = total;
+
+    var responder = RingResponder{
+        .ctrl = &f.ctrl,
+        .total = total,
+        .mode = .hard_only,
+        .running = std.atomic.Value(bool).init(true),
+        .hard_seen = std.atomic.Value(bool).init(false),
+    };
+    const responder_thread = try std.Thread.spawn(.{}, RingResponder.run, .{&responder});
+    defer {
+        responder.running.store(false, .release);
+        responder_thread.join();
+    }
+
+    // The elephant's fatal request lands on the init ring right after the
+    // soft demand; shutdown must escalate on it instead of waiting the 1 s
+    // soft window.
+    try f.ctrl.init_ring.ring.pushMsgRingFd(
+        f.ctrl.init_ring.ring.fd,
+        messages.ProcessStopRequestIdx,
+        2,
+        .{},
+    );
+    const started_at = zigring.monotonicNs();
+    try file.shutdownWith(&f.ctrl, total, .{});
+    const elapsed = zigring.monotonicNs() - started_at;
+
+    try std.testing.expect(responder.hard_seen.load(.acquire));
+    try std.testing.expect(elapsed < 750 * std.time.ns_per_ms);
+}
+
+test "a fatal process stop starts hard shutdown immediately" {
+    var f: file.StopFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    f.cfg.shutdown_timeout = config.seconds(1);
+
+    const total: u16 = 3;
+    var rings_ready: u16 = 0;
+    defer {
+        var i: u16 = 0;
+        while (i < rings_ready) : (i += 1) f.ctrl.rings[i].deinit();
+    }
+    try initFixtureRings(&f, total);
+    rings_ready = total;
+
+    var responder = RingResponder{
+        .ctrl = &f.ctrl,
+        .total = total,
+        .mode = .hard_only,
+        .running = std.atomic.Value(bool).init(true),
+        .hard_seen = std.atomic.Value(bool).init(false),
+    };
+    const responder_thread = try std.Thread.spawn(.{}, RingResponder.run, .{&responder});
+    defer {
+        responder.running.store(false, .release);
+        responder_thread.join();
+    }
+
+    // The same cause the elephant's corrupt-registry fatality posts.
+    const cause = resources.StopCause{ .process_stop = 2 };
+    const started_at = zigring.monotonicNs();
+    try file.shutdownForCause(&f.ctrl, total, cause, .{});
+    const elapsed = zigring.monotonicNs() - started_at;
+
+    // The soft window is 1 s; a fatal process stop must skip it entirely.
+    try std.testing.expect(responder.hard_seen.load(.acquire));
+    try std.testing.expect(elapsed < 750 * std.time.ns_per_ms);
+}
+
+test "a stop signal in phase A skips launch and reaches normal shutdown" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer std.testing.allocator.free(dir);
+    const shm = resources.testShmFor(dir) orelse return error.SkipZigTest;
+    defer resources.testShmUnlink(shm);
+
+    const cfg: config.Config = .{
+        // An unbindable address: if launch were not skipped, creating the
+        // server socket would fail and runShard would return an error.
+        .bind = "not-an-ip",
+        .port = 0,
+        .indexes = 1,
+        .index_cores = .{ .cores = &.{0} },
+        .elephants = 0,
+        .queue_depth = 64,
+        .cross_task_slots = 64,
+        .sqpoll_threads = 1,
+        .ring_slots_capacity = 4096,
+        .wal = .{ .shmem = .{ .shm = shm, .dir = dir } },
+        .snapshots = .{},
+        .logging = .{
+            .method = .{ .json = {} },
+            .pool_capacity = 64,
+            .pool_frame_size = config.bytes(1024),
+        },
+    };
+
+    const maybe_child = try ForkedChild.spawn();
+    if (maybe_child == null) {
+        _ = ignoreSignal(posix.SIG.TERM);
+        const guard = resources.openStopGuard() catch std.process.exit(2);
+        var guard_mut = guard;
+        posix.raise(posix.SIG.TERM) catch std.process.exit(3);
+        file.runShard(std.heap.c_allocator, &cfg, &guard_mut) catch |err| {
+            std.debug.print("runShard failed: {s}\n", .{@errorName(err)});
+            std.process.exit(4);
+        };
+        resources.closeStopGuard(&guard_mut);
+        std.process.exit(0);
+    }
+
+    var child = maybe_child.?;
+    const status = child.waitStatus(15 * std.time.ns_per_s) catch |err| {
+        std.debug.print("child wait failed: {s}\n", .{@errorName(err)});
+        return err;
+    };
+    const output = try child.collect();
+    defer std.testing.allocator.free(output);
+
+    if (!std.os.linux.W.IFEXITED(status) or std.os.linux.W.EXITSTATUS(status) != 0) {
+        std.debug.print("phase A child output:\n{s}\n", .{output});
+        return error.ChildFailed;
+    }
+}
+
+test "both shutdown windows expiring print missingRings and exit 1 without ctrl.deinit" {
+    const maybe_child = try ForkedChild.spawn();
+    if (maybe_child == null) {
+        _ = ignoreSignal(posix.SIG.TERM);
+        _ = ignoreSignal(posix.SIG.INT);
+
+        var f: file.StopFixture = undefined;
+        f.init() catch std.process.exit(2);
+        f.cfg.shutdown_timeout = config.seconds(1);
+
+        const guard = resources.openStopGuard() catch std.process.exit(3);
+        var guard_mut = guard;
+        defer {
+            std.debug.print("GUARD_CLOSED\n", .{});
+            resources.closeStopGuard(&guard_mut);
+        }
+
+        const total: u16 = 3;
+        var rings_ready: u16 = 0;
+        defer {
+            std.debug.print("DEINIT\n", .{});
+            var i: u16 = 0;
+            while (i < rings_ready) : (i += 1) f.ctrl.rings[i].deinit();
+            f.deinit();
+        }
+        initFixtureRings(&f, total) catch std.process.exit(4);
+        rings_ready = total;
+
+        var stopped: [max_threads]bool = @splat(false);
+        file.shutdownWith(&f.ctrl, total, .{ .guard = &guard_mut, .stopped = &stopped }) catch |err| {
+            std.debug.print("RETURNED_ERR {s}\n", .{@errorName(err)});
+            std.process.exit(5);
+        };
+        std.debug.print("RETURNED_OK\n", .{});
+        std.process.exit(6);
+    }
+
+    var child = maybe_child.?;
+    const status = child.waitStatus(15 * std.time.ns_per_s) catch |err| {
+        std.debug.print("child wait failed: {s}\n", .{@errorName(err)});
+        return err;
+    };
+    const output = try child.collect();
+    defer std.testing.allocator.free(output);
+
+    try std.testing.expect(std.os.linux.W.IFEXITED(status));
+    try std.testing.expectEqual(@as(u8, 1), std.os.linux.W.EXITSTATUS(status));
+    try std.testing.expect(std.mem.indexOf(u8, output, "shutdown timed out") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "front#0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "index#1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "elephant#2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "DEINIT") == null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "GUARD_CLOSED") == null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "RETURNED") == null);
 }
 
 test "u128 high-bits collision" {
@@ -368,7 +996,7 @@ test "index gates open after startup recovery and readiness" {
 
     const total: u16 = 1 + cfg.indexes + cfg.elephants;
     var reported: [max_threads]bool = @splat(false);
-    try file.waitForInitialized(&ctrl, total, &reported);
+    try std.testing.expect(try file.waitForInitialized(&ctrl, null, total, &reported) == null);
 
     // `runThread` no longer opens the gate before `INITIALIZED`; the index
     // thread opens the peer gate after WAL recovery and the client gate on
@@ -897,7 +1525,7 @@ test "dev mode startup emits idle recovery and opens clients with no restart pha
 
     const total: u16 = 1 + cfg.indexes + cfg.elephants;
     var reported: [max_threads]bool = @splat(false);
-    try file.waitForInitialized(&ctrl, total, &reported);
+    try std.testing.expect(try file.waitForInitialized(&ctrl, null, total, &reported) == null);
 
     const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
     while (!ctrl.acceptsClient(0) and zigring.monotonicNs() < deadline) {

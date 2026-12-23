@@ -91,6 +91,7 @@ pub const Frame = struct {
             .index_idx = self.index_idx,
             .data_sets = self.data_sets,
             .logs = self.logs,
+            .soft_draining = self.soft_draining,
         };
     }
 
@@ -189,8 +190,6 @@ pub fn run(ctrl: *resources.Controller, role: resources.Role, logger: *resources
     // chains are not driven until snapshot/WAL recovery and link readiness
     // complete and the recovery scan has resumed them.
     logic.beginRecovery();
-
-    const own_state = &data_sets[ctrl.cfg.host_index];
 
     var frame = Frame{
         .ctrl = ctrl,
@@ -329,11 +328,11 @@ pub fn run(ctrl: *resources.Controller, role: resources.Role, logger: *resources
             continue;
         }
 
-        // Every drain path closes the links before it reports (§3.7).
+        // Every drain path flushes the WAL tail and closes the links before it
+        // reports (§3.7). The hard stop drops waiting work instead of draining
+        // it.
         if (frame.stopping) {
-            teardownLinks(&frame);
-            logic.logCounters(&logger.logger);
-            reportDone(ctrl, ring, role.index.ring_idx);
+            finishHardStop(&frame);
             return;
         }
 
@@ -346,15 +345,11 @@ pub fn run(ctrl: *resources.Controller, role: resources.Role, logger: *resources
         }
 
         // A soft shutdown may have been requested while the last session was
-        // still open; once it closes, the index is done. The replay queue does
-        // not gate shutdown: its contents are dump-persistent state that
+        // still open; once every started attempt, the active snapshot procedure
+        // and the WAL tail have settled, the index is done. The replay queue
+        // does not gate shutdown: its contents are dump-persistent state that
         // survives the restart.
-        if (frame.soft_draining and own_state.sessions.count() == 0) {
-            teardownLinks(&frame);
-            logic.logCounters(&logger.logger);
-            reportDone(ctrl, ring, role.index.ring_idx);
-            return;
-        }
+        if (finishSoftDrain(&frame)) return;
 
         // A pending push must not park: the deferred submission cannot wake
         // itself. A completion that lands meanwhile is drained next pass.
@@ -375,6 +370,127 @@ pub fn drainWindow(frame: *Frame) void {
     var batch = frame.ring.ring.batchedCQ(queue_batch_k) orelse return;
     while (batch.popCQE()) |cqe| stepCQE(frame, cqe);
     batch.commit();
+}
+
+/// Whether any delivery attempt in the pool is still riding a connection.
+pub fn hasRidingDelivery(frame: *const Frame) bool {
+    const pool = frame.pool orelse return false;
+    for (pool.deliveries[0..pool.delivery_len]) |*delivery| {
+        if (delivery.stage == .riding) return true;
+    }
+    return false;
+}
+
+/// Whether `writer` belongs to the index thread that is reporting.
+fn writerOwnedBy(frame: *const Frame, writer: *const wal.WalWriteFile) bool {
+    return writer.index_idx == frame.index_idx;
+}
+
+/// Whether one writer's tail has settled for the soft report. A faulted or
+/// closed writer is skipped. A flush in flight keeps the report withheld; a
+/// parked flush is retried once and then skipped when its submission is
+/// blocked, so a backpressured writer cannot hang shutdown.
+fn writerTailSettled(frame: *Frame, writer: *wal.WalWriteFile) bool {
+    if (writer.faulted or writer.closed) return true;
+    if (writer.flush_in_flight) return false;
+    if (writer.flush_pending) {
+        pumpWalFlush(frame, writer);
+        if (writer.flush_in_flight) return false;
+        if (writer.flush_pending) return true;
+    }
+    return true;
+}
+
+/// Whether this index's own WAL writers have no tail flush the soft report
+/// must wait for.
+pub fn ownWalTailSettled(frame: *Frame) bool {
+    for (frame.ctrl.wal_writers) |maybe| {
+        const writer = maybe orelse continue;
+        if (!writerOwnedBy(frame, writer)) continue;
+        if (!writerTailSettled(frame, writer)) return false;
+    }
+    if (frame.snap.window) |*window| {
+        if (writerOwnedBy(frame, window.new) and !writerTailSettled(frame, window.new)) return false;
+    }
+    return true;
+}
+
+/// Whether a soft-draining index satisfies every report condition: no active
+/// session, no `.riding` delivery, no unfinished snapshot procedure and no
+/// unflushed WAL tail on its own writers.
+pub fn softDrainReady(frame: *Frame) bool {
+    if (!frame.soft_draining) return false;
+    if (localSet(frame)) |st| {
+        if (st.sessions.count() != 0) return false;
+    }
+    if (hasRidingDelivery(frame)) return false;
+    if (frame.snap.procedure != null) return false;
+    if (frame.snap.pending_push != null) return false;
+    if (frame.snap.window != null) return false;
+    return ownWalTailSettled(frame);
+}
+
+/// Bounded best-effort tail flush before the shutdown report
+/// (`drainWriterQuiet` logic with a deadline). Faulted, closed and blocked
+/// writers are skipped; writers owned by another index are never touched.
+pub fn flushOwnWalTails(frame: *Frame) void {
+    const deadline_ns = zigring.monotonicNs() + wal_tail_flush_budget_ns;
+    for (frame.ctrl.wal_writers) |maybe| {
+        const writer = maybe orelse continue;
+        if (!writerOwnedBy(frame, writer)) continue;
+        drainOwnWriterBounded(frame, writer, deadline_ns);
+    }
+    if (frame.snap.window) |*window| {
+        if (writerOwnedBy(frame, window.new)) drainOwnWriterBounded(frame, window.new, deadline_ns);
+    }
+}
+
+const wal_tail_flush_budget_ns: u64 = 100 * std.time.ns_per_ms;
+
+fn drainOwnWriterBounded(frame: *Frame, writer: *wal.WalWriteFile, deadline_ns: u64) void {
+    while (true) {
+        if (writer.faulted or writer.closed) return;
+        if (writer.isQuiet()) return;
+        if (!writer.flush_in_flight) {
+            pumpWalFlush(frame, writer);
+            if (!writer.flush_in_flight) {
+                // Nothing to submit, or the submission is blocked by ring/slot
+                // backpressure: skip it rather than park on a completion that
+                // cannot arrive.
+                return;
+            }
+        }
+        while (writer.flush_in_flight) {
+            if (writer.faulted) return;
+            if (frame.ring.ring.popCQE()) |cqe| {
+                stepCQE(frame, cqe);
+                continue;
+            }
+            if (zigring.monotonicNs() >= deadline_ns) return;
+            const pause = std.os.linux.timespec{ .sec = 0, .nsec = 100 * std.time.ns_per_us };
+            _ = std.os.linux.nanosleep(&pause, null);
+        }
+    }
+}
+
+/// Completes a hard stop: flush this index's WAL tails best-effort, close the
+/// links and report.
+pub fn finishHardStop(frame: *Frame) void {
+    flushOwnWalTails(frame);
+    teardownLinks(frame);
+    if (frame.logic) |logic| logic.logCounters(&frame.logger.logger);
+    reportDone(frame.ctrl, frame.ring, frame.ring_idx);
+}
+
+/// Finishes a soft drain once every report condition holds; returns false and
+/// leaves the frame running while any condition is still outstanding.
+pub fn finishSoftDrain(frame: *Frame) bool {
+    if (!softDrainReady(frame)) return false;
+    flushOwnWalTails(frame);
+    teardownLinks(frame);
+    if (frame.logic) |logic| logic.logCounters(&frame.logger.logger);
+    reportDone(frame.ctrl, frame.ring, frame.ring_idx);
+    return true;
 }
 
 /// Whether an otherwise idle pass may park the ring.
@@ -410,6 +526,9 @@ fn onShutdownDemand(frame: *Frame, kind: cqe_view.ShutdownKind, res: i32) void {
         .hard => {
             if (frame.stopping) return;
             frame.stopping = true;
+            // The process is coming down: drop any waiting snapshot procedure
+            // without awaiting a reply the elephant will not send.
+            frame.snap.abandonProcedure(frame.host());
             frame.logger.logger.info("index hard shutdown", .{ .ring_idx = frame.ring_idx });
         },
         // `MSG_RING` hands the sender's `msg_result` over verbatim, so an
@@ -2017,6 +2136,17 @@ fn refusalOf(code: ?client_protocol.Code) ?client_protocol.CommitError {
 /// operation while the first is still in flight and, for the size-bearing
 /// operations, the session's byte cap. A refusal here costs no record.
 fn sessionGate(frame: *Frame, decoded: client_protocol.Decoded) ?client_protocol.Code {
+    // A soft drain refuses only new work: creates and client-requested repeats
+    // tell the client to reconnect with `not_accepting` (a repeatable refusal
+    // that leaves the connection open). Existing session operations, pulses,
+    // control frames and delivery acknowledgements keep their ordinary checks;
+    // internal repeats from delivery settlement never pass through this gate.
+    if (frame.soft_draining) {
+        switch (decoded.args) {
+            .create, .repeat => return .not_accepting,
+            else => {},
+        }
+    }
     const st = localSet(frame) orelse return null;
     const limit = frame.ctrl.sessionLimit();
 
@@ -2097,7 +2227,8 @@ pub fn recordClientOp(
         .overwrite => |overwrite| .{ .overwrite = .{ .session_id = overwrite.session_id, .payload = overwrite.payload } },
         .close_session => |close| .{ .close = .{ .session_id = close.session_id } },
         .repeat => |repeat| blk: {
-            if (repeat.timeout_secs == 0) {
+            // The soft-drain gate refuses the repeat before argument checks.
+            if (repeat.timeout_secs == 0 and !frame.soft_draining) {
                 answerClientOp(frame, pool, slot, decoded, .bad_argument);
                 return;
             }
@@ -2477,16 +2608,22 @@ fn deliveryPump(frame: *Frame, now_ns: u64) void {
     if (backgroundSuppressed(frame)) return;
     const pool = frame.pool orelse return;
 
-    if (frame.logic) |logic| {
-        for (logic.takeCompensated()) |session_id| {
-            if (pool.addDelivery(session_id) != null) {
-                refreshSessionWheel(frame, session_id);
-                continue;
+    // A soft drain starts no new compensation work: compensated sessions stay
+    // unpicked and `.pending` attempts stay untouched (they are not failures
+    // and survive restart). Only attempts already riding finish or time out,
+    // and their terminal repeat/close record is part of that started attempt.
+    if (!frame.soft_draining) {
+        if (frame.logic) |logic| {
+            for (logic.takeCompensated()) |session_id| {
+                if (pool.addDelivery(session_id) != null) {
+                    refreshSessionWheel(frame, session_id);
+                    continue;
+                }
+                frame.logger.logger.warn("delivery list is full, the session stays undelivered", .{
+                    .ring_idx = frame.ring_idx,
+                    .session_slice = state.sliceOf(session_id),
+                });
             }
-            frame.logger.logger.warn("delivery list is full, the session stays undelivered", .{
-                .ring_idx = frame.ring_idx,
-                .session_slice = state.sliceOf(session_id),
-            });
         }
     }
 
@@ -2494,7 +2631,7 @@ fn deliveryPump(frame: *Frame, now_ns: u64) void {
     while (idx < pool.delivery_len) : (idx += 1) {
         const delivery = pool.deliveryAt(idx) orelse break;
         switch (delivery.stage) {
-            .pending => deliveryAttach(frame, pool, idx),
+            .pending => if (!frame.soft_draining) deliveryAttach(frame, pool, idx),
             .riding => deliveryStep(frame, pool, idx, now_ns),
             .failed => {
                 deliverySettle(frame, pool, idx);
@@ -7152,6 +7289,9 @@ pub fn chainTick(frame: *Frame) void {
 /// The record's buffers belong to the controller's op-buffer pool, and
 /// `commitMutation` takes them: a plan the driver returns is always committed.
 pub fn compensationTick(frame: *Frame) void {
+    // A soft drain starts no new compensation work: do not even read or plan
+    // from the replay queue head, and send no CompensationRequest to the front.
+    if (frame.soft_draining) return;
     if (backgroundSuppressed(frame)) return;
     const logic = frame.logic orelse return;
     const host = wheelHost(frame);
