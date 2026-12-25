@@ -295,6 +295,20 @@ pub fn TimingWheel(comptime ticks: comptime_int, comptime blockSize: comptime_in
             self.pool.return_block(b);
         }
 
+        /// Whether the wheel holds no live entries. Used by the snapshot
+        /// install own-host gate: an empty wheel means no session liveness
+        /// timer can still reference the data set being replaced.
+        pub fn isEmpty(self: *const Self) bool {
+            for (self.slots) |s| {
+                var bi: usize = 0;
+                while (bi < s.len) : (bi += 1) {
+                    const b = s.blocks[bi] orelse continue;
+                    if (b.occupied > 0) return false;
+                }
+            }
+            return true;
+        }
+
         /// Advance the wheel one tick: drain the matured stripe and deliver its
         /// live payloads. The returned values are an unordered set (newest-first);
         /// callers that need an order sort the slice themselves. `placeholder`

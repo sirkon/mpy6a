@@ -16,6 +16,7 @@ const replay_queue = @import("replay_queue.zig");
 const cross_task = @import("cross_task.zig");
 const slots = @import("slots.zig");
 const snapshot = @import("snapshot.zig");
+const snapshot_transfer = @import("snapshot_transfer.zig");
 const cluster_transport = @import("cluster_transport.zig");
 const consensus_driver = @import("consensus_driver.zig");
 const client_protocol = @import("client_protocol.zig");
@@ -11751,7 +11752,7 @@ test "phase 4 malformed transport payloads are consumed without stalling" {
     try testing.expectEqual(cluster_transport.LinkState.up, entry.state);
 }
 
-test "phase 4 snapshot request replies once with deferred failure and retries backpressure" {
+test "phase 2 snapshot source failure replies once with no_snapshot and retries backpressure" {
     const testing = std.testing;
 
     var replica: file.ReplicaFixture = undefined;
@@ -11761,9 +11762,10 @@ test "phase 4 snapshot request replies once with deferred failure and retries ba
     const outward = try socketPair();
     defer _ = std.os.linux.close(outward[1]);
     const entry = try replica.attach(1, outward);
+    const log_host: u8 = 1;
 
     var payload: [cluster_transport.FRAME_CAP]u8 = undefined;
-    const plen = try cluster_transport.encodeDeliverSnapshot(&payload, .{ .host_id = 6 });
+    const plen = try cluster_transport.encodeDeliverSnapshot(&payload, .{ .host_id = log_host });
     var wire: [cluster_transport.FRAME_CAP]u8 = undefined;
     const len = try cluster_transport.encodeFrame(&wire, .{
         .seq_id = 0,
@@ -11781,6 +11783,10 @@ test "phase 4 snapshot request replies once with deferred failure and retries ba
     try testing.expectEqual(@as(u64, 0), entry.delivered);
     try testing.expect(entry.reorder.peekHeadCond(entry.delivered) != null);
     try testing.expectEqual(@as(u64, 0), entry.seq_abs);
+    try testing.expectEqualStrings(
+        "no_snapshot",
+        file.responderSnapshotSessionFor(&replica.frame, entry, log_host).?.pending_failure.?,
+    );
 
     seq = 0;
     while (seq < entry.inflight) : (seq += 1) entry.setSendBusy(seq, false);
@@ -11793,11 +11799,11 @@ test "phase 4 snapshot request replies once with deferred failure and retries ba
     const view = try cluster_transport.decodeFrame(reply[0..reply_len]);
     try testing.expectEqual(cluster_transport.OP_DELIVER_SNAPSHOT_RESPONSE, view.op_code);
     const decoded = try cluster_transport.decodeDeliverSnapshotResponse(view.payload);
-    try testing.expectEqual(@as(u8, 6), decoded.host_id);
+    try testing.expectEqual(log_host, decoded.host_id);
     try testing.expectEqual(@as(u32, 0), decoded.seq_id);
     switch (decoded.data) {
         .delivery_failure => |failure| {
-            try testing.expectEqualStrings("snapshot_transfer_deferred", failure.diag);
+            try testing.expectEqualStrings("no_snapshot", failure.diag);
         },
         else => return error.ExpectedDeliveryFailure,
     }
@@ -11882,6 +11888,1526 @@ test "phase 4 unexpected snapshot responses and commits are consumed with warnin
         try testing.expectEqual(@as(u128, 0), replica.frame.data_sets[0].state);
         seq_abs += 1;
     }
+}
+
+// ============================================================================
+// Phase 2: responder snapshot source selection, sessions, and source errors
+// ============================================================================
+
+const SnapshotReplyKind = enum { snapshot, log, delivery_failure };
+
+const SnapshotReply = struct {
+    host_id: u8,
+    seq_id: u32,
+    kind: SnapshotReplyKind,
+    data: []const u8 = &.{},
+    final: bool = false,
+    diag: []const u8 = "",
+    frame_len: usize = 0,
+};
+
+fn readSnapshotReply(fd: posix.fd_t, buf: []u8) !SnapshotReply {
+    const len = try file.readFrame(fd, buf);
+    const view = try cluster_transport.decodeFrame(buf[0..len]);
+    try std.testing.expectEqual(cluster_transport.OP_DELIVER_SNAPSHOT_RESPONSE, view.op_code);
+    const decoded = try cluster_transport.decodeDeliverSnapshotResponse(view.payload);
+    var reply = SnapshotReply{
+        .host_id = decoded.host_id,
+        .seq_id = decoded.seq_id,
+        .kind = .snapshot,
+        .frame_len = len,
+    };
+    switch (decoded.data) {
+        .snapshot => |arm| {
+            reply.kind = .snapshot;
+            reply.data = arm.data;
+            reply.final = arm.final;
+        },
+        .log => |arm| {
+            reply.kind = .log;
+            reply.data = arm.data;
+            reply.final = arm.final;
+        },
+        .delivery_failure => |arm| {
+            reply.kind = .delivery_failure;
+            reply.diag = arm.diag;
+        },
+    }
+    return reply;
+}
+
+const SnapshotPaths = struct {
+    dir: []u8,
+    snapshot: [:0]u8,
+    wal_path: [:0]u8,
+
+    fn deinit(self: *SnapshotPaths, allocator: std.mem.Allocator) void {
+        allocator.free(self.dir);
+        allocator.free(self.snapshot);
+        allocator.free(self.wal_path);
+    }
+};
+
+fn snapshotPaths(f: *file.ReplicaFixture, host: u8, tag: u128) !SnapshotPaths {
+    const allocator = std.testing.allocator;
+    try f.ctrl.ensureIndexDir(f.frame.index_idx);
+    const dir = try f.ctrl.indexDirPath(f.frame.index_idx);
+    errdefer allocator.free(dir);
+    const snapshot_path = try wal.snapshotPath(allocator, dir, host, f.frame.index_idx, tag);
+    errdefer allocator.free(snapshot_path);
+    const wal_path = try wal.walPath(allocator, dir, host, f.frame.index_idx, tag);
+    return .{ .dir = dir, .snapshot = snapshot_path, .wal_path = wal_path };
+}
+
+fn buildSnapshotDump(f: *file.ReplicaFixture, payload: []const u8) ![]u8 {
+    var st: state.IndexState = undefined;
+    try f.ctrl.initIndexState(&st);
+    defer f.ctrl.deinitIndexState(&st);
+    st.state = 0x42;
+    if (payload.len != 0) {
+        _ = try f.ctrl.applyIndexOp(&st, .{
+            .create = .{ .compensator = "marker", .payload = payload },
+        });
+    }
+    return snapshot_transfer.testSnapshotDump(&f.ctrl, &st, null);
+}
+
+fn installSnapshotSourceFor(
+    ctrl: *resources.Controller,
+    frame: *file.Frame,
+    host: u8,
+    tag: u128,
+    state_id: u128,
+    dump_bytes: ?[]const u8,
+    records: []const snapshot_transfer.TestWalRecord,
+) !SnapshotPaths {
+    const allocator = std.testing.allocator;
+    try ctrl.ensureIndexDir(frame.index_idx);
+    const dir = try ctrl.indexDirPath(frame.index_idx);
+    errdefer allocator.free(dir);
+    const snapshot_path = try wal.snapshotPath(allocator, dir, host, frame.index_idx, tag);
+    errdefer allocator.free(snapshot_path);
+    const wal_path = try wal.walPath(allocator, dir, host, frame.index_idx, tag);
+    var paths = SnapshotPaths{
+        .dir = dir,
+        .snapshot = snapshot_path,
+        .wal_path = wal_path,
+    };
+    errdefer paths.deinit(allocator);
+    if (dump_bytes) |bytes| try writeFileBytes(paths.snapshot, bytes);
+    if (records.len == 0) {
+        const fd = try createWalFile(paths.wal_path);
+        _ = std.os.linux.close(fd);
+    } else {
+        try snapshot_transfer.testWriteWalTail(ctrl, host, frame.index_idx, tag, records);
+    }
+    try ctrl.rewriteRegistry(frame.index_idx, .{
+        .host_idx = host,
+        .snapshot_path = paths.snapshot,
+        .wal_path = paths.wal_path,
+        .state = state_id,
+    });
+    return paths;
+}
+
+fn installSnapshotSource(
+    f: *file.ReplicaFixture,
+    host: u8,
+    tag: u128,
+    state_id: u128,
+    dump_bytes: ?[]const u8,
+    records: []const snapshot_transfer.TestWalRecord,
+) !SnapshotPaths {
+    return installSnapshotSourceFor(
+        &f.ctrl,
+        &f.frame,
+        host,
+        tag,
+        state_id,
+        dump_bytes,
+        records,
+    );
+}
+
+fn pushDeliverSnapshotFrame(
+    entry: *cluster_transport.LinkEntry,
+    abs: u64,
+    host_id: u8,
+) !void {
+    var payload: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const plen = try cluster_transport.encodeDeliverSnapshot(&payload, .{ .host_id = host_id });
+    var wire: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const len = try cluster_transport.encodeFrame(&wire, .{
+        .seq_id = @truncate(abs),
+        .vector_clock_frame = .{ .host_idx = 0, .state = 0 },
+        .op_code = cluster_transport.OP_DELIVER_SNAPSHOT,
+        .op_payload = payload[0..plen],
+    });
+    try entry.reorder.push(abs, wire[0..len]);
+}
+
+fn pushSnapshotCommitFrame(
+    entry: *cluster_transport.LinkEntry,
+    host_id: u8,
+    seq_id: u32,
+    abs: u64,
+) !void {
+    var payload: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const plen = try cluster_transport.encodeDeliverSnapshotCommit(&payload, .{
+        .host_id = host_id,
+        .seq_id = seq_id,
+    });
+    var wire: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const len = try cluster_transport.encodeFrame(&wire, .{
+        .seq_id = @truncate(abs),
+        .vector_clock_frame = .{ .host_idx = 0, .state = 0 },
+        .op_code = cluster_transport.OP_DELIVER_SNAPSHOT_COMMIT,
+        .op_payload = payload[0..plen],
+    });
+    try entry.reorder.push(abs, wire[0..len]);
+}
+
+fn commitSnapshotSequence(
+    f: *file.ReplicaFixture,
+    entry: *cluster_transport.LinkEntry,
+    host_id: u8,
+    seq_id: u32,
+) !void {
+    const abs = entry.delivered;
+    try pushSnapshotCommitFrame(entry, host_id, seq_id, abs);
+    file.drainFrames(&f.frame, entry);
+    try std.testing.expectEqual(abs + 1, entry.delivered);
+}
+
+fn readPumpedSnapshotReply(
+    f: *file.ReplicaFixture,
+    entry: *cluster_transport.LinkEntry,
+    peer_fd: posix.fd_t,
+    buf: []u8,
+) !SnapshotReply {
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    try std.testing.expect(file.pumpSends(&f.frame, entry, deadline));
+    return readSnapshotReply(peer_fd, buf);
+}
+
+fn sendAndDrainSnapshotRequest(
+    f: *file.ReplicaFixture,
+    entry: *cluster_transport.LinkEntry,
+    host_id: u8,
+) !void {
+    try pushDeliverSnapshotFrame(entry, entry.delivered, host_id);
+    file.drainFrames(&f.frame, entry);
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    try std.testing.expect(file.pumpSends(&f.frame, entry, deadline));
+}
+
+/// Drives the complete snapshot response stream after a request has already
+/// been drained and its header submitted: reads the header, commits it, reads
+/// and commits every dump chunk, then reads and commits the empty final `.log`
+/// chunk. Asserts byte-for-byte reassembly and returns the data chunk count.
+fn finishSnapshotTransfer(
+    f: *file.ReplicaFixture,
+    entry: *cluster_transport.LinkEntry,
+    peer_fd: posix.fd_t,
+    host_id: u8,
+    state_id: u128,
+    expected_dump: []const u8,
+) !usize {
+    const testing = std.testing;
+    var buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+
+    var reply = try readPumpedSnapshotReply(f, entry, peer_fd, &buf);
+    try testing.expectEqual(host_id, reply.host_id);
+    try testing.expectEqual(@as(u32, 0), reply.seq_id);
+    try testing.expectEqual(SnapshotReplyKind.snapshot, reply.kind);
+    try testing.expect(!reply.final);
+    try testing.expectEqual(@as(usize, snapshot_transfer.HEADER_LEN), reply.data.len);
+    const header = try snapshot_transfer.decodeHeader(reply.data);
+    try testing.expectEqual(host_id, header.host_idx);
+    try testing.expectEqual(f.frame.index_idx, header.index_idx);
+    try testing.expectEqual(state_id, header.state);
+    try testing.expectEqual(@as(u64, @intCast(expected_dump.len)), header.dump_len);
+    try commitSnapshotSequence(f, entry, host_id, 0);
+
+    var covered: usize = 0;
+    var chunks: usize = 0;
+    while (true) {
+        reply = try readPumpedSnapshotReply(f, entry, peer_fd, &buf);
+        try testing.expectEqual(host_id, reply.host_id);
+        try testing.expectEqual(@as(u32, @intCast(chunks + 1)), reply.seq_id);
+        switch (reply.kind) {
+            .snapshot => {
+                try testing.expect(!reply.final);
+                const expected_len = @min(snapshot_transfer.DUMP_CHUNK_MAX, expected_dump.len - covered);
+                try testing.expectEqual(expected_len, reply.data.len);
+                const end = covered + reply.data.len;
+                try testing.expect(end <= expected_dump.len);
+                try testing.expectEqualSlices(u8, expected_dump[covered..end], reply.data);
+                const seq = reply.seq_id;
+                covered = end;
+                chunks += 1;
+                try commitSnapshotSequence(f, entry, host_id, seq);
+            },
+            .log => {
+                try testing.expect(reply.final);
+                try testing.expectEqual(@as(usize, 0), reply.data.len);
+                try commitSnapshotSequence(f, entry, host_id, reply.seq_id);
+                break;
+            },
+            .delivery_failure => return error.UnexpectedDeliveryFailure,
+        }
+    }
+    try testing.expectEqual(expected_dump.len, covered);
+    return chunks;
+}
+
+fn expectSnapshotFailureReply(
+    f: *file.ReplicaFixture,
+    entry: *cluster_transport.LinkEntry,
+    peer_fd: posix.fd_t,
+    host_id: u8,
+    diag: []const u8,
+) !void {
+    const testing = std.testing;
+    const delivered_before = entry.delivered;
+    const sent_before = entry.seq_abs;
+    try sendAndDrainSnapshotRequest(f, entry, host_id);
+    try testing.expectEqual(delivered_before + 1, entry.delivered);
+    try testing.expectEqual(sent_before + 1, entry.seq_abs);
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    try testing.expect(file.pumpSends(&f.frame, entry, deadline));
+    var buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const reply = try readSnapshotReply(peer_fd, &buf);
+    try testing.expectEqual(host_id, reply.host_id);
+    try testing.expectEqual(@as(u32, 0), reply.seq_id);
+    try testing.expectEqual(SnapshotReplyKind.delivery_failure, reply.kind);
+    try testing.expectEqualStrings(diag, reply.diag);
+    // Consumed at submission: a second drain sends no duplicate failure.
+    file.drainFrames(&f.frame, entry);
+    try testing.expectEqual(sent_before + 1, entry.seq_abs);
+    if (file.responderSnapshotSessionFor(&f.frame, entry, host_id)) |session| {
+        try testing.expect(!session.active);
+        try testing.expect(session.pending_failure == null);
+        try testing.expect(!session.snapshot_fd.isHeld());
+    }
+}
+
+test "phase 2 snapshot source selection pins registry snapshot wal fd and cursor state" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+    const log_host: u8 = 1;
+    const tag: u128 = 0x101;
+    const state_id: u128 = 0x101;
+
+    const dump = try buildSnapshotDump(&replica, "phase2 source");
+    defer testing.allocator.free(dump);
+    var paths = try installSnapshotSource(&replica, log_host, tag, state_id, dump, &.{});
+    defer paths.deinit(testing.allocator);
+
+    try sendAndDrainSnapshotRequest(&replica, entry, log_host);
+    try testing.expectEqual(@as(u64, 1), entry.delivered);
+    // The first response carries the fixed 27-byte header with final=false.
+    try testing.expectEqual(@as(u64, 1), entry.seq_abs);
+    var reply_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const reply = try readPumpedSnapshotReply(&replica, entry, outward[1], &reply_buf);
+    try testing.expectEqual(log_host, reply.host_id);
+    try testing.expectEqual(@as(u32, 0), reply.seq_id);
+    try testing.expectEqual(SnapshotReplyKind.snapshot, reply.kind);
+    try testing.expect(!reply.final);
+    try testing.expectEqual(@as(usize, snapshot_transfer.HEADER_LEN), reply.data.len);
+    const decoded_header = try snapshot_transfer.decodeHeader(reply.data);
+    try testing.expectEqual(log_host, decoded_header.host_idx);
+    try testing.expectEqual(replica.frame.index_idx, decoded_header.index_idx);
+    try testing.expectEqual(state_id, decoded_header.state);
+    try testing.expectEqual(@as(u64, dump.len), decoded_header.dump_len);
+
+    const session = file.responderSnapshotSessionFor(&replica.frame, entry, log_host) orelse return error.MissingSnapshotSession;
+    try testing.expect(session.active);
+    try testing.expectEqual(@as(u32, 0), session.seq_id);
+    try testing.expect(session.awaiting_commit);
+    try testing.expectEqual(state_id, session.state);
+    try testing.expectEqual(tag, session.tag);
+    try testing.expectEqualStrings(paths.wal_path, session.wal_path.?);
+    try testing.expectEqual(@as(u64, dump.len), session.dump_len);
+    try testing.expectEqual(log_host, session.header.host_idx);
+    try testing.expectEqual(replica.frame.index_idx, session.header.index_idx);
+    try testing.expectEqual(state_id, session.header.state);
+    try testing.expectEqual(@as(u64, dump.len), session.header.dump_len);
+    try testing.expectEqual(snapshot_transfer.Phase.header, session.phase);
+    try testing.expectEqual(@as(u64, dump.len), session.dump_cursor.dump_len);
+    try testing.expectEqual(@as(u64, 0), session.dump_cursor.offset);
+    try testing.expect(session.pending_failure == null);
+    try testing.expect(session.snapshot_fd.isHeld());
+    const pinned_fd = res_handle.borrow(&session.snapshot_fd);
+    try testing.expect(!file.fdClosed(pinned_fd));
+}
+
+test "phase 2 snapshot no_snapshot on missing host line and empty state zero line" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+    const log_host: u8 = 1;
+
+    // No registry line names the host at all.
+    try expectSnapshotFailureReply(&replica, entry, outward[1], log_host, "no_snapshot");
+
+    // A committed line with state 0 is an empty source, not a snapshot source.
+    const dump = try buildSnapshotDump(&replica, "empty state source");
+    defer testing.allocator.free(dump);
+    var paths = try installSnapshotSource(&replica, log_host, 0x55, 0, dump, &.{});
+    defer paths.deinit(testing.allocator);
+    try expectSnapshotFailureReply(&replica, entry, outward[1], log_host, "no_snapshot");
+}
+
+test "phase 2 snapshot registry_read_error for corrupt and short registry" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+
+    try replica.ctrl.ensureIndexDir(replica.frame.index_idx);
+    const registry = try replica.ctrl.registryPath(replica.frame.index_idx);
+    defer testing.allocator.free(registry);
+
+    try resources.writeRawFile(registry, "not a registry line\n");
+    try expectSnapshotFailureReply(&replica, entry, outward[1], 1, "registry_read_error");
+
+    try resources.writeRawFile(registry, "{\"host_idx\":1");
+    try expectSnapshotFailureReply(&replica, entry, outward[1], 1, "registry_read_error");
+}
+
+test "phase 2 snapshot registry_read_error for unreadable registry" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+
+    try replica.ctrl.ensureIndexDir(replica.frame.index_idx);
+    const registry = try replica.ctrl.registryPath(replica.frame.index_idx);
+    defer testing.allocator.free(registry);
+    try testing.expectEqual(
+        std.os.linux.E.SUCCESS,
+        std.os.linux.errno(std.os.linux.mkdir(registry, 0o755)),
+    );
+    try expectSnapshotFailureReply(&replica, entry, outward[1], 1, "registry_read_error");
+}
+
+test "phase 2 snapshot snapshot_read_error for missing unreadable truncated wrong-version and invalid dumps" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+    const log_host: u8 = 1;
+
+    // Missing snapshot file.
+    var paths = try installSnapshotSource(&replica, log_host, 0x201, 0x201, null, &.{});
+    defer paths.deinit(testing.allocator);
+    try expectSnapshotFailureReply(&replica, entry, outward[1], log_host, "snapshot_read_error");
+
+    const dump = try buildSnapshotDump(&replica, "valid dump");
+    defer testing.allocator.free(dump);
+
+    // Truncated dump.
+    try writeFileBytes(paths.snapshot, dump[0..@min(dump.len, 3)]);
+    try expectSnapshotFailureReply(&replica, entry, outward[1], log_host, "snapshot_read_error");
+
+    // Wrong snapshot version.
+    const wrong_version = try testing.allocator.dupe(u8, dump);
+    defer testing.allocator.free(wrong_version);
+    wrong_version[0] +%= 1;
+    try writeFileBytes(paths.snapshot, wrong_version);
+    try expectSnapshotFailureReply(&replica, entry, outward[1], log_host, "snapshot_read_error");
+
+    // Structurally invalid dump: valid header with trailing garbage.
+    const trailing = try testing.allocator.alloc(u8, dump.len + 1);
+    defer testing.allocator.free(trailing);
+    @memcpy(trailing[0..dump.len], dump);
+    trailing[dump.len] = 0;
+    try writeFileBytes(paths.snapshot, trailing);
+    try expectSnapshotFailureReply(&replica, entry, outward[1], log_host, "snapshot_read_error");
+
+    // Unreadable snapshot path: a directory where the dump leaf belongs.
+    _ = std.os.linux.unlink(paths.snapshot);
+    try testing.expectEqual(
+        std.os.linux.E.SUCCESS,
+        std.os.linux.errno(std.os.linux.mkdir(paths.snapshot, 0o755)),
+    );
+    try expectSnapshotFailureReply(&replica, entry, outward[1], log_host, "snapshot_read_error");
+}
+
+test "phase 2 snapshot wal_read_error for missing malformed-tag and unreadable WAL" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+    const log_host: u8 = 1;
+
+    const dump = try buildSnapshotDump(&replica, "wal error dump");
+    defer testing.allocator.free(dump);
+    var paths = try installSnapshotSource(&replica, log_host, 0x301, 0x301, dump, &.{});
+    defer paths.deinit(testing.allocator);
+
+    // Missing tagged WAL file.
+    _ = std.os.linux.unlink(paths.wal_path);
+    try expectSnapshotFailureReply(&replica, entry, outward[1], log_host, "wal_read_error");
+
+    // Registry WAL path with no parseable tag.
+    const bad_wal = try testing.allocator.dupe(u8, "wal.1.0.not-a-tag");
+    defer testing.allocator.free(bad_wal);
+    try replica.ctrl.rewriteRegistry(replica.frame.index_idx, .{
+        .host_idx = log_host,
+        .snapshot_path = paths.snapshot,
+        .wal_path = bad_wal,
+        .state = 0x301,
+    });
+    try expectSnapshotFailureReply(&replica, entry, outward[1], log_host, "wal_read_error");
+
+    // Unreadable tagged WAL: a directory at the WAL leaf.
+    try testing.expectEqual(
+        std.os.linux.E.SUCCESS,
+        std.os.linux.errno(std.os.linux.mkdir(paths.wal_path, 0o755)),
+    );
+    try replica.ctrl.rewriteRegistry(replica.frame.index_idx, .{
+        .host_idx = log_host,
+        .snapshot_path = paths.snapshot,
+        .wal_path = paths.wal_path,
+        .state = 0x301,
+    });
+    try expectSnapshotFailureReply(&replica, entry, outward[1], log_host, "wal_read_error");
+}
+
+test "phase 2 snapshot accepts an undecided WAL tail without streaming it" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+    const log_host: u8 = 1;
+
+    const dump = try buildSnapshotDump(&replica, "undecided tail dump");
+    defer testing.allocator.free(dump);
+    const records = [_]snapshot_transfer.TestWalRecord{
+        .{ .slice = 0x401, .position = 1, .status = .committed, .op = .nop },
+        .{ .slice = 0x402, .position = 2, .status = .rejected, .op = .nop },
+        // No terminal status: an undecided tail record must stay readable.
+        .{ .slice = 0x403, .position = 3, .op = .nop },
+    };
+    var paths = try installSnapshotSource(
+        &replica,
+        log_host,
+        0x410,
+        0x410,
+        dump,
+        &records,
+    );
+    defer paths.deinit(testing.allocator);
+
+    try sendAndDrainSnapshotRequest(&replica, entry, log_host);
+    try testing.expectEqual(@as(u64, 1), entry.delivered);
+    try testing.expectEqual(@as(u64, 1), entry.seq_abs);
+    const session = file.responderSnapshotSessionFor(&replica.frame, entry, log_host) orelse return error.MissingSnapshotSession;
+    try testing.expect(session.active);
+    try testing.expectEqual(@as(u128, 0x410), session.state);
+    try testing.expectEqual(@as(u128, 0x410), session.tag);
+    try testing.expectEqual(@as(u64, dump.len), session.dump_len);
+    try testing.expect(session.pending_failure == null);
+
+    // The whole stream is only the dump bytes and the empty final `.log`
+    // chunk: the undecided WAL tail neither rejects the source nor leaks into
+    // the transfer.
+    _ = try finishSnapshotTransfer(&replica, entry, outward[1], log_host, 0x410, dump);
+    try testing.expect(!session.active);
+    try testing.expect(!session.snapshot_fd.isHeld());
+}
+
+test "phase 2 snapshot pending failure marker retries the same reply after a source appears" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+    const log_host: u8 = 1;
+
+    var seq: u16 = 0;
+    while (seq < entry.inflight) : (seq += 1) entry.setSendBusy(seq, true);
+    try pushDeliverSnapshotFrame(entry, entry.delivered, log_host);
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(@as(u64, 0), entry.delivered);
+    try testing.expectEqual(@as(u64, 0), entry.seq_abs);
+    const pending = file.responderSnapshotSessionFor(&replica.frame, entry, log_host) orelse return error.MissingSnapshotSession;
+    try testing.expectEqualStrings("no_snapshot", pending.pending_failure.?);
+
+    // While the retry is pending, a valid source appears. The pending reply
+    // must stay the same `no_snapshot` failure rather than re-selecting.
+    const dump = try buildSnapshotDump(&replica, "appears during backpressure");
+    defer testing.allocator.free(dump);
+    var paths = try installSnapshotSource(&replica, log_host, 0x501, 0x501, dump, &.{});
+    defer paths.deinit(testing.allocator);
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(@as(u64, 0), entry.delivered);
+    try testing.expectEqual(@as(u64, 0), entry.seq_abs);
+    try testing.expectEqualStrings("no_snapshot", pending.pending_failure.?);
+
+    seq = 0;
+    while (seq < entry.inflight) : (seq += 1) entry.setSendBusy(seq, false);
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(@as(u64, 1), entry.delivered);
+    try testing.expectEqual(@as(u64, 1), entry.seq_abs);
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+    var buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const reply = try readSnapshotReply(outward[1], &buf);
+    try testing.expectEqual(log_host, reply.host_id);
+    try testing.expectEqual(@as(u32, 0), reply.seq_id);
+    try testing.expectEqual(SnapshotReplyKind.delivery_failure, reply.kind);
+    try testing.expectEqualStrings("no_snapshot", reply.diag);
+    try testing.expect(!pending.active);
+    try testing.expect(pending.pending_failure == null);
+
+    // A repeated request now sees the new source and starts at seq_id 0.
+    try sendAndDrainSnapshotRequest(&replica, entry, log_host);
+    try testing.expectEqual(@as(u64, 2), entry.delivered);
+    try testing.expectEqual(@as(u64, 2), entry.seq_abs);
+    try testing.expect(pending.active);
+    try testing.expectEqual(@as(u32, 0), pending.seq_id);
+    try testing.expect(pending.awaiting_commit);
+    try testing.expectEqual(@as(u128, 0x501), pending.state);
+    try testing.expectEqual(@as(u128, 0x501), pending.tag);
+    const header_reply = try readPumpedSnapshotReply(&replica, entry, outward[1], &buf);
+    try testing.expectEqual(@as(u32, 0), header_reply.seq_id);
+    try testing.expectEqual(SnapshotReplyKind.snapshot, header_reply.kind);
+    try testing.expectEqual(@as(usize, snapshot_transfer.HEADER_LEN), header_reply.data.len);
+}
+
+test "phase 2 snapshot source pinning survives registry rewrite and concurrent local procedure" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+    const log_host: u8 = 1;
+
+    const dump_old = try buildSnapshotDump(&replica, "old source");
+    defer testing.allocator.free(dump_old);
+    var paths_old = try installSnapshotSource(&replica, log_host, 0x601, 0x601, dump_old, &.{});
+    defer paths_old.deinit(testing.allocator);
+
+    try sendAndDrainSnapshotRequest(&replica, entry, log_host);
+    try testing.expectEqual(@as(u64, 1), entry.seq_abs);
+    var buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const first_header = try readPumpedSnapshotReply(&replica, entry, outward[1], &buf);
+    try testing.expectEqual(@as(u32, 0), first_header.seq_id);
+    try testing.expectEqual(SnapshotReplyKind.snapshot, first_header.kind);
+    try testing.expectEqual(@as(usize, snapshot_transfer.HEADER_LEN), first_header.data.len);
+    const session = file.responderSnapshotSessionFor(&replica.frame, entry, log_host) orelse return error.MissingSnapshotSession;
+    try testing.expect(session.active);
+    try testing.expect(session.awaiting_commit);
+    const pinned_fd = res_handle.borrow(&session.snapshot_fd);
+    try testing.expectEqual(@as(u128, 0x601), session.state);
+    try testing.expectEqual(@as(u128, 0x601), session.tag);
+    try testing.expectEqual(@as(u64, dump_old.len), session.dump_len);
+
+    // A newer committed registry line must not change the started session.
+    const dump_new = try buildSnapshotDump(&replica, "newer source with more bytes");
+    defer testing.allocator.free(dump_new);
+    var paths_new = try installSnapshotSource(&replica, log_host, 0x602, 0x602, dump_new, &.{});
+    defer paths_new.deinit(testing.allocator);
+
+    // A concurrent local snapshot procedure (its clone/files are not a
+    // committed registry source) must not change the pin either.
+    const k = try replica.ctrl.snapshot_slots.acquire();
+    const job = try replica.ctrl.mintSnapshotJob(log_host, replica.frame.index_idx, 0x603, k, 1);
+    replica.ctrl.snapshot_slots.at(k).* = .{ .status = .in_flight, .job = @intFromPtr(job) };
+    replica.frame.snap.procedure = job;
+    defer {
+        replica.frame.snap.procedure = null;
+        replica.ctrl.snapshot_slots.at(k).status = .idle;
+        replica.ctrl.snapshot_slots.release(k);
+        replica.ctrl.releaseSnapshotJob(job);
+    }
+    try writeFileBytes(job.snapshot_path, dump_new);
+    const job_wal = try createWalFile(job.wal_path);
+    _ = std.os.linux.close(job_wal);
+
+    try testing.expect(session.active);
+    try testing.expectEqual(@as(u128, 0x601), session.state);
+    try testing.expectEqual(@as(u128, 0x601), session.tag);
+    try testing.expectEqualStrings(paths_old.wal_path, session.wal_path.?);
+    try testing.expectEqual(@as(u64, dump_old.len), session.dump_len);
+    try testing.expectEqual(@as(u64, dump_old.len), session.header.dump_len);
+    try testing.expectEqual(@as(u128, 0x601), session.header.state);
+    try testing.expectEqual(pinned_fd, res_handle.borrow(&session.snapshot_fd));
+    try testing.expect(!file.fdClosed(pinned_fd));
+
+    // A repeated request replaces the session at seq_id 0 with the newest
+    // committed line.
+    try sendAndDrainSnapshotRequest(&replica, entry, log_host);
+    try testing.expectEqual(@as(u64, 2), entry.delivered);
+    try testing.expectEqual(@as(u64, 2), entry.seq_abs);
+    try testing.expect(session.active);
+    try testing.expectEqual(@as(u32, 0), session.seq_id);
+    try testing.expect(session.awaiting_commit);
+    try testing.expectEqual(snapshot_transfer.Phase.header, session.phase);
+    try testing.expectEqual(@as(u128, 0x602), session.state);
+    try testing.expectEqual(@as(u128, 0x602), session.tag);
+    try testing.expectEqualStrings(paths_new.wal_path, session.wal_path.?);
+    try testing.expectEqual(@as(u64, dump_new.len), session.dump_len);
+    const second_header = try readPumpedSnapshotReply(&replica, entry, outward[1], &buf);
+    try testing.expectEqual(@as(u32, 0), second_header.seq_id);
+    try testing.expectEqual(SnapshotReplyKind.snapshot, second_header.kind);
+
+    // Replacing the session closes the previous pinned descriptor even when
+    // the new request has no source left.
+    const replaced_fd = res_handle.borrow(&session.snapshot_fd);
+    const registry = try replica.ctrl.registryPath(replica.frame.index_idx);
+    defer testing.allocator.free(registry);
+    _ = std.os.linux.unlink(registry);
+    try expectSnapshotFailureReply(&replica, entry, outward[1], log_host, "no_snapshot");
+    try testing.expect(file.fdClosed(replaced_fd));
+    try testing.expect(!session.active);
+    try testing.expect(!session.snapshot_fd.isHeld());
+}
+
+test "phase 2 snapshot never uses an uncommitted local snapshot procedure as source" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+    const log_host: u8 = 1;
+
+    try replica.ctrl.ensureIndexDir(replica.frame.index_idx);
+    const k = try replica.ctrl.snapshot_slots.acquire();
+    const job = try replica.ctrl.mintSnapshotJob(log_host, replica.frame.index_idx, 0x701, k, 1);
+    replica.ctrl.snapshot_slots.at(k).* = .{ .status = .in_flight, .job = @intFromPtr(job) };
+    replica.frame.snap.procedure = job;
+    defer {
+        replica.frame.snap.procedure = null;
+        replica.ctrl.snapshot_slots.at(k).status = .idle;
+        replica.ctrl.snapshot_slots.release(k);
+        replica.ctrl.releaseSnapshotJob(job);
+    }
+
+    const dump = try buildSnapshotDump(&replica, "procedure only dump");
+    defer testing.allocator.free(dump);
+    try writeFileBytes(job.snapshot_path, dump);
+    const job_wal = try createWalFile(job.wal_path);
+    _ = std.os.linux.close(job_wal);
+
+    // No registry line exists: the in-progress procedure is not a source.
+    try expectSnapshotFailureReply(&replica, entry, outward[1], log_host, "no_snapshot");
+}
+
+test "phase 2 snapshot malformed request consumes without reply and unknown or ineligible peer cleans up" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+    const log_host: u8 = 1;
+
+    const dump = try buildSnapshotDump(&replica, "session cleanup source");
+    defer testing.allocator.free(dump);
+    var paths = try installSnapshotSource(&replica, log_host, 0x801, 0x801, dump, &.{});
+    defer paths.deinit(testing.allocator);
+
+    // Malformed request: consumed with a warning, no reply, existing session
+    // stays pinned.
+    try sendAndDrainSnapshotRequest(&replica, entry, log_host);
+    const session = file.responderSnapshotSessionFor(&replica.frame, entry, log_host) orelse return error.MissingSnapshotSession;
+    try testing.expect(session.active);
+    const pinned_fd = res_handle.borrow(&session.snapshot_fd);
+    const malformed = [_]u8{ 0xff, 0xff };
+    var wire: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const bad_len = try cluster_transport.encodeFrame(&wire, .{
+        .seq_id = @truncate(entry.delivered),
+        .vector_clock_frame = .{ .host_idx = 0, .state = 0 },
+        .op_code = cluster_transport.OP_DELIVER_SNAPSHOT,
+        .op_payload = &malformed,
+    });
+    try entry.reorder.push(entry.delivered, wire[0..bad_len]);
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(@as(u64, 2), entry.delivered);
+    try testing.expectEqual(@as(u64, 1), entry.seq_abs);
+    try testing.expect(session.active);
+    try testing.expect(!file.fdClosed(pinned_fd));
+
+    // Unknown host id >= logic.logs.len consumes with warning and clears the
+    // link's sessions, closing the pinned descriptor.
+    try pushDeliverSnapshotFrame(entry, entry.delivered, 99);
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(@as(u64, 3), entry.delivered);
+    try testing.expectEqual(@as(u64, 1), entry.seq_abs);
+    try testing.expect(entry.runtime_state == null);
+    try testing.expect(file.fdClosed(pinned_fd));
+
+    // Ineligible peer: same consumption and cleanup behavior.
+    try sendAndDrainSnapshotRequest(&replica, entry, log_host);
+    const session2 = file.responderSnapshotSessionFor(&replica.frame, entry, log_host) orelse return error.MissingSnapshotSession;
+    try testing.expect(session2.active);
+    const pinned_fd2 = res_handle.borrow(&session2.snapshot_fd);
+    entry.silent = true;
+    try sendAndDrainSnapshotRequest(&replica, entry, log_host);
+    try testing.expectEqual(@as(u64, 5), entry.delivered);
+    try testing.expectEqual(@as(u64, 2), entry.seq_abs);
+    try testing.expect(entry.runtime_state == null);
+    try testing.expect(file.fdClosed(pinned_fd2));
+}
+
+test "phase 2 snapshot session cleanup on clear reset link death and teardown" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+    const log_host: u8 = 1;
+
+    const dump = try buildSnapshotDump(&replica, "lifecycle cleanup source");
+    defer testing.allocator.free(dump);
+    var paths = try installSnapshotSource(&replica, log_host, 0x901, 0x901, dump, &.{});
+    defer paths.deinit(testing.allocator);
+
+    // clearRuntimeState
+    try sendAndDrainSnapshotRequest(&replica, entry, log_host);
+    const s1 = file.responderSnapshotSessionFor(&replica.frame, entry, log_host) orelse return error.MissingSnapshotSession;
+    const fd1 = res_handle.borrow(&s1.snapshot_fd);
+    entry.clearRuntimeState();
+    try testing.expect(entry.runtime_state == null);
+    try testing.expect(file.fdClosed(fd1));
+
+    // Connection replacement resets the link the same way.
+    try sendAndDrainSnapshotRequest(&replica, entry, log_host);
+    const s2 = file.responderSnapshotSessionFor(&replica.frame, entry, log_host) orelse return error.MissingSnapshotSession;
+    const fd2 = res_handle.borrow(&s2.snapshot_fd);
+    entry.resetConnection();
+    try testing.expect(entry.runtime_state == null);
+    try testing.expect(file.fdClosed(fd2));
+
+    // Link death.
+    try sendAndDrainSnapshotRequest(&replica, entry, log_host);
+    const s3 = file.responderSnapshotSessionFor(&replica.frame, entry, log_host) orelse return error.MissingSnapshotSession;
+    const fd3 = res_handle.borrow(&s3.snapshot_fd);
+    file.killLinkAt(&replica.frame, entry, "phase 2 death", zigring.monotonicNs());
+    try testing.expect(entry.runtime_state == null);
+    try testing.expect(file.fdClosed(fd3));
+
+    // Teardown on a fresh link.
+    {
+        var replica2: file.ReplicaFixture = undefined;
+        try replica2.init(0);
+        defer replica2.deinit();
+
+        const outward2 = try socketPair();
+        defer _ = std.os.linux.close(outward2[1]);
+        const entry2 = try replica2.attach(1, outward2);
+        var paths2 = try installSnapshotSource(&replica2, log_host, 0x902, 0x902, dump, &.{});
+        defer paths2.deinit(testing.allocator);
+
+        try sendAndDrainSnapshotRequest(&replica2, entry2, log_host);
+        const s4 = file.responderSnapshotSessionFor(&replica2.frame, entry2, log_host) orelse return error.MissingSnapshotSession;
+        const fd4 = res_handle.borrow(&s4.snapshot_fd);
+        file.teardownLinks(&replica2.frame);
+        try testing.expect(entry2.runtime_state == null);
+        try testing.expect(file.fdClosed(fd4));
+
+        const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+        while (zigring.monotonicNs() < deadline) {
+            if (replica2.frame.ring.ring.popCQE()) |cqe| {
+                file.stepCQE(&replica2.frame, cqe);
+                continue;
+            }
+            if (file.fdClosed(outward2[0])) break;
+            std.atomic.spinLoopHint();
+        }
+    }
+}
+
+test "phase 2 snapshot responder deinit closes pinned fd and frees buffers" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+    const log_host: u8 = 1;
+
+    const dump = try buildSnapshotDump(&replica, "deinit cleanup source");
+    defer testing.allocator.free(dump);
+    var paths = try installSnapshotSource(&replica, log_host, 0xA01, 0xA01, dump, &.{});
+    defer paths.deinit(testing.allocator);
+
+    try sendAndDrainSnapshotRequest(&replica, entry, log_host);
+    const session = file.responderSnapshotSessionFor(&replica.frame, entry, log_host) orelse return error.MissingSnapshotSession;
+    const pinned_fd = res_handle.borrow(&session.snapshot_fd);
+    try testing.expect(!file.fdClosed(pinned_fd));
+
+    replica.deinit();
+    try testing.expect(file.fdClosed(pinned_fd));
+}
+
+// ============================================================================
+// Phase 3: responder snapshot stream protocol, commits, and backpressure
+// ============================================================================
+
+fn buildLargeSnapshotDump(f: *file.ReplicaFixture, payload_len: usize) ![]u8 {
+    const allocator = std.testing.allocator;
+    const payload = try allocator.alloc(u8, payload_len);
+    defer allocator.free(payload);
+    for (payload, 0..) |*byte, idx| byte.* = @truncate((idx * 7 + 3) % 251);
+    return buildSnapshotDump(f, payload);
+}
+
+fn setAllSnapshotSendBusy(entry: *cluster_transport.LinkEntry, busy: bool) void {
+    var seq: u16 = 0;
+    while (seq < entry.inflight) : (seq += 1) entry.setSendBusy(seq, busy);
+}
+
+fn expectSnapshotHeaderReply(
+    reply: SnapshotReply,
+    host_id: u8,
+    index_idx: u16,
+    state_id: u128,
+    dump_len: u64,
+) !void {
+    const testing = std.testing;
+    try testing.expectEqual(host_id, reply.host_id);
+    try testing.expectEqual(@as(u32, 0), reply.seq_id);
+    try testing.expectEqual(SnapshotReplyKind.snapshot, reply.kind);
+    try testing.expect(!reply.final);
+    try testing.expectEqual(@as(usize, snapshot_transfer.HEADER_LEN), reply.data.len);
+    const header = try snapshot_transfer.decodeHeader(reply.data);
+    try testing.expectEqual(host_id, header.host_idx);
+    try testing.expectEqual(index_idx, header.index_idx);
+    try testing.expectEqual(state_id, header.state);
+    try testing.expectEqual(dump_len, header.dump_len);
+}
+
+test "phase 3 snapshot socket stream sends header chunks commits and final empty log" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+    const log_host: u8 = 1;
+    const state_id: u128 = 0x1101;
+
+    const dump = try buildLargeSnapshotDump(&replica, 9000);
+    defer testing.allocator.free(dump);
+    try testing.expect(dump.len > 2 * snapshot_transfer.DUMP_CHUNK_MAX);
+    var paths = try installSnapshotSource(&replica, log_host, 0x1101, state_id, dump, &.{});
+    defer paths.deinit(testing.allocator);
+
+    try sendAndDrainSnapshotRequest(&replica, entry, log_host);
+    try testing.expectEqual(@as(u64, 1), entry.delivered);
+    try testing.expectEqual(@as(u64, 1), entry.seq_abs);
+
+    const session = file.responderSnapshotSessionFor(&replica.frame, entry, log_host) orelse return error.MissingSnapshotSession;
+    const chunks = try finishSnapshotTransfer(
+        &replica,
+        entry,
+        outward[1],
+        log_host,
+        state_id,
+        dump,
+    );
+    const expected_chunks = (dump.len + snapshot_transfer.DUMP_CHUNK_MAX - 1) /
+        snapshot_transfer.DUMP_CHUNK_MAX;
+    try testing.expectEqual(expected_chunks, chunks);
+    try testing.expect(chunks >= 3);
+    try testing.expect(!session.active);
+    try testing.expect(!session.snapshot_fd.isHeld());
+}
+
+test "phase 3 snapshot dump_len zero sends header then final empty log without WAL bytes" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+    const log_host: u8 = 1;
+    const state_id: u128 = 0x1201;
+    const tag: u128 = 0x1201;
+
+    const dump = try buildSnapshotDump(&replica, "zero dump source");
+    defer testing.allocator.free(dump);
+    const records = [_]snapshot_transfer.TestWalRecord{
+        .{ .slice = 0x1202, .position = 1, .status = .committed, .op = .nop },
+        .{ .slice = 0x1203, .position = 2, .status = .rejected, .op = .nop },
+        .{ .slice = 0x1204, .position = 3, .op = .nop },
+    };
+    var paths = try installSnapshotSource(&replica, log_host, tag, state_id, dump, &records);
+    defer paths.deinit(testing.allocator);
+
+    // Hold the header send so the pinned session can be inspected before the
+    // stream starts, then model a zero-byte dump header on the same session.
+    setAllSnapshotSendBusy(entry, true);
+    try pushDeliverSnapshotFrame(entry, entry.delivered, log_host);
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(@as(u64, 0), entry.delivered);
+    const session = file.responderSnapshotSessionFor(&replica.frame, entry, log_host) orelse return error.MissingSnapshotSession;
+    try testing.expect(session.active);
+    try testing.expect(session.request_retry);
+    const pinned_fd = res_handle.borrow(&session.snapshot_fd);
+    session.dump_len = 0;
+    session.header.dump_len = 0;
+    session.dump_cursor = snapshot_transfer.DumpCursor.init(0);
+
+    setAllSnapshotSendBusy(entry, false);
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(@as(u64, 1), entry.delivered);
+    try testing.expectEqual(@as(u64, 1), entry.seq_abs);
+
+    var buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    var reply = try readPumpedSnapshotReply(&replica, entry, outward[1], &buf);
+    try expectSnapshotHeaderReply(
+        reply,
+        log_host,
+        replica.frame.index_idx,
+        state_id,
+        0,
+    );
+    try testing.expectEqual(snapshot_transfer.Phase.header, session.phase);
+
+    // Committing the header advances straight to the empty final `.log` chunk.
+    try commitSnapshotSequence(&replica, entry, log_host, 0);
+    try testing.expectEqual(@as(u64, 2), entry.seq_abs);
+    reply = try readPumpedSnapshotReply(&replica, entry, outward[1], &buf);
+    try testing.expectEqual(log_host, reply.host_id);
+    try testing.expectEqual(@as(u32, 1), reply.seq_id);
+    try testing.expectEqual(SnapshotReplyKind.log, reply.kind);
+    try testing.expect(reply.final);
+    try testing.expectEqual(@as(usize, 0), reply.data.len);
+    try testing.expectEqual(snapshot_transfer.Phase.final_log, session.phase);
+    try testing.expect(session.awaiting_commit);
+
+    try commitSnapshotSequence(&replica, entry, log_host, 1);
+    try testing.expectEqual(@as(u64, 2), entry.seq_abs);
+    try testing.expect(!session.active);
+    try testing.expect(!session.snapshot_fd.isHeld());
+    try testing.expect(file.fdClosed(pinned_fd));
+}
+
+test "phase 3 snapshot backpressure at header chunk final and commit keeps cursor and seq" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+    const log_host: u8 = 1;
+    const state_id: u128 = 0x1301;
+
+    const dump = try buildLargeSnapshotDump(&replica, 5000);
+    defer testing.allocator.free(dump);
+    try testing.expect(dump.len > snapshot_transfer.DUMP_CHUNK_MAX);
+    try testing.expect(dump.len < 2 * snapshot_transfer.DUMP_CHUNK_MAX);
+    var paths = try installSnapshotSource(&replica, log_host, 0x1301, state_id, dump, &.{});
+    defer paths.deinit(testing.allocator);
+
+    // Backpressure on the request: the frame replays without restarting or
+    // re-pinning the source.
+    setAllSnapshotSendBusy(entry, true);
+    try pushDeliverSnapshotFrame(entry, entry.delivered, log_host);
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(@as(u64, 0), entry.delivered);
+    try testing.expectEqual(@as(u64, 0), entry.seq_abs);
+    const session = file.responderSnapshotSessionFor(&replica.frame, entry, log_host) orelse return error.MissingSnapshotSession;
+    try testing.expect(session.active);
+    try testing.expect(session.request_retry);
+    try testing.expectEqual(@as(u32, 0), session.seq_id);
+    try testing.expectEqual(@as(u64, 0), session.dump_cursor.offset);
+    try testing.expectEqual(snapshot_transfer.Phase.header, session.phase);
+    const pinned_fd = res_handle.borrow(&session.snapshot_fd);
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(@as(u64, 0), entry.delivered);
+    try testing.expectEqual(@as(u64, 0), entry.seq_abs);
+    try testing.expect(session.request_retry);
+    try testing.expectEqual(pinned_fd, res_handle.borrow(&session.snapshot_fd));
+
+    setAllSnapshotSendBusy(entry, false);
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(@as(u64, 1), entry.delivered);
+    try testing.expectEqual(@as(u64, 1), entry.seq_abs);
+    try testing.expect(session.awaiting_commit);
+    try testing.expect(!session.request_retry);
+    try testing.expectEqual(@as(u32, 0), session.seq_id);
+    try testing.expectEqual(@as(u64, 0), session.dump_cursor.offset);
+
+    var buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    var reply = try readPumpedSnapshotReply(&replica, entry, outward[1], &buf);
+    try expectSnapshotHeaderReply(reply, log_host, replica.frame.index_idx, state_id, @intCast(dump.len));
+
+    // Backpressure while sending the next response after the header commit:
+    // the commit frame replays and neither offset nor seq moves.
+    setAllSnapshotSendBusy(entry, true);
+    const commit_header_abs = entry.delivered;
+    try pushSnapshotCommitFrame(entry, log_host, 0, commit_header_abs);
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(commit_header_abs, entry.delivered);
+    try testing.expectEqual(@as(u64, 1), entry.seq_abs);
+    try testing.expectEqual(@as(u32, 0), session.seq_id);
+    try testing.expectEqual(@as(u64, 0), session.dump_cursor.offset);
+    try testing.expect(session.next_pending);
+    try testing.expect(session.awaiting_commit);
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(commit_header_abs, entry.delivered);
+    try testing.expectEqual(@as(u64, 1), entry.seq_abs);
+    try testing.expectEqual(@as(u32, 0), session.seq_id);
+    try testing.expectEqual(@as(u64, 0), session.dump_cursor.offset);
+
+    setAllSnapshotSendBusy(entry, false);
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(commit_header_abs + 1, entry.delivered);
+    try testing.expectEqual(@as(u64, 2), entry.seq_abs);
+    const first_len: usize = @intCast(session.pending_chunk_len);
+    try testing.expectEqual(@as(usize, snapshot_transfer.DUMP_CHUNK_MAX), first_len);
+    try testing.expectEqual(snapshot_transfer.Phase.data, session.phase);
+    try testing.expectEqual(@as(u32, 1), session.seq_id);
+    try testing.expectEqual(@as(u64, 0), session.dump_cursor.offset);
+    try testing.expect(!session.next_pending);
+
+    reply = try readPumpedSnapshotReply(&replica, entry, outward[1], &buf);
+    try testing.expectEqual(@as(u32, 1), reply.seq_id);
+    try testing.expectEqual(SnapshotReplyKind.snapshot, reply.kind);
+    try testing.expect(!reply.final);
+    try testing.expectEqual(first_len, reply.data.len);
+    try testing.expectEqualSlices(u8, dump[0..first_len], reply.data);
+    var covered: usize = first_len;
+
+    // Backpressure on the chunk commit: offset stays at the sent chunk's start
+    // and seq stays on the sent chunk until the next response is submitted.
+    setAllSnapshotSendBusy(entry, true);
+    const commit_chunk_abs = entry.delivered;
+    try pushSnapshotCommitFrame(entry, log_host, 1, commit_chunk_abs);
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(commit_chunk_abs, entry.delivered);
+    try testing.expectEqual(@as(u64, 2), entry.seq_abs);
+    try testing.expectEqual(@as(u32, 1), session.seq_id);
+    try testing.expectEqual(@as(u64, 0), session.dump_cursor.offset);
+    try testing.expect(session.next_pending);
+
+    setAllSnapshotSendBusy(entry, false);
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(commit_chunk_abs + 1, entry.delivered);
+    try testing.expectEqual(@as(u64, 3), entry.seq_abs);
+    try testing.expectEqual(snapshot_transfer.Phase.data, session.phase);
+    try testing.expectEqual(@as(u32, 2), session.seq_id);
+    try testing.expectEqual(@as(u64, @intCast(first_len)), session.dump_cursor.offset);
+    const second_len: usize = @intCast(session.pending_chunk_len);
+    try testing.expectEqual(dump.len - first_len, second_len);
+
+    reply = try readPumpedSnapshotReply(&replica, entry, outward[1], &buf);
+    try testing.expectEqual(@as(u32, 2), reply.seq_id);
+    try testing.expectEqual(SnapshotReplyKind.snapshot, reply.kind);
+    try testing.expect(!reply.final);
+    try testing.expectEqual(second_len, reply.data.len);
+    try testing.expectEqualSlices(u8, dump[covered..][0..second_len], reply.data);
+    covered += second_len;
+    try testing.expectEqual(dump.len, covered);
+
+    // Backpressure while sending the final empty `.log` chunk after the last
+    // data commit: the cursor stays on the last data chunk.
+    setAllSnapshotSendBusy(entry, true);
+    const commit_last_abs = entry.delivered;
+    try pushSnapshotCommitFrame(entry, log_host, 2, commit_last_abs);
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(commit_last_abs, entry.delivered);
+    try testing.expectEqual(@as(u64, 3), entry.seq_abs);
+    try testing.expectEqual(@as(u32, 2), session.seq_id);
+    try testing.expectEqual(@as(u64, @intCast(first_len)), session.dump_cursor.offset);
+    try testing.expectEqual(snapshot_transfer.Phase.data, session.phase);
+    try testing.expect(session.next_pending);
+
+    setAllSnapshotSendBusy(entry, false);
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(commit_last_abs + 1, entry.delivered);
+    try testing.expectEqual(@as(u64, 4), entry.seq_abs);
+    try testing.expectEqual(snapshot_transfer.Phase.final_log, session.phase);
+    try testing.expectEqual(@as(u32, 3), session.seq_id);
+    try testing.expectEqual(@as(u64, @intCast(dump.len)), session.dump_cursor.offset);
+    try testing.expect(!session.next_pending);
+
+    reply = try readPumpedSnapshotReply(&replica, entry, outward[1], &buf);
+    try testing.expectEqual(@as(u32, 3), reply.seq_id);
+    try testing.expectEqual(SnapshotReplyKind.log, reply.kind);
+    try testing.expect(reply.final);
+    try testing.expectEqual(@as(usize, 0), reply.data.len);
+
+    try commitSnapshotSequence(&replica, entry, log_host, 3);
+    try testing.expectEqual(@as(u64, 4), entry.seq_abs);
+    try testing.expect(!session.active);
+    try testing.expect(!session.snapshot_fd.isHeld());
+    try testing.expect(file.fdClosed(pinned_fd));
+}
+
+test "phase 3 snapshot commit mismatch stale and malformed commits do not advance" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+    const log_host: u8 = 1;
+    const state_id: u128 = 0x1401;
+
+    const dump = try buildSnapshotDump(&replica, "commit discipline source");
+    defer testing.allocator.free(dump);
+    var paths = try installSnapshotSource(&replica, log_host, 0x1401, state_id, dump, &.{});
+    defer paths.deinit(testing.allocator);
+
+    try sendAndDrainSnapshotRequest(&replica, entry, log_host);
+    var buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    var reply = try readPumpedSnapshotReply(&replica, entry, outward[1], &buf);
+    try expectSnapshotHeaderReply(reply, log_host, replica.frame.index_idx, state_id, @intCast(dump.len));
+    const session = file.responderSnapshotSessionFor(&replica.frame, entry, log_host) orelse return error.MissingSnapshotSession;
+    const sends_before = entry.seq_abs;
+
+    // Wrong sequence number: consumed, ignored, no response.
+    const mismatch_abs = entry.delivered;
+    try pushSnapshotCommitFrame(entry, log_host, 7, mismatch_abs);
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(mismatch_abs + 1, entry.delivered);
+    try testing.expectEqual(sends_before, entry.seq_abs);
+    try testing.expectEqual(@as(u32, 0), session.seq_id);
+    try testing.expect(session.awaiting_commit);
+    try testing.expectEqual(snapshot_transfer.Phase.header, session.phase);
+
+    // Unknown host id: stale, consumed, no response.
+    const unknown_abs = entry.delivered;
+    try pushSnapshotCommitFrame(entry, 99, 0, unknown_abs);
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(unknown_abs + 1, entry.delivered);
+    try testing.expectEqual(sends_before, entry.seq_abs);
+    try testing.expectEqual(@as(u32, 0), session.seq_id);
+    try testing.expect(session.awaiting_commit);
+
+    // No session for this valid host id: stale, consumed, no response.
+    const other_host_abs = entry.delivered;
+    try pushSnapshotCommitFrame(entry, 0, 0, other_host_abs);
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(other_host_abs + 1, entry.delivered);
+    try testing.expectEqual(sends_before, entry.seq_abs);
+
+    // Malformed commit payload: consumed with warning, session untouched.
+    const malformed = [_]u8{ 0xff, 0xff };
+    var wire: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const bad_abs = entry.delivered;
+    const bad_len = try cluster_transport.encodeFrame(&wire, .{
+        .seq_id = @truncate(bad_abs),
+        .vector_clock_frame = .{ .host_idx = 0, .state = 0 },
+        .op_code = cluster_transport.OP_DELIVER_SNAPSHOT_COMMIT,
+        .op_payload = &malformed,
+    });
+    try entry.reorder.push(bad_abs, wire[0..bad_len]);
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(bad_abs + 1, entry.delivered);
+    try testing.expectEqual(sends_before, entry.seq_abs);
+    try testing.expectEqual(@as(u32, 0), session.seq_id);
+    try testing.expect(session.awaiting_commit);
+    try testing.expectEqual(@as(u64, 0), session.dump_cursor.offset);
+
+    // The matching commit finally advances and sends the first data chunk.
+    try commitSnapshotSequence(&replica, entry, log_host, 0);
+    try testing.expectEqual(sends_before + 1, entry.seq_abs);
+    try testing.expectEqual(snapshot_transfer.Phase.data, session.phase);
+    try testing.expectEqual(@as(u32, 1), session.seq_id);
+    reply = try readPumpedSnapshotReply(&replica, entry, outward[1], &buf);
+    try testing.expectEqual(@as(u32, 1), reply.seq_id);
+    try testing.expectEqual(SnapshotReplyKind.snapshot, reply.kind);
+    try testing.expect(!reply.final);
+    try testing.expectEqualSlices(u8, dump, reply.data);
+
+    // Completing the transfer: commit data, final empty log, commit final.
+    try commitSnapshotSequence(&replica, entry, log_host, 1);
+    reply = try readPumpedSnapshotReply(&replica, entry, outward[1], &buf);
+    try testing.expectEqual(@as(u32, 2), reply.seq_id);
+    try testing.expectEqual(SnapshotReplyKind.log, reply.kind);
+    try testing.expect(reply.final);
+    try commitSnapshotSequence(&replica, entry, log_host, 2);
+    try testing.expect(!session.active);
+    try testing.expect(!session.snapshot_fd.isHeld());
+}
+
+test "phase 3 snapshot read error closes fd and sends one delivery_failure with backpressure retry" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+    const log_host: u8 = 1;
+    const state_id: u128 = 0x1501;
+
+    const dump = try buildSnapshotDump(&replica, "read error source");
+    defer testing.allocator.free(dump);
+    var paths = try installSnapshotSource(&replica, log_host, 0x1501, state_id, dump, &.{});
+    defer paths.deinit(testing.allocator);
+
+    try sendAndDrainSnapshotRequest(&replica, entry, log_host);
+    var buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const header_reply = try readPumpedSnapshotReply(&replica, entry, outward[1], &buf);
+    try expectSnapshotHeaderReply(
+        header_reply,
+        log_host,
+        replica.frame.index_idx,
+        state_id,
+        @intCast(dump.len),
+    );
+    const session = file.responderSnapshotSessionFor(&replica.frame, entry, log_host) orelse return error.MissingSnapshotSession;
+    const pinned_fd = res_handle.borrow(&session.snapshot_fd);
+
+    // Truncate the file behind the pinned descriptor so the next data read
+    // fails; hold sends backpressured so the failure reply must retry.
+    try writeFileBytes(paths.snapshot, "");
+    setAllSnapshotSendBusy(entry, true);
+    const commit_abs = entry.delivered;
+    const sends_before = entry.seq_abs;
+    try pushSnapshotCommitFrame(entry, log_host, 0, commit_abs);
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(commit_abs, entry.delivered);
+    try testing.expectEqual(sends_before, entry.seq_abs);
+    try testing.expect(session.active);
+    try testing.expectEqualStrings("snapshot_read_error", session.pending_failure.?);
+    try testing.expectEqual(@as(u32, 1), session.pending_failure_seq);
+    try testing.expect(file.fdClosed(pinned_fd));
+
+    // Replaying the commit retries the same failure without duplicating it or
+    // spinning past the cursor.
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(commit_abs, entry.delivered);
+    try testing.expectEqual(sends_before, entry.seq_abs);
+    try testing.expectEqualStrings("snapshot_read_error", session.pending_failure.?);
+
+    setAllSnapshotSendBusy(entry, false);
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(commit_abs + 1, entry.delivered);
+    try testing.expectEqual(sends_before + 1, entry.seq_abs);
+    try testing.expect(!session.active);
+    try testing.expect(session.pending_failure == null);
+    try testing.expect(!session.snapshot_fd.isHeld());
+
+    const reply = try readPumpedSnapshotReply(&replica, entry, outward[1], &buf);
+    try testing.expectEqual(log_host, reply.host_id);
+    try testing.expectEqual(@as(u32, 1), reply.seq_id);
+    try testing.expectEqual(SnapshotReplyKind.delivery_failure, reply.kind);
+    try testing.expectEqualStrings("snapshot_read_error", reply.diag);
+
+    // One failure for the exchange: draining again sends nothing more.
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(sends_before + 1, entry.seq_abs);
+}
+
+test "phase 3 snapshot terminal send failure clears session and closes fd and repeat starts at zero" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+    const log_host: u8 = 1;
+    const state_id: u128 = 0x1601;
+
+    const dump = try buildSnapshotDump(&replica, "send failure source");
+    defer testing.allocator.free(dump);
+    var paths = try installSnapshotSource(&replica, log_host, 0x1601, state_id, dump, &.{});
+    defer paths.deinit(testing.allocator);
+
+    // Pin the session under backpressure before its header send fails.
+    setAllSnapshotSendBusy(entry, true);
+    try pushDeliverSnapshotFrame(entry, entry.delivered, log_host);
+    file.drainFrames(&replica.frame, entry);
+    const session = file.responderSnapshotSessionFor(&replica.frame, entry, log_host) orelse return error.MissingSnapshotSession;
+    const fd1 = res_handle.borrow(&session.snapshot_fd);
+    session.test_send_failure = true;
+    setAllSnapshotSendBusy(entry, false);
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(@as(u64, 1), entry.delivered);
+    try testing.expectEqual(@as(u64, 0), entry.seq_abs);
+    try testing.expect(!session.active);
+    try testing.expect(!session.snapshot_fd.isHeld());
+    try testing.expect(file.fdClosed(fd1));
+
+    // A repeated request starts clean at seq_id 0 and pins a fresh fd.
+    try sendAndDrainSnapshotRequest(&replica, entry, log_host);
+    try testing.expectEqual(@as(u64, 2), entry.delivered);
+    try testing.expectEqual(@as(u64, 1), entry.seq_abs);
+    var buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const header_reply = try readPumpedSnapshotReply(&replica, entry, outward[1], &buf);
+    try expectSnapshotHeaderReply(
+        header_reply,
+        log_host,
+        replica.frame.index_idx,
+        state_id,
+        @intCast(dump.len),
+    );
+    try testing.expect(session.active);
+    try testing.expect(session.awaiting_commit);
+    const fd2 = res_handle.borrow(&session.snapshot_fd);
+
+    // A matching commit whose next response send fails terminally also clears
+    // the session and closes the descriptor.
+    session.test_send_failure = true;
+    const commit_abs = entry.delivered;
+    const sends_before = entry.seq_abs;
+    try pushSnapshotCommitFrame(entry, log_host, 0, commit_abs);
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(commit_abs + 1, entry.delivered);
+    try testing.expectEqual(sends_before, entry.seq_abs);
+    try testing.expect(!session.active);
+    try testing.expect(!session.snapshot_fd.isHeld());
+    try testing.expect(file.fdClosed(fd2));
+
+    // Another repeated request again starts at seq_id 0.
+    try sendAndDrainSnapshotRequest(&replica, entry, log_host);
+    try testing.expectEqual(sends_before + 1, entry.seq_abs);
+    try testing.expect(session.active);
+    try testing.expectEqual(@as(u32, 0), session.seq_id);
+    try testing.expect(session.awaiting_commit);
+    const again = try readPumpedSnapshotReply(&replica, entry, outward[1], &buf);
+    try expectSnapshotHeaderReply(
+        again,
+        log_host,
+        replica.frame.index_idx,
+        state_id,
+        @intCast(dump.len),
+    );
+}
+
+test "phase 3 snapshot repeated request resets to seq zero mid-transfer" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+    const log_host: u8 = 1;
+    const state_id: u128 = 0x1701;
+
+    const dump = try buildLargeSnapshotDump(&replica, 5000);
+    defer testing.allocator.free(dump);
+    var paths = try installSnapshotSource(&replica, log_host, 0x1701, state_id, dump, &.{});
+    defer paths.deinit(testing.allocator);
+
+    try sendAndDrainSnapshotRequest(&replica, entry, log_host);
+    var buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    var reply = try readPumpedSnapshotReply(&replica, entry, outward[1], &buf);
+    try expectSnapshotHeaderReply(reply, log_host, replica.frame.index_idx, state_id, @intCast(dump.len));
+    const session = file.responderSnapshotSessionFor(&replica.frame, entry, log_host) orelse return error.MissingSnapshotSession;
+
+    try commitSnapshotSequence(&replica, entry, log_host, 0);
+    reply = try readPumpedSnapshotReply(&replica, entry, outward[1], &buf);
+    try testing.expectEqual(@as(u32, 1), reply.seq_id);
+    try testing.expectEqual(SnapshotReplyKind.snapshot, reply.kind);
+    try testing.expectEqual(@as(usize, snapshot_transfer.DUMP_CHUNK_MAX), reply.data.len);
+
+    // A repeated request while chunk seq 1 is outstanding replaces the session
+    // and restarts the stream at seq 0. The replacement pins a live fd (the old
+    // fd number may be reused, so closure is proven by the source-pinning test
+    // that replaces the session with no source left).
+    try sendAndDrainSnapshotRequest(&replica, entry, log_host);
+    try testing.expect(session.active);
+    try testing.expect(session.snapshot_fd.isHeld());
+    try testing.expectEqual(@as(u32, 0), session.seq_id);
+    try testing.expect(session.awaiting_commit);
+    try testing.expectEqual(snapshot_transfer.Phase.header, session.phase);
+    try testing.expectEqual(@as(u64, 0), session.dump_cursor.offset);
+
+    reply = try readPumpedSnapshotReply(&replica, entry, outward[1], &buf);
+    try expectSnapshotHeaderReply(reply, log_host, replica.frame.index_idx, state_id, @intCast(dump.len));
+
+    // The restarted stream replays dump bytes from offset 0.
+    try commitSnapshotSequence(&replica, entry, log_host, 0);
+    reply = try readPumpedSnapshotReply(&replica, entry, outward[1], &buf);
+    try testing.expectEqual(@as(u32, 1), reply.seq_id);
+    try testing.expectEqual(SnapshotReplyKind.snapshot, reply.kind);
+    try testing.expectEqual(@as(usize, snapshot_transfer.DUMP_CHUNK_MAX), reply.data.len);
+    try testing.expectEqualSlices(
+        u8,
+        dump[0..snapshot_transfer.DUMP_CHUNK_MAX],
+        reply.data,
+    );
 }
 
 // ============================================================================
@@ -13772,6 +15298,22 @@ fn readSentCatchFrame(fd: posix.fd_t, buf: []u8) !SentCatchFrame {
                 .seq_id = decoded.seq_id,
             };
         },
+        cluster_transport.OP_DELIVER_SNAPSHOT => {
+            const decoded = try cluster_transport.decodeDeliverSnapshot(view.payload);
+            return .{
+                .op = view.op_code,
+                .host_id = decoded.host_id,
+                .seq_id = 0,
+            };
+        },
+        cluster_transport.OP_DELIVER_SNAPSHOT_COMMIT => {
+            const decoded = try cluster_transport.decodeDeliverSnapshotCommit(view.payload);
+            return .{
+                .op = view.op_code,
+                .host_id = decoded.host_id,
+                .seq_id = decoded.seq_id,
+            };
+        },
         else => return .{ .op = view.op_code },
     }
 }
@@ -14218,6 +15760,11 @@ test "phase 7 peer rotation prefers author then ascending host_id and handles ou
 
     var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
     const log_host: u8 = 3;
+    // Put the local frontier at 50 so the injected out_of_date state_id is not
+    // strictly ahead of it: these are the ordinary rotation rules, not the
+    // snapshot trigger.
+    f.sets[log_host].applied[log_host] = 50;
+    f.sets[log_host].state = 50;
     file.queueCatchUpLog(&f.frame, log_host);
     file.catchUpTickAt(&f.frame, now);
 
@@ -14226,7 +15773,7 @@ test "phase 7 peer rotation prefers author then ascending host_id and handles ou
     const first = try readSentCatchFrame(f.peer_fds[3], &frame_buf);
     try testing.expectEqual(cluster_transport.OP_DELIVER_LOG, first.op);
     try testing.expectEqual(@as(u8, log_host), first.host_id);
-    try testing.expectEqual(@as(u128, 0), first.after_state_id);
+    try testing.expectEqual(@as(u128, 50), first.after_state_id);
 
     // out_of_date from the author rotates to the lowest other host (1).
     try pushDeliverResponseFrame(e3, 0, log_host, 0, .{ .out_of_date = .{ .state_id = 50 } });
@@ -14590,6 +16137,10 @@ test "phase 7 all candidates out_of_date emits one deduplicated failure and no c
 
     var capture = try StartupLogCapture.begin();
     const log_host: u8 = 2; // author 2, then other eligible host 1
+    // The local frontier equals the injected out_of_date state_id: ordinary
+    // out_of_date handling and all-candidates accounting, no snapshot trigger.
+    f.sets[log_host].applied[log_host] = 77;
+    f.sets[log_host].state = 77;
     file.queueCatchUpLog(&f.frame, log_host);
     file.catchUpTickAt(&f.frame, now);
     try testing.expect(file.pumpSends(&f.frame, e2, now + 5 * std.time.ns_per_s));
@@ -16208,4 +17759,2922 @@ test "a hard demand leaves a queued snapshot tick without a replacement procedur
     try testing.expect(frame.snap.procedure == null);
     try testing.expectEqual(free_slots, ctrl.snapshot_slots.freeCount());
     try testing.expect(ctrl.rings[2].ring.popCQE() == null);
+}
+
+// ============================================================================
+// Phase 4: durable adoption gate and index shutdown behavior
+// ============================================================================
+
+test "phase 4 adoption gate blocks tail record install until step 5 switches the pair" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+
+    const log_host: u8 = 1;
+    const idx = replica.frame.index_idx;
+    const k = try replica.ctrl.snapshot_slots.acquire();
+    const job = try replica.ctrl.mintSnapshotAdoptionJob(log_host, idx, 1, k, 0x99, &.{});
+    replica.ctrl.snapshotAdoptionSlot(log_host, idx).* = job;
+    defer {
+        replica.ctrl.snapshotAdoptionSlot(log_host, idx).* = null;
+        replica.ctrl.releaseSnapshotAdoptionJob(job);
+    }
+    replica.ctrl.snapshot_slots.at(k).* = .{ .status = .in_flight, .job = @intFromPtr(job) };
+    job.phase = .elephant;
+    try testing.expect(replica.ctrl.snapshotAdoptionActiveFor(log_host, idx));
+    try testing.expect(file.snapshotInstallBlocked(&replica.frame, log_host));
+
+    var nop_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const nop_body = try encodePhase5CatchUpBody(.nop, &nop_buf);
+
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    file.queueCatchUpLog(&replica.frame, log_host);
+    file.catchUpTickAt(&replica.frame, 1_000_000_000);
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+    var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const request = try readSentCatchFrame(outward[1], &frame_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_LOG, request.op);
+    const rq = &replica.frame.requester.?.logs[log_host];
+    try testing.expect(rq.session.active);
+
+    var stream: [cluster_transport.LOG_STREAM_BODY_MAX + 64]u8 = undefined;
+    const stream_len = try cluster_transport.encodeLogStreamRecord(&stream, .{
+        .slice = 1,
+        .status = .committed,
+        .body = nop_body,
+    });
+    try pushDeliverResponseFrame(entry, entry.delivered, log_host, 0, .{ .log_data = .{
+        .data = stream[0..stream_len],
+        .final = true,
+    } });
+    file.drainFrames(&replica.frame, entry);
+
+    // Buffered, not installed and not committed: the pair WAL was not touched.
+    try testing.expectEqual(@as(u64, 1), replica.logic.logs[log_host].status.tail);
+    try testing.expectEqual(@as(u64, 0), replica.logic.logs[log_host].applied_head);
+    try testing.expectEqual(@as(u128, 0), replica.sets[log_host].state);
+    try testing.expect(rq.session.blocked_local);
+    try testing.expectEqual(@as(usize, stream_len), rq.session.buffer_len);
+    try testing.expect(!rq.session.commit_pending);
+    try testing.expectError(
+        error.Backpressured,
+        replica.logic.installCatchUpRecord(log_host, 1, 1, nop_body),
+    );
+    try testing.expectEqual(@as(u64, 1), replica.logic.logs[log_host].status.tail);
+
+    // Step 5 clears the gate; the wheel retry installs and commits the record.
+    job.phase = .switched;
+    replica.ctrl.snapshot_slots.at(k).status = .idle;
+    replica.ctrl.snapshot_slots.release(k);
+    job.slot_held = false;
+    try testing.expect(!replica.ctrl.snapshotAdoptionActiveFor(log_host, idx));
+    try testing.expect(!file.snapshotInstallBlocked(&replica.frame, log_host));
+    file.catchUpTickAt(&replica.frame, 1_000_000_001);
+    try testing.expectEqual(@as(u64, 2), replica.logic.logs[log_host].status.tail);
+    try testing.expectEqual(@as(u64, 1), replica.logic.logs[log_host].applied_head);
+    try testing.expect(!rq.session.blocked_local);
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+}
+
+test "phase 4 index soft drain waits for active adoption and hard shutdown discards only queued work" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+    var fx: file.DemandFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+    const idx = fx.frame.index_idx;
+
+    // Soft drain stays withheld while an adoption is pending or committed-but-
+    // not-switched, then reports ready once its step 5 clears the gate.
+    const k = try fx.ctrl.snapshot_slots.acquire();
+    const job = try fx.ctrl.mintSnapshotAdoptionJob(0, idx, 1, k, 0x93, &.{});
+    fx.ctrl.snapshotAdoptionSlot(0, idx).* = job;
+    fx.ctrl.snapshot_slots.at(k).* = .{ .status = .in_flight, .job = @intFromPtr(job) };
+    job.phase = .switch_pending;
+    fx.frame.soft_draining = true;
+    try testing.expect(!file.softDrainReady(&fx.frame));
+    job.phase = .switched;
+    fx.ctrl.snapshot_slots.at(k).status = .idle;
+    fx.ctrl.snapshot_slots.release(k);
+    job.slot_held = false;
+    try testing.expect(file.softDrainReady(&fx.frame));
+    fx.ctrl.snapshotAdoptionSlot(0, idx).* = null;
+    fx.ctrl.releaseSnapshotAdoptionJob(job);
+    fx.frame.soft_draining = false;
+
+    // Hard shutdown leaves an in-flight adoption for exit/recovery.
+    const k_inflight = try fx.ctrl.snapshot_slots.acquire();
+    const inflight = try fx.ctrl.mintSnapshotAdoptionJob(0, idx, 1, k_inflight, 0x94, &.{});
+    fx.ctrl.snapshotAdoptionSlot(0, idx).* = inflight;
+    fx.ctrl.snapshot_slots.at(k_inflight).* = .{ .status = .in_flight, .job = @intFromPtr(inflight) };
+    inflight.phase = .switch_pending;
+    try fx.demand(messages.HardShutdownMsgResult);
+    try testing.expect(fx.frame.stopping);
+    try testing.expectEqual(inflight, fx.ctrl.snapshotAdoptionSlot(0, idx).*.?);
+    try testing.expectEqual(resources.SnapshotAdoptionPhase.switch_pending, inflight.phase);
+    try testing.expect(fx.ctrl.snapshot_slots.inUseCount() != 0);
+    fx.ctrl.snapshotAdoptionSlot(0, idx).* = null;
+    fx.ctrl.releaseSnapshotAdoptionJob(inflight);
+
+    // A queued, never-dispatched adoption is discarded atomically: slot back,
+    // no job left behind.
+    fx.frame.stopping = false;
+    const k_queued = try fx.ctrl.snapshot_slots.acquire();
+    const queued = try fx.ctrl.mintSnapshotAdoptionJob(0, idx, 1, k_queued, 0x95, &.{});
+    fx.ctrl.snapshotAdoptionSlot(0, idx).* = queued;
+    fx.ctrl.snapshot_slots.at(k_queued).* = .{ .status = .in_flight, .job = @intFromPtr(queued) };
+    queued.phase = .queued;
+    try fx.demand(messages.HardShutdownMsgResult);
+    try testing.expect(fx.ctrl.snapshotAdoptionSlot(0, idx).* == null);
+    try testing.expectEqual(@as(usize, 0), fx.ctrl.snapshot_slots.inUseCount());
+}
+
+// ============================================================================
+// Phase 5: in-memory install and runtime safety
+// ============================================================================
+
+const SnapshotCreateSpec = struct {
+    id: u128,
+    payload: []const u8,
+};
+
+const SnapshotDumpSpec = struct {
+    state_id: u128,
+    terminal: u128 = 0,
+    applied: ?[]const u128 = null,
+    create_session: ?SnapshotCreateSpec = null,
+    registry: []const state.IsolationRecord = &.{},
+    chains: []const state.ChainPersisted = &.{},
+    bases: []const state.BaseEntry = &.{},
+};
+
+fn buildSnapshotDumpWith(ctrl: *resources.Controller, spec: SnapshotDumpSpec) ![]u8 {
+    var st: state.IndexState = undefined;
+    try ctrl.initIndexState(&st);
+    defer ctrl.deinitIndexState(&st);
+
+    if (spec.create_session) |create| {
+        st.state = create.id;
+        _ = try ctrl.applyIndexOp(&st, .{
+            .create = .{ .compensator = "marker", .payload = create.payload },
+        });
+    }
+    st.state = spec.state_id;
+    st.terminal = spec.terminal;
+    if (spec.applied) |applied| {
+        try std.testing.expectEqual(st.applied.len, applied.len);
+        @memcpy(st.applied, applied);
+    }
+    const persisted: state.LogPersisted = .{
+        .registry = spec.registry,
+        .chains = spec.chains,
+        .bases = spec.bases,
+    };
+    return snapshot_transfer.testSnapshotDump(ctrl, &st, &persisted);
+}
+
+fn snapshotHeaderFor(host_idx: u8, index_idx: u16, state_y: u128, dump_len: usize) snapshot_transfer.Header {
+    return .{
+        .host_idx = host_idx,
+        .index_idx = index_idx,
+        .state = state_y,
+        .dump_len = @intCast(dump_len),
+    };
+}
+
+fn placeLogBodyForTest(
+    replica: *file.ReplicaFixture,
+    host: u8,
+    slice: u128,
+    kind: state.LogOpTag,
+    body_len: usize,
+) !u64 {
+    const log = &replica.logic.logs[host];
+    const pushed = log.pushSlot(0);
+    const buffer = try replica.ctrl.allocOpBuffer(&replica.consensus);
+    @memset(buffer[0..body_len], 0x5a);
+    log.entry(pushed.pos).* = .{
+        .slice = slice,
+        .body = buffer[0..body_len],
+        .kind = kind,
+    };
+    return pushed.pos;
+}
+
+test "phase 5 snapshot install rejects stale epoch header and applied length without mutation and resumes log catch-up" {
+    const testing = std.testing;
+
+    const log_host: u8 = 1;
+
+    // Stale applied frontier, older epoch and older local terminal: each
+    // rejection leaves state unchanged and queues ordinary log catch-up.
+    for ([_]u2{ 0, 1, 2 }) |case| {
+        var replica: file.ReplicaFixture = undefined;
+        try replica.init(0);
+        defer replica.deinit();
+
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const entry = try replica.attach(log_host, outward);
+
+        const state_y: u128 = 0x100;
+        const dump = try buildSnapshotDumpWith(&replica.ctrl, .{
+            .state_id = state_y,
+            .create_session = .{ .id = 0x90, .payload = "snapshot-session" },
+        });
+        defer testing.allocator.free(dump);
+        const header = snapshotHeaderFor(log_host, replica.frame.index_idx, state_y, dump.len);
+
+        // Local marker state/log that must survive every rejected install.
+        replica.sets[log_host].state = 0x40;
+        replica.sets[log_host].terminal = 0x20;
+        replica.sets[log_host].applied[0] = 0x30;
+        replica.sets[log_host].applied[log_host] = 0x80;
+        switch (case) {
+            0 => replica.sets[log_host].applied[log_host] = state_y,
+            1 => replica.sets[log_host].state = (@as(u128, 1) << 64) | 0x40,
+            2 => replica.sets[log_host].terminal = (@as(u128, 1) << 64) | 0x20,
+            else => unreachable,
+        }
+        const old_tail = replica.logic.logs[log_host].status.tail;
+        const old_rcvd: u128 = replica.sets[log_host].applied[log_host];
+
+        const result = file.installAdoptedSnapshot(&replica.frame, log_host, header, dump);
+        try testing.expectEqual(
+            if (case == 0) file.SnapshotInstallResult.stale_state else file.SnapshotInstallResult.older_epoch,
+            result,
+        );
+        try testing.expectEqual(file.SnapshotInstallResult.diag(result), "stale");
+        try testing.expectEqual(old_tail, replica.logic.logs[log_host].status.tail);
+        try testing.expectEqual(old_rcvd, replica.sets[log_host].applied[log_host]);
+        try testing.expectEqual(@as(usize, 0), replica.sets[log_host].sessions.count());
+
+        const rq = &replica.frame.requester.?.logs[log_host];
+        try testing.expect(rq.wanted);
+        try testing.expect(!rq.completed);
+        try testing.expectEqualStrings("stale", rq.diag());
+
+        // Ordinary OP_DELIVER_LOG resumes from the unchanged applied frontier.
+        const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+        file.catchUpTickAt(&replica.frame, 1_000_000_000);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+        const request = try readSentCatchFrame(outward[1], &frame_buf);
+        try testing.expectEqual(cluster_transport.OP_DELIVER_LOG, request.op);
+        try testing.expectEqual(log_host, request.host_id);
+        try testing.expectEqual(old_rcvd, request.after_state_id);
+    }
+
+    // Header target mismatch: rejected before loading with state unchanged.
+    {
+        var replica: file.ReplicaFixture = undefined;
+        try replica.init(0);
+        defer replica.deinit();
+
+        const state_y: u128 = 0x200;
+        const dump = try buildSnapshotDumpWith(&replica.ctrl, .{ .state_id = state_y });
+        defer testing.allocator.free(dump);
+        replica.sets[log_host].state = 0x10;
+        replica.sets[log_host].applied[log_host] = 0x20;
+        const wrong_index = snapshotHeaderFor(log_host, replica.frame.index_idx + 1, state_y, dump.len);
+        const result = file.installAdoptedSnapshot(&replica.frame, log_host, wrong_index, dump);
+        try testing.expectEqual(file.SnapshotInstallResult.header_mismatch, result);
+        try testing.expectEqual(@as(u128, 0x10), replica.sets[log_host].state);
+        try testing.expectEqual(@as(u128, 0x20), replica.sets[log_host].applied[log_host]);
+        try testing.expect(replica.frame.requester.?.logs[log_host].wanted);
+
+        const wrong_host = snapshotHeaderFor(log_host + 1, replica.frame.index_idx, state_y, dump.len);
+        const result_host = file.installAdoptedSnapshot(&replica.frame, log_host, wrong_host, dump);
+        try testing.expectEqual(file.SnapshotInstallResult.header_mismatch, result_host);
+        try testing.expectEqual(@as(u128, 0x10), replica.sets[log_host].state);
+
+        // Wrong applied-vector length: provided through the loaded entry point.
+        var loaded = try replica.ctrl.loadIndexState(dump);
+        replica.ctrl.allocator.free(loaded.st.applied);
+        loaded.st.applied = try replica.ctrl.allocator.alloc(u128, 1);
+        loaded.st.applied[0] = 0;
+        const good_header = snapshotHeaderFor(log_host, replica.frame.index_idx, state_y, dump.len);
+        const result_len = file.installLoadedSnapshot(&replica.frame, log_host, good_header, &loaded);
+        try testing.expectEqual(file.SnapshotInstallResult.applied_len_mismatch, result_len);
+        try testing.expectEqual(@as(u128, 0x10), replica.sets[log_host].state);
+        try testing.expectEqual(@as(u128, 0x20), replica.sets[log_host].applied[log_host]);
+        try testing.expectEqual(@as(usize, 0), replica.sets[log_host].sessions.count());
+
+        // An active adoption keeps the Phase 4 gate closed for install.
+        const k = try replica.ctrl.snapshot_slots.acquire();
+        const job = try replica.ctrl.mintSnapshotAdoptionJob(log_host, replica.frame.index_idx, 1, k, state_y, dump);
+        job.phase = .elephant;
+        replica.ctrl.snapshotAdoptionSlot(log_host, replica.frame.index_idx).* = job;
+        replica.ctrl.snapshot_slots.at(k).* = .{ .status = .in_flight, .job = @intFromPtr(job) };
+        defer {
+            replica.ctrl.snapshotAdoptionSlot(log_host, replica.frame.index_idx).* = null;
+            replica.ctrl.releaseSnapshotAdoptionJob(job);
+        }
+        try testing.expect(file.snapshotInstallBlocked(&replica.frame, log_host));
+        const pending = file.installAdoptedSnapshot(&replica.frame, log_host, good_header, dump);
+        try testing.expectEqual(file.SnapshotInstallResult.adoption_pending, pending);
+        try testing.expectEqual(@as(u128, 0x10), replica.sets[log_host].state);
+        try testing.expectEqual(@as(u128, 0x20), replica.sets[log_host].applied[log_host]);
+    }
+}
+
+test "phase 5 snapshot install replaces state atomically preserving pointer and merges horizons and sections" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const log_host: u8 = 1;
+    const state_y: u128 = 0x300;
+    const old_ptr = &replica.sets[log_host];
+    try testing.expectEqual(old_ptr, replica.logic.states[log_host]);
+
+    // Local state before the install: an old session, horizons and consensus
+    // sections that the snapshot must replace.
+    replica.sets[log_host].state = 0x120;
+    replica.sets[log_host].terminal = 0x100;
+    replica.sets[log_host].applied[0] = 0x190; // above the snapshot's 0x150
+    replica.sets[log_host].applied[log_host] = 0x140;
+    replica.sets[log_host].state = 0x15;
+    _ = try replica.ctrl.applyIndexOp(&replica.sets[log_host], .{
+        .create = .{ .compensator = "marker", .payload = "old-session" },
+    });
+
+    const old_registry = [_]state.IsolationRecord{
+        .{ .host = 0, .epoch = 7, .slice = 0x11, .decided = true },
+    };
+    const old_members = [_]u128{ 0x12, 0x13 };
+    const old_parked = [_]state.ChainMember{.{ .host = 0, .slice = 0x14 }};
+    const old_chains = [_]state.ChainPersisted{
+        .{
+            .key = .{ .lost_host = 0, .epoch = 7 },
+            .terminal = 0x11,
+            .last_host = 0,
+            .last_state = 0x13,
+            .members = &old_members,
+            .parked = &old_parked,
+        },
+    };
+    const old_persisted: state.LogPersisted = .{ .registry = &old_registry, .chains = &old_chains };
+    try replica.ctrl.installLogPersisted(replica.logic.logs, log_host, &old_persisted);
+    var old_frontier = [_]u128{ 0x40, 0x41 };
+    try replica.ctrl.installBase(&replica.logic.logs[0], 0x100, &old_frontier);
+    try replica.ctrl.installBase(&replica.logic.logs[log_host], 0x50, &old_frontier);
+
+    const new_registry = [_]state.IsolationRecord{
+        .{ .host = 0, .epoch = 9, .slice = 0x21, .decided = true },
+    };
+    const new_members = [_]u128{0x22};
+    const new_parked = [_]state.ChainMember{.{ .host = 1, .slice = 0x23 }};
+    const new_chains = [_]state.ChainPersisted{
+        .{
+            .key = .{ .lost_host = 0, .epoch = 9 },
+            .terminal = 0x21,
+            .last_host = 1,
+            .last_state = 0x22,
+            .members = &new_members,
+            .parked = &new_parked,
+        },
+    };
+    var snapshot_frontier = [_]u128{ 0x150, 0x140 };
+    const snapshot_bases = [_]state.BaseEntry{
+        // Lower than the local base of log 0: monotonic base keeps 0x100.
+        .{ .host = 0, .base = .{ .slice = 0x90, .frontier = &snapshot_frontier } },
+        // Higher than the local base of the target log: replaces 0x50.
+        .{ .host = log_host, .base = .{ .slice = 0x200, .frontier = &snapshot_frontier } },
+    };
+    const snapshot_applied = [_]u128{ 0x150, 0x140 };
+    const dump = try buildSnapshotDumpWith(&replica.ctrl, .{
+        .state_id = state_y,
+        .terminal = 0x110,
+        .applied = &snapshot_applied,
+        .create_session = .{ .id = 0x2f0, .payload = "new-session" },
+        .registry = &new_registry,
+        .chains = &new_chains,
+        .bases = &snapshot_bases,
+    });
+    defer testing.allocator.free(dump);
+    const header = snapshotHeaderFor(log_host, replica.frame.index_idx, state_y, dump.len);
+
+    const result = file.installAdoptedSnapshot(&replica.frame, log_host, header, dump);
+    try testing.expectEqual(file.SnapshotInstallResult.installed, result);
+
+    // Pointer identity: states[log_host] and the logic pointer are unchanged.
+    try testing.expectEqual(old_ptr, &replica.sets[log_host]);
+    try testing.expectEqual(old_ptr, replica.logic.states[log_host]);
+    try testing.expectEqual(state_y, replica.sets[log_host].state);
+    try testing.expectEqual(@as(u128, 0x110), replica.sets[log_host].terminal);
+
+    // Diagonal becomes Y; other components keep the maximum.
+    try testing.expectEqual(state_y, replica.sets[log_host].applied[log_host]);
+    try testing.expectEqual(@as(u128, 0x190), replica.sets[log_host].applied[0]);
+
+    // State sessions are the snapshot's, not the old set.
+    try testing.expectEqual(@as(usize, 1), replica.sets[log_host].sessions.count());
+    try testing.expect(replica.sets[log_host].sessions.get(0x2f0) != null);
+    try testing.expect(replica.sets[log_host].sessions.get(0x2f0 - 1) == null);
+
+    // Registry and chains are replaced, old lists freed (leak-checked).
+    try testing.expect(replica.logic.logs[log_host].registry.get(.{ .host = 0, .epoch = 7 }) == null);
+    const got_record = replica.logic.logs[log_host].registry.get(.{ .host = 0, .epoch = 9 }).?;
+    try testing.expectEqual(@as(u128, 0x21), got_record.slice);
+    try testing.expect(replica.logic.logs[log_host].chains.get(.{ .lost_host = 0, .epoch = 7 }) == null);
+    const chain = replica.logic.logs[log_host].chains.getPtr(.{ .lost_host = 0, .epoch = 9 }).?;
+    try testing.expectEqual(@as(u128, 0x22), chain.last_state);
+    try testing.expectEqualSlices(u128, &new_members, chain.members.items);
+    try testing.expectEqualSlices(state.ChainMember, &new_parked, chain.parked.items);
+
+    // Bases update monotonically.
+    try testing.expectEqual(@as(u128, 0x100), replica.logic.logs[0].base.?.slice);
+    try testing.expectEqualSlices(u128, &old_frontier, replica.logic.logs[0].base.?.frontier);
+    try testing.expectEqual(@as(u128, 0x200), replica.logic.logs[log_host].base.?.slice);
+    try testing.expectEqualSlices(u128, &snapshot_frontier, replica.logic.logs[log_host].base.?.frontier);
+}
+
+test "phase 5 snapshot install resets log ring buffers pending and seeds canonical position" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const log_host: u8 = 1;
+    const state_y: u128 = 0x500;
+    const free_before = replica.consensus.free_len;
+
+    const log = &replica.logic.logs[log_host];
+    // A live record with an op buffer plus a pending mutation and a seen
+    // position beyond the ring: the reset must release all of them.
+    const pos1 = try placeLogBodyForTest(&replica, log_host, 0x101, .create, 64);
+    const pos2 = try placeLogBodyForTest(&replica, log_host, 0x102, .append, 64);
+    log.statusAt(pos1).status = .committed;
+    log.statusAt(pos2).status = .committed;
+    log.noteDecided(pos2);
+    log.applied_head = pos1;
+    log.pending = pos2;
+    log.known_high = pos2 + 10;
+    // An applied position's body was freed when it applied before popFront.
+    replica.ctrl.freeOpBuffer(&replica.consensus, log.entry(pos1).body);
+    log.entry(pos1).body = &.{};
+    _ = log.ring.popFront();
+    try testing.expectEqual(free_before - 1, replica.consensus.free_len);
+
+    const dump = try buildSnapshotDumpWith(&replica.ctrl, .{ .state_id = state_y });
+    defer testing.allocator.free(dump);
+    const header = snapshotHeaderFor(log_host, replica.frame.index_idx, state_y, dump.len);
+
+    const result = file.installAdoptedSnapshot(&replica.frame, log_host, header, dump);
+    try testing.expectEqual(file.SnapshotInstallResult.installed, result);
+    try testing.expectEqual(free_before, replica.consensus.free_len);
+    try testing.expectEqual(@as(u64, 1), log.status.head);
+    try testing.expectEqual(@as(u64, 1), log.status.tail);
+    try testing.expectEqual(@as(u64, 1), log.ring.head);
+    try testing.expectEqual(@as(u64, 1), log.ring.tail);
+    try testing.expectEqual(@as(u64, 0), log.applied_head);
+    try testing.expectEqual(@as(u64, 0), log.known_high);
+    try testing.expectEqual(@as(?u64, null), log.pending);
+    // Every physical slot was cleared; position 1 is outside the empty ring
+    // so inspect the slots directly rather than through the range-checked at().
+    for (log.status.slots) |slot| {
+        try testing.expectEqual(state.OpStatus.none, slot.status);
+        try testing.expectEqual(@as(u64, 0), slot.placed_tick);
+    }
+
+    // The next canonical record seeds its position through .place/.seed with
+    // no Gap.
+    var nop_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const nop_body = try encodePhase5CatchUpBody(.nop, &nop_buf);
+    const installed = try replica.logic.installCatchUpRecord(log_host, state_y + 1, 1, nop_body);
+    try testing.expectEqual(consensus_driver.CatchUpInstallOutcome.installed, installed.outcome);
+    try testing.expectEqual(@as(u64, state_y + 1), installed.position);
+    try testing.expectEqual(@as(u64, state_y + 2), log.status.tail);
+    try testing.expectEqual(@as(u128, state_y + 1), log.ring.retainedAt(@intCast(state_y + 1)).?.slice);
+}
+
+test "phase 5 snapshot install self-authored old-epoch continuation seeds without ring-position match" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const own: u8 = 0;
+    const epoch_base: u128 = (@as(u128, 1) << 64);
+    // Local log: an old epoch's positions continue with new-epoch slices until
+    // finalization would reset the log (slices epoch|1, epoch|2 at old
+    // positions 3 and 4). The applied frontier is epoch|1.
+    const log = &replica.logic.logs[own];
+    _ = try placeLogBodyForTest(&replica, own, 1, .nop, 16);
+    _ = try placeLogBodyForTest(&replica, own, 2, .nop, 16);
+    _ = try placeLogBodyForTest(&replica, own, epoch_base | 1, .nop, 16);
+    _ = try placeLogBodyForTest(&replica, own, epoch_base | 2, .nop, 16);
+    log.status.tail = 5;
+    log.ring.tail = 5;
+    log.status.head = 5;
+    log.ring.head = 5;
+    log.applied_head = 3;
+    log.decided_head = 4;
+    log.known_high = 4;
+    replica.sets[own].state = epoch_base | 0;
+    replica.sets[own].applied[own] = epoch_base | 1;
+
+    // The snapshot's Y is epoch|2, strictly ahead of the applied frontier; the
+    // snapshot epoch equals the local epoch.
+    const state_y = epoch_base | 2;
+    const dump = try buildSnapshotDumpWith(&replica.ctrl, .{ .state_id = state_y });
+    defer testing.allocator.free(dump);
+    const header = snapshotHeaderFor(own, replica.frame.index_idx, state_y, dump.len);
+
+    const result = file.installAdoptedSnapshot(&replica.frame, own, header, dump);
+    try testing.expectEqual(file.SnapshotInstallResult.installed, result);
+    try testing.expectEqual(@as(u64, 1), log.status.tail);
+    try testing.expectEqual(@as(u64, 1), log.ring.tail);
+
+    // The next self-authored continuation is epoch|3. Before the reset its
+    // old mirrored position would have been 5; the empty log seeds canonical
+    // position 3 via .seed instead of requiring slice==ring position.
+    var nop_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const nop_body = try encodePhase5CatchUpBody(.nop, &nop_buf);
+    const installed = try replica.logic.installCatchUpRecord(own, epoch_base | 3, 1, nop_body);
+    try testing.expectEqual(consensus_driver.CatchUpInstallOutcome.installed, installed.outcome);
+    try testing.expectEqual(@as(u64, 3), installed.position);
+    try testing.expectEqual(@as(u64, 4), log.status.tail);
+    try testing.expectEqual(epoch_base | 3, log.ring.retainedAt(3).?.slice);
+    try testing.expectEqual(@as(u64, 3), log.applied_head);
+    try testing.expectEqual(epoch_base | 3, replica.sets[own].applied[own]);
+}
+
+test "phase 5 snapshot install reset generation cancels old requester and responder sessions" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const log_host: u8 = 1;
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(log_host, outward);
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    // Start a real ordinary catch-up requester session against peer 1.
+    file.queueCatchUpLog(&replica.frame, log_host);
+    file.catchUpTickAt(&replica.frame, 1_000_000_000);
+    try testing.expect(replica.frame.requester.?.logs[log_host].session.active);
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+    var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    _ = try readSentCatchFrame(outward[1], &frame_buf);
+
+    // Also pin a live responder snapshot session for the same log host.
+    const dump_for_source = try buildSnapshotDumpWith(&replica.ctrl, .{
+        .state_id = 0x60,
+        .create_session = .{ .id = 0x50, .payload = "source-snapshot" },
+    });
+    defer testing.allocator.free(dump_for_source);
+    var paths = try installSnapshotSource(
+        &replica,
+        log_host,
+        0x60,
+        0x60,
+        dump_for_source,
+        &.{},
+    );
+    defer paths.deinit(testing.allocator);
+    try sendAndDrainSnapshotRequest(&replica, entry, log_host);
+    const responder = file.responderSnapshotSessionFor(&replica.frame, entry, log_host).?;
+    try testing.expect(responder.active);
+    try testing.expect(responder.snapshot_fd.isHeld());
+    _ = try readPumpedSnapshotReply(&replica, entry, outward[1], &frame_buf);
+
+    const gen_before = replica.logic.logResetGeneration(log_host);
+    const state_y: u128 = 0x700;
+    const dump = try buildSnapshotDumpWith(&replica.ctrl, .{ .state_id = state_y });
+    defer testing.allocator.free(dump);
+    const header = snapshotHeaderFor(log_host, replica.frame.index_idx, state_y, dump.len);
+
+    const result = file.installAdoptedSnapshot(&replica.frame, log_host, header, dump);
+    try testing.expectEqual(file.SnapshotInstallResult.installed, result);
+    try testing.expectEqual(gen_before +% 1, replica.logic.logResetGeneration(log_host));
+
+    // The reset generation cancelled both sides for this log host.
+    try testing.expect(!replica.frame.requester.?.logs[log_host].session.active);
+    try testing.expectEqual(@as(usize, 0), replica.frame.requester.?.logs[log_host].session.buffer_len);
+    try testing.expect(!responder.active);
+    try testing.expect(!responder.snapshot_fd.isHeld());
+    try testing.expect(responder.wal_path == null);
+}
+
+test "phase 5 snapshot install queues OP_DELIVER_LOG from new frontier while gap remains and completes without a gap" {
+    const testing = std.testing;
+
+    // Gap remains: the requester knew a target above Y; install keeps it not
+    // caught up and queues ordinary log catch-up from the new applied Y.
+    {
+        var replica: file.ReplicaFixture = undefined;
+        try replica.init(0);
+        defer replica.deinit();
+
+        const log_host: u8 = 1;
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const entry = try replica.attach(log_host, outward);
+        const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+        const state_y: u128 = 0x800;
+        const dump = try buildSnapshotDumpWith(&replica.ctrl, .{ .state_id = state_y });
+        defer testing.allocator.free(dump);
+        const header = snapshotHeaderFor(log_host, replica.frame.index_idx, state_y, dump.len);
+
+        file.queueCatchUpLog(&replica.frame, log_host);
+        const rq = &replica.frame.requester.?.logs[log_host];
+        rq.wanted = true;
+        rq.to_state_id = state_y + 10;
+        rq.completed = false;
+
+        const result = file.installAdoptedSnapshot(&replica.frame, log_host, header, dump);
+        try testing.expectEqual(file.SnapshotInstallResult.installed, result);
+        try testing.expect(!rq.completed);
+        try testing.expect(rq.wanted);
+
+        file.catchUpTickAt(&replica.frame, 1_000_000_000);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+        const request = try readSentCatchFrame(outward[1], &frame_buf);
+        try testing.expectEqual(cluster_transport.OP_DELIVER_LOG, request.op);
+        try testing.expectEqual(log_host, request.host_id);
+        try testing.expectEqual(state_y, request.after_state_id);
+    }
+
+    // No known gap: the install marks the requester's attempt complete using
+    // the existing catch-up completion path and queues no new request.
+    {
+        var replica: file.ReplicaFixture = undefined;
+        try replica.init(0);
+        defer replica.deinit();
+
+        const log_host: u8 = 1;
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const entry = try replica.attach(log_host, outward);
+        const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+        const state_y: u128 = 0x900;
+        const dump = try buildSnapshotDumpWith(&replica.ctrl, .{ .state_id = state_y });
+        defer testing.allocator.free(dump);
+        const header = snapshotHeaderFor(log_host, replica.frame.index_idx, state_y, dump.len);
+
+        file.queueCatchUpLog(&replica.frame, log_host);
+        const rq = &replica.frame.requester.?.logs[log_host];
+        rq.wanted = true;
+        rq.to_state_id = state_y;
+        rq.completed = false;
+
+        const result = file.installAdoptedSnapshot(&replica.frame, log_host, header, dump);
+        try testing.expectEqual(file.SnapshotInstallResult.installed, result);
+        try testing.expect(rq.completed);
+        try testing.expect(!rq.wanted);
+
+        file.catchUpTickAt(&replica.frame, 1_000_000_000);
+        try testing.expectEqual(@as(u64, 0), entry.seq_abs);
+        _ = deadline;
+    }
+}
+
+test "phase 5 snapshot install own_state_busy for each busy condition and success in clean window" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const own: u8 = 0;
+    const state_y: u128 = 0xa00;
+    const dump = try buildSnapshotDumpWith(&replica.ctrl, .{
+        .state_id = state_y,
+        .create_session = .{ .id = 0x9f0, .payload = "own-install" },
+    });
+    defer testing.allocator.free(dump);
+    const header = snapshotHeaderFor(own, replica.frame.index_idx, state_y, dump.len);
+    const pool = replica.frame.pool.?;
+
+    const expect_busy = struct {
+        fn call(rep: *file.ReplicaFixture, h: snapshot_transfer.Header, bytes: []const u8) !void {
+            const res = file.installAdoptedSnapshot(&rep.frame, 0, h, bytes);
+            try testing.expectEqual(file.SnapshotInstallResult.own_state_busy, res);
+            try testing.expectEqualStrings("own_state_busy", file.SnapshotInstallResult.diag(res));
+            try testing.expect(rep.frame.requester != null);
+            try testing.expectEqualStrings("own_state_busy", rep.frame.requester.?.logs[0].diag());
+        }
+    }.call;
+
+    // 1. Active local session.
+    replica.sets[own].state = 1;
+    _ = try replica.ctrl.applyIndexOp(&replica.sets[own], .{
+        .create = .{ .compensator = "marker", .payload = "active" },
+    });
+    try testing.expectEqual(@as(usize, 1), replica.sets[own].sessions.count());
+    try expect_busy(&replica, header, dump);
+    try testing.expectEqual(@as(u128, 1), replica.sets[own].state);
+    try testing.expectEqual(@as(usize, 1), replica.sets[own].sessions.count());
+    _ = try replica.ctrl.applyIndexOp(&replica.sets[own], .{ .close = .{ .session_id = 1 } });
+
+    // 2. Pending op.
+    pool.notePendingOp(.{ .host = own, .position = 1, .generation = 0, .conn_idx = 0 });
+    try testing.expectEqual(@as(usize, 1), pool.pending_ops_len);
+    try expect_busy(&replica, header, dump);
+    try testing.expectEqual(@as(u128, 1), replica.sets[own].state);
+    _ = pool.takePendingOp(own, 1);
+    try testing.expectEqual(@as(usize, 0), pool.pending_ops_len);
+
+    // 3. Queued answer.
+    pool.pushAnswer(.{ .generation = 0, .conn_idx = 0, .op = .ping });
+    try testing.expectEqual(@as(usize, 1), pool.answer_len);
+    try expect_busy(&replica, header, dump);
+    try testing.expectEqual(@as(u128, 1), replica.sets[own].state);
+    pool.dropAnswer();
+    try testing.expectEqual(@as(usize, 0), pool.answer_len);
+
+    // 4. Riding delivery; a pending delivery does not block the gate.
+    const pending_delivery = pool.addDelivery(0x1234).?;
+    pending_delivery.stage = .pending;
+    const riding = pool.addDelivery(0x2234).?;
+    riding.stage = .riding;
+    try expect_busy(&replica, header, dump);
+    try testing.expectEqual(@as(u128, 1), replica.sets[own].state);
+    pool.removeDelivery(pool.deliveryIndexOf(0x2234).?);
+    try testing.expect(pool.findDelivery(0x2234) == null);
+
+    // 5. Active timing-wheel entry.
+    const handle = try replica.frame.ring.wheel.?.add_value(0x77);
+    try testing.expect(!replica.frame.ring.wheel.?.isEmpty());
+    const res_wheel = file.installAdoptedSnapshot(&replica.frame, own, header, dump);
+    try testing.expectEqual(file.SnapshotInstallResult.own_state_busy, res_wheel);
+    try testing.expectEqual(@as(u128, 1), replica.sets[own].state);
+    replica.frame.ring.wheel.?.delete_by_index(handle);
+    try testing.expect(replica.frame.ring.wheel.?.isEmpty());
+
+    // Clean restart window: the install succeeds and keeps pointer identity.
+    const ptr = &replica.sets[own];
+    const res_clean = file.installAdoptedSnapshot(&replica.frame, own, header, dump);
+    try testing.expectEqual(file.SnapshotInstallResult.installed, res_clean);
+    try testing.expectEqual(ptr, &replica.sets[own]);
+    try testing.expectEqual(ptr, replica.logic.states[own]);
+    try testing.expectEqual(state_y, replica.sets[own].state);
+    try testing.expect(replica.sets[own].sessions.get(0x9f0) != null);
+    try testing.expectEqual(state_y, replica.sets[own].applied[own]);
+}
+
+test "phase 5 snapshot install mirror reconciles runtime chain and isolation refs" {
+    const testing = std.testing;
+
+    var replica: file.ReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const log_host: u8 = 1;
+    const state_y: u128 = 0xc00;
+
+    // Snapshot chains include lost_host 0 epoch 0, owned by the replaced log.
+    const new_members = [_]u128{0x31};
+    const new_chains = [_]state.ChainPersisted{
+        .{
+            .key = .{ .lost_host = 0, .epoch = 0 },
+            .terminal = 0x30,
+            .last_host = 0,
+            .last_state = 0x31,
+            .members = &new_members,
+        },
+    };
+    const dump = try buildSnapshotDumpWith(&replica.ctrl, .{
+        .state_id = state_y,
+        .chains = &new_chains,
+    });
+    defer testing.allocator.free(dump);
+    const header = snapshotHeaderFor(log_host, replica.frame.index_idx, state_y, dump.len);
+
+    // Runtime chain drives: one for a chain that survives in the snapshot's
+    // replaced log, one for a chain that disappears.
+    try replica.logic.isolation.chains.append(testing.allocator, .{
+        .lost_host = 0,
+        .epoch = 0,
+        .planned_host = log_host,
+        .planned_position = 7,
+        .planned_slice = 0x33,
+        .planned_kind = .capture,
+        .recovery_command_logged = true,
+    });
+    try replica.logic.isolation.chains.append(testing.allocator, .{
+        .lost_host = 0,
+        .epoch = 5,
+    });
+
+    // Runtime survivor targets with points into the replaced host/state.
+    try replica.logic.isolation.targets.append(testing.allocator, .{
+        .lost_host = log_host,
+        .epoch = 0,
+        .planned_host = log_host,
+        .planned_position = 9,
+        .planned_slice = 0x44,
+        .isolate_position = 9,
+        .isolate_slice = 0x44,
+        .applied_host = log_host,
+        .applied_slice = 0x45,
+    });
+    try replica.logic.isolation.targets.append(testing.allocator, .{
+        .lost_host = 0,
+        .epoch = 0,
+        .applied_host = log_host,
+        .applied_slice = 0x46,
+    });
+
+    const result = file.installAdoptedSnapshot(&replica.frame, log_host, header, dump);
+    try testing.expectEqual(file.SnapshotInstallResult.installed, result);
+
+    // The vanished chain's drive is gone; the surviving drive's plan pointing
+    // at the replaced log is cleared and rebound for the next tick.
+    try testing.expectEqual(@as(usize, 1), replica.logic.isolation.chains.items.len);
+    const drive = replica.logic.isolation.chains.items[0];
+    try testing.expectEqual(@as(u8, 0), drive.lost_host);
+    try testing.expectEqual(@as(u32, 0), drive.epoch);
+    try testing.expectEqual(@as(?u8, null), drive.planned_host);
+    try testing.expectEqual(@as(?u64, null), drive.planned_position);
+    try testing.expectEqual(@as(?u128, null), drive.planned_slice);
+    try testing.expect(!drive.recovery_command_logged);
+
+    // Target references into the replaced host/state are cleared.
+    const target0 = replica.logic.isolation.targets.items[0];
+    try testing.expectEqual(@as(?u8, null), target0.planned_host);
+    try testing.expectEqual(@as(?u64, null), target0.planned_position);
+    try testing.expectEqual(@as(?u128, null), target0.planned_slice);
+    try testing.expectEqual(@as(?u64, null), target0.isolate_position);
+    try testing.expectEqual(@as(?u128, null), target0.isolate_slice);
+    try testing.expectEqual(@as(?u8, null), target0.applied_host);
+    try testing.expectEqual(@as(?u128, null), target0.applied_slice);
+
+    const target1 = replica.logic.isolation.targets.items[1];
+    try testing.expectEqual(@as(?u8, null), target1.applied_host);
+    try testing.expectEqual(@as(?u128, null), target1.applied_slice);
+
+    // No runtime container holds a pointer into the old replaced chains.
+    try testing.expect(replica.logic.logs[log_host].chains.get(.{ .lost_host = 0, .epoch = 5 }) == null);
+    try testing.expect(replica.logic.logs[log_host].chains.get(.{ .lost_host = 0, .epoch = 0 }) != null);
+}
+
+test "phase 5 snapshot adoption install then simulated restart recovers new snapshot" {
+    const testing = std.testing;
+
+    var f: StartupPmem = undefined;
+    try f.init(1);
+    defer f.deinit();
+
+    const host: u8 = 0;
+    const index_idx: u16 = 0;
+    const old_tag: u128 = 0x50;
+    const state_y: u128 = 0xd00;
+
+    try f.ctrl.initRing(1, 1);
+    try f.ctrl.initRing(2, 1);
+    const logger = try f.ctrl.getLogger(1);
+    var sets = [_]state.IndexState{undefined};
+    try f.ctrl.initIndexState(&sets[0]);
+    var pointers = [_]*state.IndexState{&sets[0]};
+    var consensus = try f.ctrl.initConsensus(1, f.cfg.ring_ops_exponent);
+    var logic = consensus_driver.IndexLogic.init(&f.ctrl, &consensus, &pointers, index_idx);
+    var frame = file.testFrame(&f.ctrl, 1, logger, &sets);
+    frame.index_idx = index_idx;
+    frame.logs = consensus.logs;
+    frame.logic = &logic;
+    logic.attachWalContext(&frame.snap, &f.ctrl.rings[1], &logger.logger, 1);
+
+    try f.ctrl.ensureIndexDir(index_idx);
+    const dir = try f.ctrl.indexDirPath(index_idx);
+    defer testing.allocator.free(dir);
+    const old_wal = try wal.walPath(testing.allocator, dir, host, index_idx, old_tag);
+    defer testing.allocator.free(old_wal);
+    const old_fd = try createWalFile(old_wal);
+    _ = std.os.linux.close(old_fd);
+    _ = try f.ctrl.walOpenWrite(host, index_idx, old_tag);
+
+    const dump = try buildSnapshotDumpWith(&f.ctrl, .{
+        .state_id = state_y,
+        .create_session = .{ .id = 0xcf0, .payload = "restart-recovered" },
+    });
+    defer testing.allocator.free(dump);
+    const header = snapshotHeaderFor(host, index_idx, state_y, dump.len);
+
+    // Duck-type the Phase 4 adoption start through the controller job, the
+    // elephant's durable steps, and the index step-5 switch to `.switched`.
+    const k = try f.ctrl.snapshot_slots.acquire();
+    const job = try f.ctrl.mintSnapshotAdoptionJob(host, index_idx, 1, k, state_y, dump);
+    job.phase = .elephant;
+    f.ctrl.snapshotAdoptionSlot(host, index_idx).* = job;
+    f.ctrl.snapshot_slots.at(k).* = .{ .status = .in_flight, .job = @intFromPtr(job) };
+    var el = snapshot.Elephant{ .ctrl = &f.ctrl, .log = &logger.logger, .ring_idx = 1 };
+    el.adoptSnapshot(job);
+    const reply = try snapshot.recvReply(&f.ctrl, snapshot.replyDeadline());
+    try testing.expectEqual(cross_task.CrossTask.SnapshotAdopted, std.meta.activeTag(reply));
+    frame.snap.onReply(frame.host(), reply);
+    try testing.expectEqual(resources.SnapshotAdoptionPhase.switch_pending, job.phase);
+    frame.snap.pumpAdoptions(frame.host());
+    try testing.expectEqual(resources.SnapshotAdoptionPhase.switched, job.phase);
+
+    const result = file.installAdoptedSnapshotFromJob(&frame, host, header, job);
+    try testing.expectEqual(file.SnapshotInstallResult.installed, result);
+    try testing.expect(f.ctrl.snapshotAdoptionSlot(host, index_idx).* == null);
+    try testing.expectEqual(state_y, sets[0].state);
+    try testing.expect(sets[0].sessions.get(0xcf0) != null);
+
+    // Tear the live frame down and reopen the durable files.
+    frame.deinitCatchUp();
+    logic.deinitIsolation();
+    f.ctrl.deinitConsensus(&consensus);
+    f.ctrl.deinitIndexState(&sets[0]);
+    f.ctrl.releaseLogger(logger);
+    f.ctrl.rings[2].deinit();
+    f.ctrl.rings[1].deinit();
+    try f.reopen();
+
+    try f.ctrl.initRing(1, 1);
+    defer f.ctrl.rings[1].deinit();
+    const logger2 = try f.ctrl.getLogger(1);
+    defer f.ctrl.releaseLogger(logger2);
+    var recovered: state.IndexState = undefined;
+    try f.ctrl.initIndexState(&recovered);
+    defer f.ctrl.deinitIndexState(&recovered);
+    var recovered_consensus = try f.ctrl.initConsensus(1, f.cfg.ring_ops_exponent);
+    defer f.ctrl.deinitConsensus(&recovered_consensus);
+
+    var outcome: snapshot.RecoveryOutcome = .{};
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    _ = try snapshot.recoverPairIntoWithOutcomeAndTails(
+        &f.ctrl,
+        &f.ctrl.rings[1],
+        &logger2.logger,
+        index_idx,
+        host,
+        &recovered,
+        recovered_consensus.logs,
+        &outcome,
+        arena.allocator(),
+    );
+
+    // The new snapshot is the recovery source: its state and session return,
+    // and the pair writer resumes at the new tag/head.
+    try testing.expectEqual(state_y, recovered.state);
+    try testing.expect(recovered.sessions.get(0xcf0) != null);
+    const writer = f.ctrl.walWriterFor(host, index_idx) catch null;
+    if (writer) |w| {
+        try testing.expectEqual(state_y, w.tag);
+        try testing.expectEqual(state_y, w.head);
+    }
+    const entries = (try f.ctrl.loadRegistry(index_idx)).?;
+    defer f.ctrl.freeRegistry(entries);
+    try testing.expectEqual(state_y, resources.Controller.lastLineFor(entries, host).?.state);
+}
+
+// ============================================================================
+// Phase 6: requester trigger, snapshot transfer, and install integration
+// ============================================================================
+
+fn pushDeliverSnapshotResponseFrame(
+    entry: *cluster_transport.LinkEntry,
+    abs: u64,
+    host_id: u8,
+    seq_id: u32,
+    delivery: cluster_transport.SnapshotDelivery,
+) !void {
+    var payload: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const plen = try cluster_transport.encodeDeliverSnapshotResponse(&payload, .{
+        .host_id = host_id,
+        .seq_id = seq_id,
+        .data = delivery,
+    });
+    var wire: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const len = try cluster_transport.encodeFrame(&wire, .{
+        .seq_id = @truncate(abs),
+        .vector_clock_frame = .{ .host_idx = 0, .state = 0 },
+        .op_code = cluster_transport.OP_DELIVER_SNAPSHOT_RESPONSE,
+        .op_payload = payload[0..plen],
+    });
+    try entry.reorder.push(abs, wire[0..len]);
+}
+
+const SnapshotReplicaFixture = struct {
+    tmp: std.testing.TmpDir = undefined,
+    dir: []u8 = &.{},
+    cfg: config.Config = undefined,
+    ctrl: resources.Controller = undefined,
+    logger: *resources.LoggerStuff = undefined,
+    consensus: resources.Controller.Consensus = undefined,
+    sets: [2]state.IndexState = undefined,
+    pointers: [2]*state.IndexState = undefined,
+    logic: consensus_driver.IndexLogic = undefined,
+    frame: file.Frame = undefined,
+
+    fn init(self: *SnapshotReplicaFixture, own: u16) !void {
+        self.tmp = std.testing.tmpDir(.{});
+        self.dir = try std.fmt.allocPrint(
+            std.testing.allocator,
+            ".zig-cache/tmp/{s}",
+            .{self.tmp.sub_path[0..]},
+        );
+        self.cfg = try file.testConfig(self.dir, 2, 1, .{});
+        self.cfg.host_index = own;
+        self.cfg.cluster = .{
+            .peer_port = 0,
+            .peers = if (own == 0) &[_][]const u8{ "", "127.0.0.1" } else &[_][]const u8{ "127.0.0.1", "" },
+        };
+
+        try self.ctrl.init(std.testing.allocator, &self.cfg);
+        try self.ctrl.initRing(1, 1);
+        errdefer self.ctrl.rings[1].deinit();
+        try self.ctrl.initRing(2, 1);
+        errdefer self.ctrl.rings[2].deinit();
+        self.logger = try self.ctrl.getLogger(1);
+        for (&self.sets, 0..) |*st, idx| {
+            try self.ctrl.initIndexState(st);
+            self.pointers[idx] = st;
+        }
+        self.consensus = try self.ctrl.initConsensus(2, self.cfg.ring_ops_exponent);
+        self.logic = consensus_driver.IndexLogic.init(&self.ctrl, &self.consensus, &self.pointers, 0);
+        self.frame = file.testFrame(&self.ctrl, 1, self.logger, &self.sets);
+        self.frame.logs = self.consensus.logs;
+        self.frame.logic = &self.logic;
+        self.logic.attachWalContext(&self.frame.snap, &self.ctrl.rings[1], &self.logger.logger, 1);
+        try self.ctrl.initClientPool(self.frame.index_idx);
+        self.frame.pool = self.ctrl.clientPool(self.frame.index_idx);
+        self.ctrl.setClientAccepting(self.frame.index_idx, true);
+        self.ctrl.setPeerAccepting(self.frame.index_idx, true);
+    }
+
+    fn deinit(self: *SnapshotReplicaFixture) void {
+        self.frame.deinitCatchUp();
+        self.logic.deinitIsolation();
+        self.ctrl.deinitConsensus(&self.consensus);
+        for (&self.sets) |*st| self.ctrl.deinitIndexState(st);
+        file.dropTestLogger(&self.ctrl, self.logger);
+        self.ctrl.rings[2].deinit();
+        self.ctrl.rings[1].deinit();
+        self.ctrl.deinit();
+        std.testing.allocator.free(self.dir);
+        self.tmp.cleanup();
+    }
+
+    fn attach(self: *SnapshotReplicaFixture, peer: u8, fds: [2]posix.fd_t) !*cluster_transport.LinkEntry {
+        const entry = try self.ctrl.link_tables[0].acquire(peer, self.frame.index_idx);
+        entry.fd = res_handle.adopt(fds[0]);
+        entry.state = .up;
+        entry.markUp(zigring.monotonicNs());
+        return entry;
+    }
+};
+
+fn popSnapshotAdoptTask(fx: *SnapshotReplicaFixture) !cross_task.CrossTask {
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    const cqe = file.cqeBefore(&fx.ctrl.rings[2].ring, deadline) orelse return error.SnapshotDispatchTimeout;
+    try std.testing.expectEqual(messages.CrossTaskMessageIdx, cqe.taskIdx());
+    const slot_idx: u32 = @intCast(cqe.res);
+    const task = fx.ctrl.cross_slots.at(slot_idx).*;
+    fx.ctrl.cross_slots.release(slot_idx);
+    return task;
+}
+
+fn runSnapshotAdoptionElephant(fx: *SnapshotReplicaFixture, task: cross_task.CrossTask) !void {
+    var el = snapshot.Elephant{ .ctrl = &fx.ctrl, .log = &fx.logger.logger, .ring_idx = 2 };
+    switch (task) {
+        .SnapshotAdopt => |req| try std.testing.expect(el.handle(.{ .SnapshotAdopt = req })),
+        else => return error.UnexpectedTask,
+    }
+    const reply = try snapshot.recvReply(&fx.ctrl, snapshot.replyDeadline());
+    fx.frame.snap.onReply(fx.frame.host(), reply);
+}
+
+fn sendSnapshotHeaderResponse(
+    fx: *SnapshotReplicaFixture,
+    entry: *cluster_transport.LinkEntry,
+    peer_fd: posix.fd_t,
+    log_host: u8,
+    header: snapshot_transfer.Header,
+) !void {
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    var hdr_buf: [snapshot_transfer.HEADER_LEN]u8 = undefined;
+    const hdr_len = try snapshot_transfer.encodeHeader(&hdr_buf, header);
+    const abs = entry.delivered;
+    try pushDeliverSnapshotResponseFrame(entry, abs, log_host, 0, .{ .snapshot = .{
+        .data = hdr_buf[0..hdr_len],
+        .final = false,
+    } });
+    file.drainFrames(&fx.frame, entry);
+    try std.testing.expectEqual(abs + 1, entry.delivered);
+    try std.testing.expect(file.pumpSends(&fx.frame, entry, deadline));
+    var buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const commit = try readSentCatchFrame(peer_fd, &buf);
+    try std.testing.expectEqual(cluster_transport.OP_DELIVER_SNAPSHOT_COMMIT, commit.op);
+    try std.testing.expectEqual(log_host, commit.host_id);
+    try std.testing.expectEqual(@as(u32, 0), commit.seq_id);
+}
+
+fn sendSnapshotDumpResponses(
+    fx: *SnapshotReplicaFixture,
+    entry: *cluster_transport.LinkEntry,
+    peer_fd: posix.fd_t,
+    log_host: u8,
+    dump: []const u8,
+) !void {
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    var cursor = snapshot_transfer.DumpCursor.init(@intCast(dump.len));
+    var seq: u32 = 1;
+    while (try snapshot_transfer.nextDumpChunk(dump, cursor)) |chunk| {
+        const abs = entry.delivered;
+        try pushDeliverSnapshotResponseFrame(entry, abs, log_host, seq, .{ .snapshot = .{
+            .data = chunk.bytes,
+            .final = false,
+        } });
+        file.drainFrames(&fx.frame, entry);
+        try std.testing.expectEqual(abs + 1, entry.delivered);
+        try std.testing.expect(file.pumpSends(&fx.frame, entry, deadline));
+        var buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+        const commit = try readSentCatchFrame(peer_fd, &buf);
+        try std.testing.expectEqual(cluster_transport.OP_DELIVER_SNAPSHOT_COMMIT, commit.op);
+        try std.testing.expectEqual(log_host, commit.host_id);
+        try std.testing.expectEqual(seq, commit.seq_id);
+        cursor.offset = chunk.next_offset;
+        seq += 1;
+    }
+    const abs = entry.delivered;
+    try pushDeliverSnapshotResponseFrame(entry, abs, log_host, seq, .{
+        .log = .{ .data = "", .final = true },
+    });
+    file.drainFrames(&fx.frame, entry);
+    try std.testing.expectEqual(abs + 1, entry.delivered);
+    try std.testing.expect(file.pumpSends(&fx.frame, entry, deadline));
+    var buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const commit = try readSentCatchFrame(peer_fd, &buf);
+    try std.testing.expectEqual(cluster_transport.OP_DELIVER_SNAPSHOT_COMMIT, commit.op);
+    try std.testing.expectEqual(log_host, commit.host_id);
+    try std.testing.expectEqual(seq, commit.seq_id);
+}
+
+test "phase 6 requester out_of_date ahead runs snapshot adopt install and log catch-up" {
+    const testing = std.testing;
+
+    var replica: SnapshotReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const log_host: u8 = 1;
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    try replica.ctrl.ensureIndexDir(0);
+    const old_writer = try openPairWriter(&replica.ctrl, log_host, 0, 0x40);
+    _ = old_writer;
+
+    const state_y: u128 = 0x500;
+    var payload: [5000]u8 = undefined;
+    @memset(&payload, 0x6b);
+    const dump = try buildSnapshotDumpWith(&replica.ctrl, .{
+        .state_id = state_y,
+        .create_session = .{ .id = 0x4f0, .payload = &payload },
+    });
+    defer testing.allocator.free(dump);
+    try testing.expect(dump.len > snapshot_transfer.DUMP_CHUNK_MAX);
+    const header = snapshotHeaderFor(log_host, replica.frame.index_idx, state_y, dump.len);
+
+    // Applied is zero: the trigger compares against the pair state fallback.
+    replica.sets[log_host].state = 0x100;
+    try testing.expectEqual(@as(u128, 0), replica.sets[log_host].applied[log_host]);
+    file.queueCatchUpLog(&replica.frame, log_host);
+    file.catchUpTickAt(&replica.frame, 1_000_000_000);
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+    var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const request = try readSentCatchFrame(outward[1], &frame_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_LOG, request.op);
+    try testing.expectEqual(log_host, request.host_id);
+    try testing.expectEqual(@as(u128, 0), request.after_state_id);
+
+    const rq = &replica.frame.requester.?.logs[log_host];
+    try testing.expect(rq.session.active);
+    rq.to_state_id = state_y + 10;
+    try pushDeliverResponseFrame(entry, entry.delivered, log_host, 0, .{
+        .out_of_date = .{ .state_id = state_y },
+    });
+    file.drainFrames(&replica.frame, entry);
+
+    // Trigger switched to snapshot phase and requested from the same peer at
+    // seq 0; the ordinary log session is gone.
+    try testing.expect(!rq.session.active);
+    try testing.expect(rq.snapshot.active);
+    try testing.expectEqual(@as(u8, 1), rq.snapshot.peer);
+    try testing.expectEqual(@as(u32, 0), rq.snapshot.seq_id);
+    try testing.expect(rq.snapshot.awaiting_response);
+    try testing.expect(rq.snapshot.log_buffer != null);
+    try testing.expect(rq.snapshot.log_buffer.?.ptr != rq.buffer.?.ptr);
+    try testing.expectEqual(@as(u128, state_y), rq.last_out_of_date_state_id);
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+    const snapshot_request = try readSentCatchFrame(outward[1], &frame_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_SNAPSHOT, snapshot_request.op);
+    try testing.expectEqual(log_host, snapshot_request.host_id);
+
+    // A stale old log response while the snapshot transfer is active is
+    // ignored and does not touch the snapshot state or buffers.
+    try pushDeliverResponseFrame(entry, entry.delivered, log_host, 0, .{ .log_data = .{
+        .data = "",
+        .final = true,
+    } });
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(@as(u32, 0), rq.snapshot.seq_id);
+    try testing.expectEqual(@as(usize, 0), rq.snapshot.dump.items.len);
+
+    // Header then dump chunks then empty final log; every accepted chunk is
+    // committed before seq advances and snapshot bytes land in bytes.
+    try sendSnapshotHeaderResponse(&replica, entry, outward[1], log_host, header);
+    try testing.expectEqual(@as(u32, 1), rq.snapshot.seq_id);
+    try testing.expect(rq.snapshot.header != null);
+    try sendSnapshotDumpResponses(&replica, entry, outward[1], log_host, dump);
+    try testing.expectEqual(dump.len, rq.snapshot.dump.items.len);
+    try testing.expectEqual(@as(u64, @intCast(dump.len)), rq.bytes);
+
+    // Final commit started durable adoption; the job is on the elephant ring.
+    try testing.expect(rq.snapshot.active);
+    try testing.expect(rq.snapshot.adoption_started);
+    try testing.expectEqual(@as(u64, 0), rq.snapshot.deadline_ns);
+    const task = try popSnapshotAdoptTask(&replica);
+    try testing.expectEqual(cross_task.CrossTask.SnapshotAdopt, std.meta.activeTag(task));
+    const job = replica.ctrl.snapshotAdoptionFor(log_host, replica.frame.index_idx).?;
+    try testing.expectEqual(@as(u128, state_y), job.tag);
+
+    try runSnapshotAdoptionElephant(&replica, task);
+    try testing.expectEqual(resources.SnapshotAdoptionPhase.switch_pending, job.phase);
+
+    // While elephant work is outstanding no network chunk deadline may fire.
+    file.catchUpTickAt(&replica.frame, zigring.monotonicNs() + 60 * std.time.ns_per_s);
+    try testing.expect(rq.snapshot.active);
+    try testing.expectEqual(file.CatchUpOutcome.none, rq.last_failure);
+
+    replica.frame.snap.pumpAdoptions(replica.frame.host());
+    try testing.expectEqual(resources.SnapshotAdoptionPhase.switched, job.phase);
+
+    // Install succeeds atomically, clears the transfer and buffers, releases
+    // the job and queues ordinary log catch-up from the new applied frontier.
+    file.catchUpTickAt(&replica.frame, zigring.monotonicNs());
+    try testing.expect(!rq.snapshot.active);
+    try testing.expect(!rq.snapshot.adoption_started);
+    try testing.expect(rq.snapshot.dump.items.len == 0);
+    try testing.expect(rq.snapshot.log_buffer == null);
+    try testing.expect(replica.ctrl.snapshotAdoptionFor(log_host, replica.frame.index_idx) == null);
+    try testing.expectEqual(state_y, replica.sets[log_host].state);
+    try testing.expect(replica.sets[log_host].sessions.get(0x4f0) != null);
+    try testing.expect(!rq.completed);
+    try testing.expect(rq.wanted);
+
+    // Stale old snapshot response after install is ignored.
+    const reply_before = entry.seq_abs;
+    var hdr_buf: [snapshot_transfer.HEADER_LEN]u8 = undefined;
+    const hdr_len = try snapshot_transfer.encodeHeader(&hdr_buf, header);
+    try pushDeliverSnapshotResponseFrame(entry, entry.delivered, log_host, 0, .{ .snapshot = .{
+        .data = hdr_buf[0..hdr_len],
+        .final = false,
+    } });
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(reply_before, entry.seq_abs);
+    try testing.expectEqual(state_y, replica.sets[log_host].state);
+
+    file.catchUpTickAt(&replica.frame, zigring.monotonicNs());
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+    const resume_request = try readSentCatchFrame(outward[1], &frame_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_LOG, resume_request.op);
+    try testing.expectEqual(log_host, resume_request.host_id);
+    try testing.expectEqual(state_y, resume_request.after_state_id);
+
+    // A stale old log response after install is discarded through the reset
+    // generation and does not roll the installed frontier back.
+    var nop_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const nop_body = try encodePhase5CatchUpBody(.nop, &nop_buf);
+    var stale_log: [cluster_transport.LOG_STREAM_BODY_MAX + 64]u8 = undefined;
+    const stale_len = try cluster_transport.encodeLogStreamRecord(&stale_log, .{
+        .slice = 1,
+        .status = .committed,
+        .body = nop_body,
+    });
+    try pushDeliverResponseFrame(entry, entry.delivered, log_host, 0, .{ .log_data = .{
+        .data = stale_log[0..stale_len],
+        .final = true,
+    } });
+    file.drainFrames(&replica.frame, entry);
+    try testing.expectEqual(state_y, replica.sets[log_host].state);
+    try testing.expect(!rq.session.active);
+    try testing.expect(rq.strict_after_reset);
+}
+
+test "phase 6 requester out_of_date zero or not ahead does not request snapshot" {
+    const testing = std.testing;
+
+    const cases = [_]struct { applied: u128, state: u128, reported: u128 }{
+        .{ .applied = 0, .state = 0, .reported = 0 },
+        .{ .applied = 0, .state = 0x100, .reported = 0x100 },
+        .{ .applied = 0x200, .state = 0x200, .reported = 0x100 },
+    };
+    for (cases) |case| {
+        var replica: SnapshotReplicaFixture = undefined;
+        try replica.init(0);
+        defer replica.deinit();
+
+        const log_host: u8 = 1;
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const entry = try replica.attach(1, outward);
+        const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+        replica.sets[log_host].applied[log_host] = case.applied;
+        replica.sets[log_host].state = case.state;
+        file.queueCatchUpLog(&replica.frame, log_host);
+        file.catchUpTickAt(&replica.frame, 1_000_000_000);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+        const request = try readSentCatchFrame(outward[1], &frame_buf);
+        try testing.expectEqual(cluster_transport.OP_DELIVER_LOG, request.op);
+
+        try pushDeliverResponseFrame(entry, entry.delivered, log_host, 0, .{
+            .out_of_date = .{ .state_id = case.reported },
+        });
+        file.drainFrames(&replica.frame, entry);
+        const rq = &replica.frame.requester.?.logs[log_host];
+        try testing.expect(!rq.snapshot.active);
+        try testing.expect(!rq.session.active);
+        try testing.expectEqual(file.CatchUpOutcome.out_of_date, rq.last_failure);
+        try testing.expectEqual(@as(u128, case.reported), rq.last_out_of_date_state_id);
+        try testing.expect(rq.round_exhausted);
+        try testing.expect(rq.next_attempt_ns > 1_000_000_000);
+        try testing.expectEqual(@as(u64, 1), entry.seq_abs);
+    }
+}
+
+test "phase 6 requester snapshot protocol validates seq arms lengths and backpressure" {
+    const testing = std.testing;
+
+    const log_host: u8 = 1;
+
+    // Wrong seq is stale and advances nothing; malformed arms and overflow are
+    // protocol errors that clear buffers and mark the peer tried.
+    {
+        var replica: SnapshotReplicaFixture = undefined;
+        try replica.init(0);
+        defer replica.deinit();
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const entry = try replica.attach(1, outward);
+        const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+        try replica.ctrl.ensureIndexDir(0);
+        _ = try openPairWriter(&replica.ctrl, log_host, 0, 0x40);
+        const dump = try buildSnapshotDumpWith(&replica.ctrl, .{ .state_id = 0x300 });
+        defer testing.allocator.free(dump);
+        const header = snapshotHeaderFor(log_host, replica.frame.index_idx, 0x300, dump.len);
+
+        file.queueCatchUpLog(&replica.frame, log_host);
+        file.catchUpTickAt(&replica.frame, 1_000_000_000);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+        _ = try readSentCatchFrame(outward[1], &frame_buf);
+        try pushDeliverResponseFrame(entry, entry.delivered, log_host, 0, .{
+            .out_of_date = .{ .state_id = 0x300 },
+        });
+        file.drainFrames(&replica.frame, entry);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        _ = try readSentCatchFrame(outward[1], &frame_buf);
+        const rq = &replica.frame.requester.?.logs[log_host];
+        try testing.expect(rq.snapshot.active);
+
+        // Wrong seq response is ignored: no commit, no seq advance.
+        var hdr_buf: [snapshot_transfer.HEADER_LEN]u8 = undefined;
+        const hdr_len = try snapshot_transfer.encodeHeader(&hdr_buf, header);
+        const sends_before = entry.seq_abs;
+        try pushDeliverSnapshotResponseFrame(entry, entry.delivered, log_host, 1, .{ .snapshot = .{
+            .data = hdr_buf[0..hdr_len],
+            .final = false,
+        } });
+        file.drainFrames(&replica.frame, entry);
+        try testing.expectEqual(sends_before, entry.seq_abs);
+        try testing.expectEqual(@as(u32, 0), rq.snapshot.seq_id);
+        try testing.expect(rq.snapshot.awaiting_response);
+        try testing.expect(rq.snapshot.dump.items.len == 0);
+
+        // Wrong header length is a protocol error before allocation.
+        try pushDeliverSnapshotResponseFrame(entry, entry.delivered, log_host, 0, .{ .snapshot = .{
+            .data = hdr_buf[0..10],
+            .final = false,
+        } });
+        file.drainFrames(&replica.frame, entry);
+        try testing.expect(!rq.snapshot.active);
+        try testing.expect(rq.snapshot.log_buffer == null);
+        try testing.expectEqual(file.CatchUpOutcome.protocol_error, rq.last_failure);
+        try testing.expect(rq.tried[0] & (@as(u64, 1) << log_host) != 0);
+    }
+
+    // Commit backpressure keeps commit_pending and seq unchanged until the
+    // wheel retry succeeds; early/non-final/non-empty log arms and overflow
+    // are rejected.
+    {
+        var replica: SnapshotReplicaFixture = undefined;
+        try replica.init(0);
+        defer replica.deinit();
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const entry = try replica.attach(1, outward);
+        const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+        try replica.ctrl.ensureIndexDir(0);
+        _ = try openPairWriter(&replica.ctrl, log_host, 0, 0x41);
+        const dump = try buildSnapshotDumpWith(&replica.ctrl, .{ .state_id = 0x310 });
+        defer testing.allocator.free(dump);
+        const header = snapshotHeaderFor(log_host, replica.frame.index_idx, 0x310, dump.len);
+
+        file.queueCatchUpLog(&replica.frame, log_host);
+        file.catchUpTickAt(&replica.frame, 1_000_000_000);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+        _ = try readSentCatchFrame(outward[1], &frame_buf);
+        try pushDeliverResponseFrame(entry, entry.delivered, log_host, 0, .{
+            .out_of_date = .{ .state_id = 0x310 },
+        });
+        file.drainFrames(&replica.frame, entry);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        _ = try readSentCatchFrame(outward[1], &frame_buf);
+        const rq = &replica.frame.requester.?.logs[log_host];
+
+        // Backpressure on the header commit: no send, seq stays 0, awaiting
+        // false, commit_pending retained for the wheel.
+        const sends_before = entry.seq_abs;
+        var seq: u16 = 0;
+        while (seq < entry.inflight) : (seq += 1) entry.setSendBusy(seq, true);
+        var hdr_buf: [snapshot_transfer.HEADER_LEN]u8 = undefined;
+        const hdr_len = try snapshot_transfer.encodeHeader(&hdr_buf, header);
+        try pushDeliverSnapshotResponseFrame(entry, entry.delivered, log_host, 0, .{ .snapshot = .{
+            .data = hdr_buf[0..hdr_len],
+            .final = false,
+        } });
+        file.drainFrames(&replica.frame, entry);
+        try testing.expect(rq.snapshot.commit_pending);
+        try testing.expect(!rq.snapshot.awaiting_response);
+        try testing.expectEqual(@as(u32, 0), rq.snapshot.seq_id);
+        try testing.expectEqual(sends_before, entry.seq_abs);
+
+        seq = 0;
+        while (seq < entry.inflight) : (seq += 1) entry.setSendBusy(seq, false);
+        file.catchUpTickAt(&replica.frame, zigring.monotonicNs());
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        const header_commit = try readSentCatchFrame(outward[1], &frame_buf);
+        try testing.expectEqual(cluster_transport.OP_DELIVER_SNAPSHOT_COMMIT, header_commit.op);
+        try testing.expectEqual(@as(u32, 0), header_commit.seq_id);
+        try testing.expectEqual(@as(u32, 1), rq.snapshot.seq_id);
+        try testing.expect(rq.snapshot.awaiting_response);
+
+        // Early non-empty log arm is a protocol error.
+        try pushDeliverSnapshotResponseFrame(entry, entry.delivered, log_host, 1, .{
+            .log = .{ .data = "x", .final = true },
+        });
+        file.drainFrames(&replica.frame, entry);
+        try testing.expect(!rq.snapshot.active);
+        try testing.expect(rq.snapshot.log_buffer == null);
+        try testing.expectEqual(file.CatchUpOutcome.protocol_error, rq.last_failure);
+    }
+
+    // Non-final and non-empty final log arms after an empty dump are rejected,
+    // and an oversized data chunk is rejected against dump_len.
+    for ([_]u2{ 0, 1, 2, 3 }) |case| {
+        var replica: SnapshotReplicaFixture = undefined;
+        try replica.init(0);
+        defer replica.deinit();
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const entry = try replica.attach(1, outward);
+        const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+        const state_y: u128 = 0x320;
+        const dump = try buildSnapshotDumpWith(&replica.ctrl, .{ .state_id = state_y });
+        defer testing.allocator.free(dump);
+        const header = snapshotHeaderFor(
+            log_host,
+            replica.frame.index_idx,
+            state_y,
+            switch (case) {
+                0 => dump.len,
+                1 => 1,
+                else => 0,
+            },
+        );
+        file.queueCatchUpLog(&replica.frame, log_host);
+        file.catchUpTickAt(&replica.frame, 1_000_000_000);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+        _ = try readSentCatchFrame(outward[1], &frame_buf);
+        try pushDeliverResponseFrame(entry, entry.delivered, log_host, 0, .{
+            .out_of_date = .{ .state_id = state_y },
+        });
+        file.drainFrames(&replica.frame, entry);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        _ = try readSentCatchFrame(outward[1], &frame_buf);
+        const rq = &replica.frame.requester.?.logs[log_host];
+        try sendSnapshotHeaderResponse(&replica, entry, outward[1], log_host, header);
+        const sends_before_bad = entry.seq_abs;
+
+        const bad_delivery: cluster_transport.SnapshotDelivery = switch (case) {
+            0 => .{ .log = .{ .data = "", .final = true } }, // log before dump done
+            1 => .{ .snapshot = .{ .data = "xx", .final = false } }, // overflow past dump_len=1
+            2 => .{ .log = .{ .data = "x", .final = true } }, // non-empty final log
+            3 => .{ .log = .{ .data = "", .final = false } }, // non-final log
+        };
+        try pushDeliverSnapshotResponseFrame(entry, entry.delivered, log_host, 1, bad_delivery);
+        file.drainFrames(&replica.frame, entry);
+        try testing.expect(!rq.snapshot.active);
+        try testing.expectEqual(file.CatchUpOutcome.protocol_error, rq.last_failure);
+        try testing.expectEqual(sends_before_bad, entry.seq_abs);
+    }
+}
+
+test "phase 6 snapshot timeout link loss isolation and no-snapshot rotate with backoff" {
+    const testing = std.testing;
+
+    // Single peer timeout clears partial buffers and retries after backoff.
+    {
+        var replica: SnapshotReplicaFixture = undefined;
+        try replica.init(0);
+        defer replica.deinit();
+        const log_host: u8 = 1;
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const entry = try replica.attach(1, outward);
+        const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+        const timeout_ns: u64 = @intCast(@max(replica.cfg.cluster.?.handshake_timeout.value(), 0));
+
+        file.queueCatchUpLog(&replica.frame, log_host);
+        file.catchUpTickAt(&replica.frame, 1_000_000_000);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+        _ = try readSentCatchFrame(outward[1], &frame_buf);
+        try pushDeliverResponseFrame(entry, entry.delivered, log_host, 0, .{
+            .out_of_date = .{ .state_id = 0x400 },
+        });
+        file.drainFrames(&replica.frame, entry);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        _ = try readSentCatchFrame(outward[1], &frame_buf);
+        const rq = &replica.frame.requester.?.logs[log_host];
+        try testing.expect(rq.snapshot.active);
+
+        // Put partial bytes in the dump buffer then time out.
+        var hdr_buf: [snapshot_transfer.HEADER_LEN]u8 = undefined;
+        const header = snapshotHeaderFor(log_host, replica.frame.index_idx, 0x400, 8);
+        const hdr_len = try snapshot_transfer.encodeHeader(&hdr_buf, header);
+        try pushDeliverSnapshotResponseFrame(entry, entry.delivered, log_host, 0, .{ .snapshot = .{
+            .data = hdr_buf[0..hdr_len],
+            .final = false,
+        } });
+        file.drainFrames(&replica.frame, entry);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        _ = try readSentCatchFrame(outward[1], &frame_buf);
+        try pushDeliverSnapshotResponseFrame(entry, entry.delivered, log_host, 1, .{ .snapshot = .{
+            .data = "part",
+            .final = false,
+        } });
+        file.drainFrames(&replica.frame, entry);
+        try testing.expectEqual(@as(usize, 4), rq.snapshot.dump.items.len);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        const part_commit = try readSentCatchFrame(outward[1], &frame_buf);
+        try testing.expectEqual(cluster_transport.OP_DELIVER_SNAPSHOT_COMMIT, part_commit.op);
+        try testing.expectEqual(@as(u32, 1), part_commit.seq_id);
+        const snap_deadline = rq.snapshot.deadline_ns;
+        file.catchUpTickAt(&replica.frame, snap_deadline + 1);
+        try testing.expect(!rq.snapshot.active);
+        try testing.expect(rq.snapshot.dump.items.len == 0);
+        try testing.expect(rq.snapshot.log_buffer == null);
+        try testing.expectEqual(file.CatchUpOutcome.timeout, rq.last_failure);
+        try testing.expect(rq.round_exhausted);
+        try testing.expect(rq.tried[0] & (1 << log_host) != 0);
+        try testing.expect(rq.next_attempt_ns > snap_deadline);
+        try testing.expectEqual(@as(u128, 0), replica.sets[log_host].state);
+
+        // After backoff the ordinary request is retried.
+        file.catchUpTickAt(&replica.frame, rq.next_attempt_ns);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        const retry = try readSentCatchFrame(outward[1], &frame_buf);
+        try testing.expectEqual(cluster_transport.OP_DELIVER_LOG, retry.op);
+        _ = timeout_ns;
+    }
+
+    // Link loss cancels an active snapshot transfer and keeps local state.
+    {
+        var replica: SnapshotReplicaFixture = undefined;
+        try replica.init(0);
+        defer replica.deinit();
+        const log_host: u8 = 1;
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const entry = try replica.attach(1, outward);
+        const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+        file.queueCatchUpLog(&replica.frame, log_host);
+        file.catchUpTickAt(&replica.frame, 1_000_000_000);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+        _ = try readSentCatchFrame(outward[1], &frame_buf);
+        try pushDeliverResponseFrame(entry, entry.delivered, log_host, 0, .{
+            .out_of_date = .{ .state_id = 0x410 },
+        });
+        file.drainFrames(&replica.frame, entry);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        _ = try readSentCatchFrame(outward[1], &frame_buf);
+        const rq = &replica.frame.requester.?.logs[log_host];
+        try testing.expect(rq.snapshot.active);
+        entry.state = .none;
+        file.catchUpTickAt(&replica.frame, zigring.monotonicNs());
+        try testing.expect(!rq.snapshot.active);
+        try testing.expectEqual(file.CatchUpOutcome.link_lost, rq.last_failure);
+        try testing.expectEqual(@as(u128, 0), replica.sets[log_host].state);
+    }
+
+    // Isolation of the source peer cancels the active snapshot transfer.
+    {
+        var replica: SnapshotReplicaFixture = undefined;
+        try replica.init(0);
+        defer replica.deinit();
+        const log_host: u8 = 1;
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const entry = try replica.attach(1, outward);
+        const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+        file.queueCatchUpLog(&replica.frame, log_host);
+        file.catchUpTickAt(&replica.frame, 1_000_000_000);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+        _ = try readSentCatchFrame(outward[1], &frame_buf);
+        try pushDeliverResponseFrame(entry, entry.delivered, log_host, 0, .{
+            .out_of_date = .{ .state_id = 0x420 },
+        });
+        file.drainFrames(&replica.frame, entry);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        _ = try readSentCatchFrame(outward[1], &frame_buf);
+        const rq = &replica.frame.requester.?.logs[log_host];
+        try testing.expect(rq.snapshot.active);
+
+        const got = try replica.logic.logs[0].registry.getOrPut(.{ .host = 1, .epoch = 0 });
+        got.value_ptr.* = .{ .host = 1, .epoch = 0, .slice = 0, .decided = true };
+        file.catchUpTickAt(&replica.frame, zigring.monotonicNs());
+        try testing.expect(!rq.snapshot.active);
+        try testing.expectEqual(file.CatchUpOutcome.isolation, rq.last_failure);
+        try testing.expect(rq.tried[0] & (@as(u64, 1) << log_host) != 0);
+        try testing.expectEqual(@as(u128, 0), replica.sets[log_host].state);
+    }
+
+    // No-snapshot delivery_failure rotates to the next peer and a single peer
+    // stays on bounded wheel backoff rather than sticking.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+        defer testing.allocator.free(dir);
+        var f: WideSurvivorFixture = undefined;
+        try f.init(dir, 0, 0, 1);
+        defer f.deinit();
+        const now = zigring.monotonicNs();
+        const e1 = try f.attachHealthy(1, now);
+        const e2 = try f.attachHealthy(2, now);
+        const log_host: u8 = 3;
+        const deadline = now + 5 * std.time.ns_per_s;
+        var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+
+        file.queueCatchUpLog(&f.frame, log_host);
+        file.catchUpTickAt(&f.frame, now);
+        try testing.expect(file.pumpSends(&f.frame, e1, deadline));
+        _ = try readSentCatchFrame(f.peer_fds[1], &frame_buf);
+        try pushDeliverResponseFrame(e1, 0, log_host, 0, .{ .out_of_date = .{ .state_id = 0x500 } });
+        file.drainFrames(&f.frame, e1);
+        const rq = &f.frame.requester.?.logs[log_host];
+        try testing.expect(rq.snapshot.active);
+        try testing.expectEqual(@as(u8, 1), rq.snapshot.peer);
+        try testing.expect(file.pumpSends(&f.frame, e1, deadline));
+        const snap_req = try readSentCatchFrame(f.peer_fds[1], &frame_buf);
+        try testing.expectEqual(cluster_transport.OP_DELIVER_SNAPSHOT, snap_req.op);
+
+        // no_snapshot from peer 1 rotates to peer 2 with an ordinary log
+        // request from the unchanged frontier.
+        try pushDeliverSnapshotResponseFrame(e1, e1.delivered, log_host, 0, .{
+            .delivery_failure = .{ .diag = "no_snapshot" },
+        });
+        file.drainFrames(&f.frame, e1);
+        try testing.expectEqual(file.CatchUpOutcome.delivery_failure, rq.last_failure);
+        try testing.expectEqualStrings("no_snapshot", rq.diag());
+        try testing.expect(rq.tried[0] & (1 << 1) != 0);
+        try testing.expect(!rq.snapshot.active);
+        try testing.expect(rq.session.active);
+        try testing.expectEqual(@as(u8, 2), rq.session.peer);
+        try testing.expect(file.pumpSends(&f.frame, e2, deadline));
+        const log_req2 = try readSentCatchFrame(f.peer_fds[2], &frame_buf);
+        try testing.expectEqual(cluster_transport.OP_DELIVER_LOG, log_req2.op);
+
+        // Peer 2 answers out_of_date ahead, so it receives the snapshot
+        // request and then fails with no_snapshot as well.
+        try pushDeliverResponseFrame(e2, e2.delivered, log_host, 0, .{
+            .out_of_date = .{ .state_id = 0x500 },
+        });
+        file.drainFrames(&f.frame, e2);
+        try testing.expect(rq.snapshot.active);
+        try testing.expectEqual(@as(u8, 2), rq.snapshot.peer);
+        try testing.expect(file.pumpSends(&f.frame, e2, deadline));
+        const snap_req2 = try readSentCatchFrame(f.peer_fds[2], &frame_buf);
+        try testing.expectEqual(cluster_transport.OP_DELIVER_SNAPSHOT, snap_req2.op);
+        try pushDeliverSnapshotResponseFrame(e2, e2.delivered, log_host, 0, .{
+            .delivery_failure = .{ .diag = "no_snapshot" },
+        });
+        file.drainFrames(&f.frame, e2);
+        try testing.expect(!rq.snapshot.active);
+        try testing.expect(rq.round_exhausted);
+        try testing.expect(rq.backoff_ns >= cluster_transport.RETRY_MIN);
+        try testing.expect(rq.next_attempt_ns > 0);
+        const retry_at = rq.next_attempt_ns;
+        file.catchUpTickAt(&f.frame, retry_at);
+        try testing.expect(file.pumpSends(&f.frame, e1, deadline));
+        const retry = try readSentCatchFrame(f.peer_fds[1], &frame_buf);
+        try testing.expectEqual(cluster_transport.OP_DELIVER_LOG, retry.op);
+    }
+}
+
+test "phase 6 snapshot requester one active transfer ignores non-source and wrong-host responses" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+    var f: WideSurvivorFixture = undefined;
+    try f.init(dir, 0, 0, 1);
+    defer f.deinit();
+    const now = zigring.monotonicNs();
+    const e1 = try f.attachHealthy(1, now);
+    const e2 = try f.attachHealthy(2, now);
+    const log_host: u8 = 3;
+    const deadline = now + 5 * std.time.ns_per_s;
+    var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+
+    file.queueCatchUpLog(&f.frame, log_host);
+    file.catchUpTickAt(&f.frame, now);
+    try testing.expect(file.pumpSends(&f.frame, e1, deadline));
+    _ = try readSentCatchFrame(f.peer_fds[1], &frame_buf);
+    try pushDeliverResponseFrame(e1, 0, log_host, 0, .{ .out_of_date = .{ .state_id = 0x600 } });
+    file.drainFrames(&f.frame, e1);
+    const rq = &f.frame.requester.?.logs[log_host];
+    try testing.expect(rq.snapshot.active);
+    try testing.expect(file.pumpSends(&f.frame, e1, deadline));
+    _ = try readSentCatchFrame(f.peer_fds[1], &frame_buf);
+
+    // A snapshot response from a non-source peer is ignored before any
+    // validation or buffering; exactly one transfer remains active.
+    var hdr_buf: [snapshot_transfer.HEADER_LEN]u8 = undefined;
+    const header = snapshotHeaderFor(log_host, f.frame.index_idx, 0x600, 0);
+    const hdr_len = try snapshot_transfer.encodeHeader(&hdr_buf, header);
+    try pushDeliverSnapshotResponseFrame(e2, e2.delivered, log_host, 0, .{ .snapshot = .{
+        .data = hdr_buf[0..hdr_len],
+        .final = false,
+    } });
+    file.drainFrames(&f.frame, e2);
+    try testing.expect(rq.snapshot.active);
+    try testing.expectEqual(@as(u8, 1), rq.snapshot.peer);
+    try testing.expectEqual(@as(u32, 0), rq.snapshot.seq_id);
+    try testing.expect(rq.snapshot.awaiting_response);
+    try testing.expect(rq.snapshot.header == null);
+    try testing.expect(rq.snapshot.dump.items.len == 0);
+
+    // A response naming a different log host is also unsolicited and ignored.
+    try pushDeliverSnapshotResponseFrame(e1, e1.delivered, 2, 0, .{ .snapshot = .{
+        .data = hdr_buf[0..hdr_len],
+        .final = false,
+    } });
+    file.drainFrames(&f.frame, e1);
+    try testing.expect(rq.snapshot.active);
+    try testing.expectEqual(@as(u32, 0), rq.snapshot.seq_id);
+    try testing.expect(rq.snapshot.header == null);
+}
+
+test "phase 6 snapshot adoption failure stale own_state_busy and cancellation" {
+    const testing = std.testing;
+
+    // Adoption failure before commit discards the transfer, releases the job
+    // and rotates with backoff.
+    {
+        var replica: SnapshotReplicaFixture = undefined;
+        try replica.init(0);
+        defer replica.deinit();
+        const log_host: u8 = 1;
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const entry = try replica.attach(1, outward);
+        const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+        try replica.ctrl.ensureIndexDir(0);
+        _ = try openPairWriter(&replica.ctrl, log_host, 0, 0x42);
+        const state_y: u128 = 0x600;
+        const dump = try buildSnapshotDumpWith(&replica.ctrl, .{ .state_id = state_y });
+        defer testing.allocator.free(dump);
+        const header = snapshotHeaderFor(log_host, replica.frame.index_idx, state_y, dump.len);
+
+        file.queueCatchUpLog(&replica.frame, log_host);
+        file.catchUpTickAt(&replica.frame, 1_000_000_000);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+        _ = try readSentCatchFrame(outward[1], &frame_buf);
+        try pushDeliverResponseFrame(entry, entry.delivered, log_host, 0, .{
+            .out_of_date = .{ .state_id = state_y },
+        });
+        file.drainFrames(&replica.frame, entry);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        _ = try readSentCatchFrame(outward[1], &frame_buf);
+        const rq = &replica.frame.requester.?.logs[log_host];
+
+        try sendSnapshotHeaderResponse(&replica, entry, outward[1], log_host, header);
+        try sendSnapshotDumpResponses(&replica, entry, outward[1], log_host, dump);
+
+        replica.ctrl.test_fail_adoption_step = .snapshot_write;
+        const task = try popSnapshotAdoptTask(&replica);
+        try runSnapshotAdoptionElephant(&replica, task);
+        replica.ctrl.test_fail_adoption_step = .none;
+        const job = replica.ctrl.snapshotAdoptionFor(log_host, replica.frame.index_idx).?;
+        try testing.expectEqual(resources.SnapshotAdoptionPhase.failed, job.phase);
+        file.catchUpTickAt(&replica.frame, zigring.monotonicNs());
+        try testing.expect(!rq.snapshot.active);
+        try testing.expect(replica.ctrl.snapshotAdoptionFor(log_host, replica.frame.index_idx) == null);
+        try testing.expectEqual(file.CatchUpOutcome.delivery_failure, rq.last_failure);
+        try testing.expectEqual(@as(u128, 0), replica.sets[log_host].state);
+        try testing.expect(rq.round_exhausted);
+    }
+
+    // Install rejection (stale Y during adoption) releases the job and keeps
+    // state unchanged while rotating.
+    {
+        var replica: SnapshotReplicaFixture = undefined;
+        try replica.init(0);
+        defer replica.deinit();
+        const log_host: u8 = 1;
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const entry = try replica.attach(1, outward);
+        const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+        try replica.ctrl.ensureIndexDir(0);
+        _ = try openPairWriter(&replica.ctrl, log_host, 0, 0x43);
+        const state_y: u128 = 0x700;
+        const dump = try buildSnapshotDumpWith(&replica.ctrl, .{ .state_id = state_y });
+        defer testing.allocator.free(dump);
+        const header = snapshotHeaderFor(log_host, replica.frame.index_idx, state_y, dump.len);
+
+        file.queueCatchUpLog(&replica.frame, log_host);
+        file.catchUpTickAt(&replica.frame, 1_000_000_000);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+        _ = try readSentCatchFrame(outward[1], &frame_buf);
+        try pushDeliverResponseFrame(entry, entry.delivered, log_host, 0, .{
+            .out_of_date = .{ .state_id = state_y },
+        });
+        file.drainFrames(&replica.frame, entry);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        _ = try readSentCatchFrame(outward[1], &frame_buf);
+        const rq = &replica.frame.requester.?.logs[log_host];
+
+        try sendSnapshotHeaderResponse(&replica, entry, outward[1], log_host, header);
+        try sendSnapshotDumpResponses(&replica, entry, outward[1], log_host, dump);
+        const task = try popSnapshotAdoptTask(&replica);
+        try runSnapshotAdoptionElephant(&replica, task);
+        replica.frame.snap.pumpAdoptions(replica.frame.host());
+        try testing.expectEqual(resources.SnapshotAdoptionPhase.switched, replica.ctrl.snapshotAdoptionFor(log_host, replica.frame.index_idx).?.phase);
+
+        // The local frontier advanced while adoption was outstanding.
+        replica.sets[log_host].applied[log_host] = state_y;
+        file.catchUpTickAt(&replica.frame, zigring.monotonicNs());
+        try testing.expect(!rq.snapshot.active);
+        try testing.expect(replica.ctrl.snapshotAdoptionFor(log_host, replica.frame.index_idx) == null);
+        try testing.expectEqualStrings("stale", rq.diag());
+        try testing.expectEqual(file.CatchUpOutcome.delivery_failure, rq.last_failure);
+        try testing.expect(rq.wanted);
+        try testing.expectEqual(state_y, replica.sets[log_host].applied[log_host]);
+    }
+
+    // own_state_busy on own host sets the diagnostic, keeps backoff, releases
+    // the job and restores ordinary catch-up.
+    {
+        var replica: SnapshotReplicaFixture = undefined;
+        try replica.init(1);
+        defer replica.deinit();
+        const own: u8 = 1;
+        const peer: u8 = 0;
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const entry = try replica.attach(peer, outward);
+        const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+        try replica.ctrl.ensureIndexDir(0);
+        _ = try openPairWriter(&replica.ctrl, own, 0, 0x44);
+        const state_y: u128 = 0x800;
+        const dump = try buildSnapshotDumpWith(&replica.ctrl, .{ .state_id = state_y });
+        defer testing.allocator.free(dump);
+        const header = snapshotHeaderFor(own, replica.frame.index_idx, state_y, dump.len);
+
+        file.queueCatchUpLog(&replica.frame, own);
+        file.catchUpTickAt(&replica.frame, 1_000_000_000);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+        _ = try readSentCatchFrame(outward[1], &frame_buf);
+        try pushDeliverResponseFrame(entry, entry.delivered, own, 0, .{
+            .out_of_date = .{ .state_id = state_y },
+        });
+        file.drainFrames(&replica.frame, entry);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        _ = try readSentCatchFrame(outward[1], &frame_buf);
+        const rq = &replica.frame.requester.?.logs[own];
+
+        try sendSnapshotHeaderResponse(&replica, entry, outward[1], own, header);
+        try sendSnapshotDumpResponses(&replica, entry, outward[1], own, dump);
+        const task = try popSnapshotAdoptTask(&replica);
+        try runSnapshotAdoptionElephant(&replica, task);
+        replica.frame.snap.pumpAdoptions(replica.frame.host());
+        try testing.expectEqual(resources.SnapshotAdoptionPhase.switched, replica.ctrl.snapshotAdoptionFor(own, replica.frame.index_idx).?.phase);
+
+        const handle = try replica.frame.ring.wheel.?.add_value(0x77);
+        file.catchUpTickAt(&replica.frame, zigring.monotonicNs());
+        try testing.expect(!rq.snapshot.active);
+        try testing.expect(replica.ctrl.snapshotAdoptionFor(own, replica.frame.index_idx) == null);
+        try testing.expectEqualStrings("own_state_busy", rq.diag());
+        try testing.expect(rq.tried[0] & (1 << peer) != 0);
+        try testing.expect(rq.next_attempt_ns > 0);
+        try testing.expectEqual(@as(u128, 0), replica.sets[own].state);
+        replica.frame.ring.wheel.?.delete_by_index(handle);
+
+        file.catchUpTickAt(&replica.frame, rq.next_attempt_ns);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        const resumed = try readSentCatchFrame(outward[1], &frame_buf);
+        try testing.expectEqual(cluster_transport.OP_DELIVER_LOG, resumed.op);
+        try testing.expectEqual(own, resumed.host_id);
+    }
+
+    // Link loss during adoption cancels the transfer without installing or
+    // corrupting the committed durable files.
+    {
+        var replica: SnapshotReplicaFixture = undefined;
+        try replica.init(0);
+        defer replica.deinit();
+        const log_host: u8 = 1;
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const entry = try replica.attach(1, outward);
+        const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+        try replica.ctrl.ensureIndexDir(0);
+        _ = try openPairWriter(&replica.ctrl, log_host, 0, 0x45);
+        const state_y: u128 = 0x900;
+        const dump = try buildSnapshotDumpWith(&replica.ctrl, .{ .state_id = state_y });
+        defer testing.allocator.free(dump);
+        const header = snapshotHeaderFor(log_host, replica.frame.index_idx, state_y, dump.len);
+
+        file.queueCatchUpLog(&replica.frame, log_host);
+        file.catchUpTickAt(&replica.frame, 1_000_000_000);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+        _ = try readSentCatchFrame(outward[1], &frame_buf);
+        try pushDeliverResponseFrame(entry, entry.delivered, log_host, 0, .{
+            .out_of_date = .{ .state_id = state_y },
+        });
+        file.drainFrames(&replica.frame, entry);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        _ = try readSentCatchFrame(outward[1], &frame_buf);
+        const rq = &replica.frame.requester.?.logs[log_host];
+
+        try sendSnapshotHeaderResponse(&replica, entry, outward[1], log_host, header);
+        try sendSnapshotDumpResponses(&replica, entry, outward[1], log_host, dump);
+        const task = try popSnapshotAdoptTask(&replica);
+        try testing.expectEqual(resources.SnapshotAdoptionPhase.elephant, replica.ctrl.snapshotAdoptionFor(log_host, replica.frame.index_idx).?.phase);
+
+        entry.state = .none;
+        file.catchUpTickAt(&replica.frame, zigring.monotonicNs());
+        try testing.expect(!rq.snapshot.active);
+        try testing.expect(rq.snapshot.dump.items.len == 0);
+        try testing.expectEqual(file.CatchUpOutcome.link_lost, rq.last_failure);
+        try testing.expectEqual(@as(u128, 0), replica.sets[log_host].state);
+
+        // The elephant result is authoritative for disk/recovery; the
+        // cancelled transfer neither installs nor corrupts the committed files.
+        try runSnapshotAdoptionElephant(&replica, task);
+        replica.frame.snap.pumpAdoptions(replica.frame.host());
+        const job = replica.ctrl.snapshotAdoptionFor(log_host, replica.frame.index_idx).?;
+        try testing.expectEqual(resources.SnapshotAdoptionPhase.switched, job.phase);
+        try testing.expectEqual(@as(u128, 0), replica.sets[log_host].state);
+        const entries = (try replica.ctrl.loadRegistry(0)).?;
+        defer replica.ctrl.freeRegistry(entries);
+        try testing.expectEqual(state_y, resources.Controller.lastLineFor(entries, log_host).?.state);
+        replica.ctrl.snapshotAdoptionSlot(log_host, replica.frame.index_idx).* = null;
+        replica.ctrl.releaseSnapshotAdoptionJob(job);
+    }
+
+    // Epoch reset during adoption cancels the transfer as well.
+    {
+        var replica: SnapshotReplicaFixture = undefined;
+        try replica.init(0);
+        defer replica.deinit();
+        const log_host: u8 = 1;
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const entry = try replica.attach(1, outward);
+        const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+        try replica.ctrl.ensureIndexDir(0);
+        _ = try openPairWriter(&replica.ctrl, log_host, 0, 0x46);
+        const state_y: u128 = 0xa00;
+        const dump = try buildSnapshotDumpWith(&replica.ctrl, .{ .state_id = state_y });
+        defer testing.allocator.free(dump);
+        const header = snapshotHeaderFor(log_host, replica.frame.index_idx, state_y, dump.len);
+
+        file.queueCatchUpLog(&replica.frame, log_host);
+        file.catchUpTickAt(&replica.frame, 1_000_000_000);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+        _ = try readSentCatchFrame(outward[1], &frame_buf);
+        try pushDeliverResponseFrame(entry, entry.delivered, log_host, 0, .{
+            .out_of_date = .{ .state_id = state_y },
+        });
+        file.drainFrames(&replica.frame, entry);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        _ = try readSentCatchFrame(outward[1], &frame_buf);
+        const rq = &replica.frame.requester.?.logs[log_host];
+
+        try sendSnapshotHeaderResponse(&replica, entry, outward[1], log_host, header);
+        try sendSnapshotDumpResponses(&replica, entry, outward[1], log_host, dump);
+        const task = try popSnapshotAdoptTask(&replica);
+        replica.logic.pending_epoch_reset = log_host;
+        replica.logic.flushPendingEpochReset(log_host);
+        file.catchUpTickAt(&replica.frame, zigring.monotonicNs());
+        try testing.expect(!rq.snapshot.active);
+        try testing.expect(rq.snapshot.log_buffer == null);
+        try testing.expectEqual(@as(u128, 0), replica.sets[log_host].state);
+        const job = replica.ctrl.snapshotAdoptionFor(log_host, replica.frame.index_idx).?;
+        replica.ctrl.snapshotAdoptionSlot(log_host, replica.frame.index_idx).* = null;
+        replica.ctrl.releaseSnapshotAdoptionJob(job);
+        _ = task;
+    }
+}
+
+/// Relays one frame currently readable on `from_fd` into the receiver's
+/// reorder buffer, preserving arrival order across real socket writes.
+fn relaySocketFrameToPeer(
+    from_fd: posix.fd_t,
+    to_entry: *cluster_transport.LinkEntry,
+    abs: *u64,
+) !bool {
+    var fds = [_]posix.pollfd{.{
+        .fd = from_fd,
+        .events = posix.POLL.IN,
+        .revents = 0,
+    }};
+    const ready = try posix.poll(&fds, 0);
+    if (ready == 0) return false;
+    if ((fds[0].revents & posix.POLL.IN) == 0) return false;
+    var buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const len = try file.readFrame(from_fd, &buf);
+    try to_entry.reorder.push(abs.*, buf[0..len]);
+    abs.* += 1;
+    return true;
+}
+
+test "phase 8 two-index socket end-to-end snapshot transfer and log catch-up" {
+    const testing = std.testing;
+
+    const socks = try socketPair();
+    var requester: SnapshotReplicaFixture = undefined;
+    try requester.init(0);
+    defer {
+        file.teardownLinks(&requester.frame);
+        requester.deinit();
+    }
+    var responder: SnapshotReplicaFixture = undefined;
+    try responder.init(1);
+    defer {
+        file.teardownLinks(&responder.frame);
+        responder.deinit();
+    }
+    requester.logic.lifecycle = consensus_driver.LifecycleEmitter.init(requester.logger, 1, 0);
+
+    const log_host: u8 = 1;
+    const req_entry = try requester.attach(1, .{ socks[0], socks[1] });
+    const resp_entry = try responder.attach(0, .{ socks[1], socks[0] });
+    try requester.ctrl.ensureIndexDir(0);
+    _ = try openPairWriter(&requester.ctrl, log_host, 0, 0x40);
+
+    const state_y: u128 = 0x2101;
+    var payload: [5000]u8 = undefined;
+    for (&payload, 0..) |*byte, idx| byte.* = @truncate((idx * 13 + 5) % 251);
+    const dump = try buildSnapshotDumpWith(&responder.ctrl, .{
+        .state_id = state_y,
+        .create_session = .{ .id = 0x2100, .payload = &payload },
+    });
+    defer testing.allocator.free(dump);
+    try testing.expect(dump.len > snapshot_transfer.DUMP_CHUNK_MAX);
+    const records = [_]snapshot_transfer.TestWalRecord{
+        .{ .slice = state_y + 1, .position = 1, .status = .committed, .op = .nop },
+    };
+    var paths = try installSnapshotSourceFor(
+        &responder.ctrl,
+        &responder.frame,
+        log_host,
+        state_y,
+        state_y,
+        dump,
+        &records,
+    );
+    defer paths.deinit(testing.allocator);
+
+    var nop_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const nop_body = try encodePhase5CatchUpBody(.nop, &nop_buf);
+    var stream_buf: [cluster_transport.LOG_STREAM_BODY_MAX + 64]u8 = undefined;
+    const log_record_len = try cluster_transport.encodeLogStreamRecord(&stream_buf, .{
+        .slice = state_y + 1,
+        .status = .committed,
+        .body = nop_body,
+    });
+
+    var capture = try StartupLogCapture.begin();
+    defer capture.cancel();
+
+    file.queueCatchUpLog(&requester.frame, log_host);
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    var a_to_b: u64 = 0;
+    var b_to_a: u64 = 0;
+    var gap_forced = false;
+    var adoption_done = false;
+    var settle_rounds: usize = 0;
+    var iterations: usize = 0;
+    const rq = &requester.frame.requester.?.logs[log_host];
+    while (iterations < 50000) : (iterations += 1) {
+        if (zigring.monotonicNs() >= deadline) return error.TwoIndexSocketTimeout;
+        file.catchUpTickAt(&requester.frame, zigring.monotonicNs());
+        if (!file.pumpSends(&requester.frame, req_entry, deadline)) return error.RequesterSendTimeout;
+        if (!file.pumpSends(&responder.frame, resp_entry, deadline)) return error.ResponderSendTimeout;
+
+        const req_fd = res_handle.borrow(&req_entry.fd);
+        const resp_fd = res_handle.borrow(&resp_entry.fd);
+        // A writes on req_fd (readable on resp_fd) and B writes on resp_fd
+        // (readable on req_fd); relay each real wire frame to its receiver.
+        while (try relaySocketFrameToPeer(resp_fd, resp_entry, &a_to_b)) {}
+        while (try relaySocketFrameToPeer(req_fd, req_entry, &b_to_a)) {}
+
+        file.drainFrames(&requester.frame, req_entry);
+        file.drainFrames(&responder.frame, resp_entry);
+
+        // Mark one known log tail above Y so the install sees a remaining gap
+        // and resumes ordinary OP_DELIVER_LOG over the same socket.
+        if (rq.snapshot.active and !rq.snapshot.adoption_started and !gap_forced) {
+            rq.to_state_id = state_y + 1;
+            gap_forced = true;
+        }
+        if (rq.snapshot.adoption_started and !adoption_done) {
+            if (!file.pumpSends(&requester.frame, req_entry, deadline)) return error.RequesterSendTimeout;
+            const task = try popSnapshotAdoptTask(&requester);
+            try runSnapshotAdoptionElephant(&requester, task);
+            requester.frame.snap.pumpAdoptions(requester.frame.host());
+            adoption_done = true;
+        }
+        if (rq.completed and !rq.session.active and !rq.snapshot.active) {
+            settle_rounds += 1;
+            if (settle_rounds >= 2) break;
+        }
+        std.atomic.spinLoopHint();
+    }
+    try testing.expect(iterations < 50000);
+    const resp_session = file.responderSnapshotSessionFor(&responder.frame, resp_entry, log_host) orelse return error.MissingSnapshotSession;
+    try testing.expect(!resp_session.active);
+    try testing.expect(!resp_session.snapshot_fd.isHeld());
+
+    // Installed snapshot state and the resumed log record both reached the
+    // target, with the real wire delivering header/chunks/commits/empty log.
+    try testing.expectEqual(state_y, requester.sets[log_host].state);
+    try testing.expect(requester.sets[log_host].sessions.get(0x2100) != null);
+    try testing.expectEqual(state_y + 1, requester.sets[log_host].applied[log_host]);
+    try testing.expectEqual(@as(u64, state_y + 2), requester.logic.logs[log_host].status.tail);
+    try testing.expectEqual(@as(u64, state_y + 1), requester.logic.logs[log_host].applied_head);
+    try testing.expect(rq.completed);
+    try testing.expect(!rq.wanted);
+    try testing.expectEqual(@as(u64, 1), rq.records);
+    try testing.expectEqual(@as(u64, @intCast(dump.len + log_record_len)), rq.bytes);
+
+    const text = try capture.finish();
+    defer testing.allocator.free(text);
+    const log_records = try parseStartupLogRecords(text);
+    defer freeStartupLogRecords(log_records);
+    try testing.expectEqual(@as(usize, 1), countCatchUpEvents(log_records, "catch_up_started"));
+    try testing.expectEqual(@as(usize, 0), countCatchUpEvents(log_records, "catch_up_failed"));
+    try testing.expectEqual(@as(usize, 1), countCatchUpEvents(log_records, "catch_up_completed"));
+    // Only the existing catch-up event vocabulary appears; no phase field or
+    // new event type is introduced by the snapshot phase.
+    var progress_with_snapshot_bytes: usize = 0;
+    for (log_records) |*record| {
+        const event = record.eventName() orelse continue;
+        if (!std.mem.startsWith(u8, event, "catch_up_")) continue;
+        try testing.expect(
+            std.mem.eql(u8, event, "catch_up_started") or
+                std.mem.eql(u8, event, "catch_up_progress") or
+                std.mem.eql(u8, event, "catch_up_completed") or
+                std.mem.eql(u8, event, "catch_up_failed"),
+        );
+        try testing.expect(record.field("phase") == null);
+        if (std.mem.eql(u8, event, "catch_up_progress") and
+            record.number("bytes") == @as(u64, @intCast(dump.len)))
+        {
+            progress_with_snapshot_bytes += 1;
+        }
+    }
+    try testing.expect(progress_with_snapshot_bytes >= 1);
+    const completed = findCatchUpEvent(log_records, "catch_up_completed", 0) orelse return error.MissingEvent;
+    try testing.expectEqualStrings("caught_up", completed.text("outcome") orelse return error.MissingField);
+    try testing.expectEqual(@as(u64, 1), completed.number("records") orelse return error.MissingField);
+    try testing.expectEqual(
+        @as(u64, @intCast(dump.len + log_record_len)),
+        completed.number("bytes") orelse return error.MissingField,
+    );
+    try testing.expectEqualStrings("0", completed.text("from_state_id") orelse return error.MissingField);
+    var to_buf: [39]u8 = undefined;
+    try testing.expectEqualStrings(
+        std.fmt.bufPrint(&to_buf, "{d}", .{state_y + 1}) catch unreachable,
+        completed.text("to_state_id") orelse return error.MissingField,
+    );
+    try expectRecordExactKeys(completed, &.{
+        "event",
+        "ring_idx",
+        "index_idx",
+        "log_host_id",
+        "outcome",
+        "records",
+        "bytes",
+        "from_state_id",
+        "to_state_id",
+    });
+}
+
+// ============================================================================
+// Phase 7: lifecycle, anti-stall, and cleanup hardening
+// ============================================================================
+
+const Phase7Sides = struct {
+    session: *file.SnapshotResponderSession,
+    pinned_fd: posix.fd_t,
+    paths: SnapshotPaths,
+
+    fn deinit(self: *Phase7Sides) void {
+        self.paths.deinit(std.testing.allocator);
+    }
+};
+
+/// Primes both halves of a snapshot exchange on one link: a live responder
+/// session holding a pinned dump fd/header exchange, and an active requester
+/// transfer that has accepted a header and a partial dump chunk (so its dump
+/// and log-phase buffers are allocated and non-empty).
+fn primePhase7Sides(
+    replica: *file.ReplicaFixture,
+    entry: *cluster_transport.LinkEntry,
+    peer_fd: posix.fd_t,
+    log_host: u8,
+) !Phase7Sides {
+    const testing = std.testing;
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    const source_state: u128 = 0x901;
+    const dump = try buildSnapshotDump(replica, "phase7 lifecycle source");
+    defer testing.allocator.free(dump);
+    var paths = try installSnapshotSource(replica, log_host, source_state, source_state, dump, &.{});
+    errdefer paths.deinit(testing.allocator);
+
+    try sendAndDrainSnapshotRequest(replica, entry, log_host);
+    const session = file.responderSnapshotSessionFor(&replica.frame, entry, log_host) orelse
+        return error.MissingSnapshotSession;
+    const pinned_fd = res_handle.borrow(&session.snapshot_fd);
+    var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const header_reply = try readPumpedSnapshotReply(replica, entry, peer_fd, &frame_buf);
+    try testing.expectEqual(SnapshotReplyKind.snapshot, header_reply.kind);
+    try testing.expectEqual(@as(u32, 0), header_reply.seq_id);
+
+    file.queueCatchUpLog(&replica.frame, log_host);
+    file.catchUpTickAt(&replica.frame, 1_000_000_000);
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+    var catch_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const log_req = try readSentCatchFrame(peer_fd, &catch_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_LOG, log_req.op);
+
+    const remote_state: u128 = 0x999;
+    try pushDeliverResponseFrame(entry, entry.delivered, log_host, 0, .{
+        .out_of_date = .{ .state_id = remote_state },
+    });
+    file.drainFrames(&replica.frame, entry);
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+    const snapshot_req = try readSentCatchFrame(peer_fd, &catch_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_SNAPSHOT, snapshot_req.op);
+    const rq = &replica.frame.requester.?.logs[log_host];
+    try testing.expect(rq.snapshot.active);
+
+    var hdr_buf: [snapshot_transfer.HEADER_LEN]u8 = undefined;
+    const response_header = snapshotHeaderFor(log_host, replica.frame.index_idx, remote_state, 8);
+    const hdr_len = try snapshot_transfer.encodeHeader(&hdr_buf, response_header);
+    try pushDeliverSnapshotResponseFrame(entry, entry.delivered, log_host, 0, .{ .snapshot = .{
+        .data = hdr_buf[0..hdr_len],
+        .final = false,
+    } });
+    file.drainFrames(&replica.frame, entry);
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+    const header_commit = try readSentCatchFrame(peer_fd, &catch_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_SNAPSHOT_COMMIT, header_commit.op);
+    try pushDeliverSnapshotResponseFrame(entry, entry.delivered, log_host, 1, .{ .snapshot = .{
+        .data = "part",
+        .final = false,
+    } });
+    file.drainFrames(&replica.frame, entry);
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+    const part_commit = try readSentCatchFrame(peer_fd, &catch_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_SNAPSHOT_COMMIT, part_commit.op);
+    try testing.expectEqual(@as(usize, 4), rq.snapshot.dump.items.len);
+    try testing.expect(rq.snapshot.log_buffer != null);
+
+    return .{ .session = session, .pinned_fd = pinned_fd, .paths = paths };
+}
+
+fn expectPhase7RequesterCleaned(replica: *file.ReplicaFixture, log_host: u8) !void {
+    const testing = std.testing;
+    const rq = &replica.frame.requester.?.logs[log_host];
+    try testing.expect(!rq.snapshot.active);
+    try testing.expect(rq.snapshot.dump.items.len == 0);
+    try testing.expect(rq.snapshot.log_buffer == null);
+}
+
+/// The responder snapshot table may be freed outright (link reset) or merely
+/// emptied in place (shutdown), so this checks the descriptor closure only and
+/// leaves session-pointer checks to the caller that knows which path ran.
+fn expectPhase7SidesCleaned(replica: *file.ReplicaFixture, sides: *Phase7Sides, log_host: u8) !void {
+    try expectPhase7RequesterCleaned(replica, log_host);
+    try std.testing.expect(file.fdClosed(sides.pinned_fd));
+}
+
+fn stepPhase7ShutdownDemand(replica: *file.ReplicaFixture, result: u32) !void {
+    const ctrl = &replica.ctrl;
+    try ctrl.init_ring.ring.pushMsgRingFd(
+        ctrl.rings[1].ring.fd,
+        messages.ShutdownDemandIdx,
+        result,
+        .{},
+    );
+    const cqe = file.cqeBefore(&ctrl.rings[1].ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
+        return error.ShutdownDemandCqeTimeout;
+    try std.testing.expectEqual(messages.ShutdownDemandIdx, cqe.taskIdx());
+    file.stepCQE(&replica.frame, cqe);
+}
+
+test "phase 7 snapshot link death replacement silence and isolation clean both sides mid-stream" {
+    const testing = std.testing;
+    const log_host: u8 = 1;
+
+    // Link death while both sides are mid-stream.
+    {
+        var replica: file.ReplicaFixture = undefined;
+        try replica.init(0);
+        defer replica.deinit();
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const entry = try replica.attach(log_host, outward);
+        var sides = try primePhase7Sides(&replica, entry, outward[1], log_host);
+        defer sides.deinit();
+
+        file.killLinkAt(&replica.frame, entry, "phase7 link death", zigring.monotonicNs());
+        try expectPhase7SidesCleaned(&replica, &sides, log_host);
+        try testing.expect(entry.runtime_state == null);
+        try testing.expectEqual(cluster_transport.LinkState.none, entry.state);
+    }
+
+    // Connection replacement via a parked candidate promoted on probe timeout.
+    {
+        var replica: file.ReplicaFixture = undefined;
+        try replica.init(0);
+        defer replica.deinit();
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const entry = try replica.attach(log_host, outward);
+        var sides = try primePhase7Sides(&replica, entry, outward[1], log_host);
+        defer sides.deinit();
+
+        const cand = try socketPair();
+        defer _ = std.os.linux.close(cand[1]);
+        const old_epoch = entry.epoch;
+        file.onPeerLink(&replica.frame, .{
+            .fd = cand[0],
+            .host_idx = log_host,
+            .index_idx = 0,
+            .version = cluster_transport.VERSION,
+            .ring_ops_exponent = replica.cfg.ring_ops_exponent,
+            .source_ok = true,
+        });
+        try testing.expectEqual(cluster_transport.LinkState.parked, entry.candidate_state);
+        const predicate_task = entry.predicate_task orelse return error.MissingPredicateTimer;
+        replica.ctrl.rings[1].slots.del(predicate_task);
+        file.onPredicateTimeout(&replica.frame, entry, .{
+            .task_idx = predicate_task,
+            .link = .{ .host_idx = log_host, .epoch = old_epoch },
+        });
+
+        try expectPhase7SidesCleaned(&replica, &sides, log_host);
+        try testing.expect(entry.runtime_state == null);
+        try testing.expectEqual(cluster_transport.LinkState.greeting, entry.state);
+        try testing.expectEqual(cand[0], res_handle.borrow(&entry.fd));
+        try testing.expectEqual(old_epoch +% 1, entry.epoch);
+
+        // Let the greeting send complete so the fixture leaves no queued arm.
+        const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+        while (entry.state != .up) {
+            const cqe = file.cqeBefore(&replica.ctrl.rings[1].ring, deadline) orelse return error.CqeTimeout;
+            file.stepCQE(&replica.frame, cqe);
+        }
+    }
+
+    // Silence sweep cancels both sides once the isolation window elapses.
+    {
+        var replica: file.ReplicaFixture = undefined;
+        try replica.init(0);
+        defer replica.deinit();
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const entry = try replica.attach(log_host, outward);
+        var sides = try primePhase7Sides(&replica, entry, outward[1], log_host);
+        defer sides.deinit();
+
+        const window_ns: u64 = @intCast(replica.cfg.isolation_window_ms.value());
+        const seen = entry.last_seen_ns orelse return error.MissingLiveness;
+        file.sweepLinkSilence(&replica.frame, seen + window_ns);
+        try testing.expect(entry.silent);
+        try expectPhase7SidesCleaned(&replica, &sides, log_host);
+        try testing.expect(entry.runtime_state == null);
+    }
+
+    // Isolation registry entry cancels both sides on the next catch-up pass.
+    {
+        var replica: file.ReplicaFixture = undefined;
+        try replica.init(0);
+        defer replica.deinit();
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const entry = try replica.attach(log_host, outward);
+        var sides = try primePhase7Sides(&replica, entry, outward[1], log_host);
+        defer sides.deinit();
+
+        const got = try replica.logic.logs[0].registry.getOrPut(.{ .host = log_host, .epoch = 0 });
+        got.value_ptr.* = .{ .host = log_host, .epoch = 0, .slice = 0, .decided = true };
+        file.catchUpTickAt(&replica.frame, zigring.monotonicNs());
+        try expectPhase7SidesCleaned(&replica, &sides, log_host);
+        try testing.expect(entry.runtime_state == null);
+        try testing.expect(!replica.frame.requester.?.logs[log_host].snapshot.active);
+    }
+}
+
+test "phase 7 snapshot soft and hard shutdown cancel active responder and requester sessions" {
+    const testing = std.testing;
+    const log_host: u8 = 1;
+
+    // Soft demand cancels both snapshot sides immediately and frees buffers/fds.
+    {
+        var replica: file.ReplicaFixture = undefined;
+        try replica.init(0);
+        defer replica.deinit();
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const entry = try replica.attach(log_host, outward);
+        var sides = try primePhase7Sides(&replica, entry, outward[1], log_host);
+        defer sides.deinit();
+
+        try stepPhase7ShutdownDemand(&replica, messages.SoftShutdownMsgResult);
+        try testing.expect(replica.frame.soft_draining);
+        try testing.expect(replica.frame.snapshot_transfers_closed);
+        try expectPhase7SidesCleaned(&replica, &sides, log_host);
+        const stopped = file.responderSnapshotSessionFor(&replica.frame, entry, log_host).?;
+        try testing.expect(!stopped.active);
+        try testing.expect(!stopped.snapshot_fd.isHeld());
+        try testing.expect(stopped.wal_path == null);
+        try testing.expect(!replica.frame.stopping);
+    }
+
+    // Hard demand cancels both sides immediately too, before the loop exits.
+    {
+        var replica: file.ReplicaFixture = undefined;
+        try replica.init(0);
+        defer replica.deinit();
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const entry = try replica.attach(log_host, outward);
+        var sides = try primePhase7Sides(&replica, entry, outward[1], log_host);
+        defer sides.deinit();
+
+        try stepPhase7ShutdownDemand(&replica, messages.HardShutdownMsgResult);
+        try testing.expect(replica.frame.stopping);
+        try testing.expect(replica.frame.snapshot_transfers_closed);
+        try expectPhase7SidesCleaned(&replica, &sides, log_host);
+        const stopped = file.responderSnapshotSessionFor(&replica.frame, entry, log_host).?;
+        try testing.expect(!stopped.active);
+        try testing.expect(!stopped.snapshot_fd.isHeld());
+        try testing.expect(stopped.wal_path == null);
+
+        // A peer snapshot request after shutdown is consumed without pinning a
+        // new descriptor or starting a stream.
+        const sent_before = entry.seq_abs;
+        const delivered_before = entry.delivered;
+        try pushDeliverSnapshotFrame(entry, entry.delivered, log_host);
+        file.drainFrames(&replica.frame, entry);
+        try testing.expectEqual(delivered_before + 1, entry.delivered);
+        try testing.expectEqual(sent_before, entry.seq_abs);
+        const remaining = file.responderSnapshotSessionFor(&replica.frame, entry, log_host);
+        try testing.expect(remaining == null or !remaining.?.active);
+    }
+}
+
+test "phase 7 requester snapshot backpressure at every send point recovers without duplication or leaks" {
+    const testing = std.testing;
+
+    var replica: SnapshotReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const log_host: u8 = 1;
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(1, outward);
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    try replica.ctrl.ensureIndexDir(0);
+    _ = try openPairWriter(&replica.ctrl, log_host, 0, 0x47);
+    const state_y: u128 = 0xb00;
+    var payload: [5000]u8 = undefined;
+    @memset(&payload, 0x7c);
+    const dump = try buildSnapshotDumpWith(&replica.ctrl, .{
+        .state_id = state_y,
+        .create_session = .{ .id = 0xaf0, .payload = &payload },
+    });
+    defer testing.allocator.free(dump);
+    try testing.expect(dump.len > snapshot_transfer.DUMP_CHUNK_MAX);
+    const header = snapshotHeaderFor(log_host, replica.frame.index_idx, state_y, dump.len);
+
+    file.queueCatchUpLog(&replica.frame, log_host);
+    file.catchUpTickAt(&replica.frame, 1_000_000_000);
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+    var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    _ = try readSentCatchFrame(outward[1], &frame_buf);
+    const rq = &replica.frame.requester.?.logs[log_host];
+
+    // Backpressure on the snapshot request itself: the phase switches, no
+    // frame is lost or duplicated, and the wheel retries the same request.
+    setAllSnapshotSendBusy(entry, true);
+    const sends_before_request = entry.seq_abs;
+    try pushDeliverResponseFrame(entry, entry.delivered, log_host, 0, .{
+        .out_of_date = .{ .state_id = state_y },
+    });
+    file.drainFrames(&replica.frame, entry);
+    try testing.expect(rq.snapshot.active);
+    try testing.expect(rq.snapshot.request_send_pending);
+    try testing.expect(!rq.snapshot.awaiting_response);
+    try testing.expectEqual(sends_before_request, entry.seq_abs);
+    file.catchUpTickAt(&replica.frame, zigring.monotonicNs());
+    try testing.expect(rq.snapshot.request_send_pending);
+    try testing.expectEqual(sends_before_request, entry.seq_abs);
+    setAllSnapshotSendBusy(entry, false);
+    file.catchUpTickAt(&replica.frame, zigring.monotonicNs());
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+    try testing.expectEqual(sends_before_request + 1, entry.seq_abs);
+    const request = try readSentCatchFrame(outward[1], &frame_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_SNAPSHOT, request.op);
+    try testing.expect(!rq.snapshot.request_send_pending);
+    try testing.expect(rq.snapshot.awaiting_response);
+    try testing.expectEqual(@as(u32, 0), rq.snapshot.seq_id);
+
+    // Backpressure on the header commit.
+    setAllSnapshotSendBusy(entry, true);
+    var hdr_buf: [snapshot_transfer.HEADER_LEN]u8 = undefined;
+    const hdr_len = try snapshot_transfer.encodeHeader(&hdr_buf, header);
+    const sends_before_header_commit = entry.seq_abs;
+    try pushDeliverSnapshotResponseFrame(entry, entry.delivered, log_host, 0, .{ .snapshot = .{
+        .data = hdr_buf[0..hdr_len],
+        .final = false,
+    } });
+    file.drainFrames(&replica.frame, entry);
+    try testing.expect(rq.snapshot.commit_pending);
+    try testing.expect(!rq.snapshot.awaiting_response);
+    try testing.expectEqual(@as(u32, 0), rq.snapshot.seq_id);
+    try testing.expectEqual(sends_before_header_commit, entry.seq_abs);
+    file.catchUpTickAt(&replica.frame, zigring.monotonicNs());
+    try testing.expect(rq.snapshot.commit_pending);
+    try testing.expectEqual(sends_before_header_commit, entry.seq_abs);
+    setAllSnapshotSendBusy(entry, false);
+    file.catchUpTickAt(&replica.frame, zigring.monotonicNs());
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+    try testing.expectEqual(sends_before_header_commit + 1, entry.seq_abs);
+    const header_commit = try readSentCatchFrame(outward[1], &frame_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_SNAPSHOT_COMMIT, header_commit.op);
+    try testing.expectEqual(@as(u32, 0), header_commit.seq_id);
+    try testing.expectEqual(@as(u32, 1), rq.snapshot.seq_id);
+
+    // Backpressure on every dump-chunk commit, then the final `.log` commit.
+    var cursor = snapshot_transfer.DumpCursor.init(@intCast(dump.len));
+    var seq: u32 = 1;
+    while (try snapshot_transfer.nextDumpChunk(dump, cursor)) |chunk| {
+        setAllSnapshotSendBusy(entry, true);
+        const sends_before = entry.seq_abs;
+        try pushDeliverSnapshotResponseFrame(entry, entry.delivered, log_host, seq, .{ .snapshot = .{
+            .data = chunk.bytes,
+            .final = false,
+        } });
+        file.drainFrames(&replica.frame, entry);
+        try testing.expect(rq.snapshot.commit_pending);
+        try testing.expectEqual(seq, rq.snapshot.commit_seq);
+        try testing.expectEqual(seq, rq.snapshot.seq_id);
+        try testing.expectEqual(sends_before, entry.seq_abs);
+        file.catchUpTickAt(&replica.frame, zigring.monotonicNs());
+        try testing.expectEqual(sends_before, entry.seq_abs);
+        setAllSnapshotSendBusy(entry, false);
+        file.catchUpTickAt(&replica.frame, zigring.monotonicNs());
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        try testing.expectEqual(sends_before + 1, entry.seq_abs);
+        const commit = try readSentCatchFrame(outward[1], &frame_buf);
+        try testing.expectEqual(cluster_transport.OP_DELIVER_SNAPSHOT_COMMIT, commit.op);
+        try testing.expectEqual(seq, commit.seq_id);
+        try testing.expect(!rq.snapshot.commit_pending);
+        try testing.expectEqual(seq + 1, rq.snapshot.seq_id);
+        cursor.offset = chunk.next_offset;
+        seq += 1;
+    }
+
+    setAllSnapshotSendBusy(entry, true);
+    const sends_before_final = entry.seq_abs;
+    try pushDeliverSnapshotResponseFrame(entry, entry.delivered, log_host, seq, .{
+        .log = .{ .data = "", .final = true },
+    });
+    file.drainFrames(&replica.frame, entry);
+    try testing.expect(rq.snapshot.commit_pending);
+    try testing.expect(rq.snapshot.commit_final);
+    try testing.expectEqual(seq, rq.snapshot.commit_seq);
+    try testing.expectEqual(sends_before_final, entry.seq_abs);
+    setAllSnapshotSendBusy(entry, false);
+    file.catchUpTickAt(&replica.frame, zigring.monotonicNs());
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+    try testing.expectEqual(sends_before_final + 1, entry.seq_abs);
+    const final_commit = try readSentCatchFrame(outward[1], &frame_buf);
+    try testing.expectEqual(cluster_transport.OP_DELIVER_SNAPSHOT_COMMIT, final_commit.op);
+    try testing.expectEqual(seq, final_commit.seq_id);
+    try testing.expect(rq.snapshot.adoption_started);
+
+    // The adopted dump installs cleanly and releases every buffer/job slot.
+    const task = try popSnapshotAdoptTask(&replica);
+    try runSnapshotAdoptionElephant(&replica, task);
+    replica.frame.snap.pumpAdoptions(replica.frame.host());
+    file.catchUpTickAt(&replica.frame, zigring.monotonicNs());
+    try testing.expectEqual(state_y, replica.sets[log_host].state);
+    try testing.expect(!rq.snapshot.active);
+    try testing.expect(rq.snapshot.dump.items.len == 0);
+    try testing.expect(rq.snapshot.log_buffer == null);
+    try testing.expect(replica.ctrl.snapshotAdoptionFor(log_host, replica.frame.index_idx) == null);
+    try testing.expectEqual(@as(usize, 0), replica.ctrl.snapshot_slots.inUseCount());
+}
+
+test "phase 7 snapshot wheel timeout awaits response commit and selection then stale frames after reset are ignored" {
+    const testing = std.testing;
+    const log_host: u8 = 1;
+
+    // Timeout after path selection while the snapshot request cannot leave.
+    {
+        var replica: SnapshotReplicaFixture = undefined;
+        try replica.init(0);
+        defer replica.deinit();
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const entry = try replica.attach(log_host, outward);
+        const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+        try replica.ctrl.ensureIndexDir(0);
+        _ = try openPairWriter(&replica.ctrl, log_host, 0, 0x48);
+        const state_y: u128 = 0xc00;
+        const dump = try buildSnapshotDumpWith(&replica.ctrl, .{ .state_id = state_y });
+        defer testing.allocator.free(dump);
+
+        file.queueCatchUpLog(&replica.frame, log_host);
+        file.catchUpTickAt(&replica.frame, 1_000_000_000);
+        try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+        var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+        _ = try readSentCatchFrame(outward[1], &frame_buf);
+        const rq = &replica.frame.requester.?.logs[log_host];
+
+        setAllSnapshotSendBusy(entry, true);
+        try pushDeliverResponseFrame(entry, entry.delivered, log_host, 0, .{
+            .out_of_date = .{ .state_id = state_y },
+        });
+        file.drainFrames(&replica.frame, entry);
+        try testing.expect(rq.snapshot.active);
+        try testing.expect(rq.snapshot.request_send_pending);
+        const snap_deadline = rq.snapshot.deadline_ns;
+        file.catchUpTickAt(&replica.frame, snap_deadline + 1);
+        try testing.expect(!rq.snapshot.active);
+        try testing.expect(rq.snapshot.dump.items.len == 0);
+        try testing.expect(rq.snapshot.log_buffer == null);
+        try testing.expectEqual(file.CatchUpOutcome.timeout, rq.last_failure);
+        try testing.expectEqual(@as(u128, 0), replica.sets[log_host].state);
+        setAllSnapshotSendBusy(entry, false);
+    }
+
+    // Timeout while awaiting the header response.
+    {
+        var replica: SnapshotReplicaFixture = undefined;
+        try replica.init(0);
+        defer replica.deinit();
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const entry = try replica.attach(log_host, outward);
+
+        file.queueCatchUpLog(&replica.frame, log_host);
+        file.catchUpTickAt(&replica.frame, 1_000_000_000);
+        try testing.expect(file.pumpSends(&replica.frame, entry, zigring.monotonicNs() + 5 * std.time.ns_per_s));
+        var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+        _ = try readSentCatchFrame(outward[1], &frame_buf);
+        try pushDeliverResponseFrame(entry, entry.delivered, log_host, 0, .{
+            .out_of_date = .{ .state_id = 0xd00 },
+        });
+        file.drainFrames(&replica.frame, entry);
+        try testing.expect(file.pumpSends(&replica.frame, entry, zigring.monotonicNs() + 5 * std.time.ns_per_s));
+        _ = try readSentCatchFrame(outward[1], &frame_buf);
+        const rq = &replica.frame.requester.?.logs[log_host];
+        try testing.expect(rq.snapshot.active);
+        try testing.expect(rq.snapshot.awaiting_response);
+        const snap_deadline = rq.snapshot.deadline_ns;
+        file.catchUpTickAt(&replica.frame, snap_deadline + 1);
+        try testing.expect(!rq.snapshot.active);
+        try testing.expect(rq.snapshot.log_buffer == null);
+        try testing.expectEqual(file.CatchUpOutcome.timeout, rq.last_failure);
+        try testing.expect(rq.tried[0] & (@as(u64, 1) << log_host) != 0);
+        try testing.expect(rq.next_attempt_ns > snap_deadline);
+    }
+
+    // Timeout while a data-chunk commit is backpressured.
+    {
+        var fx: SnapshotReplicaFixture = undefined;
+        try fx.init(0);
+        defer fx.deinit();
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const entry = try fx.attach(log_host, outward);
+        const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+        try fx.ctrl.ensureIndexDir(0);
+        _ = try openPairWriter(&fx.ctrl, log_host, 0, 0x49);
+        const state_y: u128 = 0xe00;
+        const dump = try buildSnapshotDumpWith(&fx.ctrl, .{ .state_id = state_y });
+        defer testing.allocator.free(dump);
+        const header = snapshotHeaderFor(log_host, fx.frame.index_idx, state_y, dump.len);
+
+        file.queueCatchUpLog(&fx.frame, log_host);
+        file.catchUpTickAt(&fx.frame, 1_000_000_000);
+        try testing.expect(file.pumpSends(&fx.frame, entry, deadline));
+        var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+        _ = try readSentCatchFrame(outward[1], &frame_buf);
+        try pushDeliverResponseFrame(entry, entry.delivered, log_host, 0, .{
+            .out_of_date = .{ .state_id = state_y },
+        });
+        file.drainFrames(&fx.frame, entry);
+        try testing.expect(file.pumpSends(&fx.frame, entry, deadline));
+        _ = try readSentCatchFrame(outward[1], &frame_buf);
+        const rq = &fx.frame.requester.?.logs[log_host];
+        try sendSnapshotHeaderResponse(&fx, entry, outward[1], log_host, header);
+
+        setAllSnapshotSendBusy(entry, true);
+        const sends_before = entry.seq_abs;
+        try pushDeliverSnapshotResponseFrame(entry, entry.delivered, log_host, 1, .{ .snapshot = .{
+            .data = "part",
+            .final = false,
+        } });
+        file.drainFrames(&fx.frame, entry);
+        try testing.expect(rq.snapshot.commit_pending);
+        try testing.expect(rq.snapshot.dump.items.len != 0);
+        try testing.expectEqual(sends_before, entry.seq_abs);
+        const snap_deadline = rq.snapshot.deadline_ns;
+        file.catchUpTickAt(&fx.frame, snap_deadline + 1);
+        try testing.expect(!rq.snapshot.active);
+        try testing.expect(!rq.snapshot.commit_pending);
+        try testing.expect(rq.snapshot.dump.items.len == 0);
+        try testing.expect(rq.snapshot.log_buffer == null);
+        try testing.expectEqual(file.CatchUpOutcome.timeout, rq.last_failure);
+        try testing.expectEqual(@as(u128, 0), fx.sets[log_host].state);
+        setAllSnapshotSendBusy(entry, false);
+    }
+
+    // Stale snapshot response and commit after an install reset are ignored
+    // with no reply and no state/buffer resurrection.
+    {
+        var replica: file.ReplicaFixture = undefined;
+        try replica.init(0);
+        defer replica.deinit();
+        const outward = try socketPair();
+        defer _ = std.os.linux.close(outward[1]);
+        const entry = try replica.attach(log_host, outward);
+        var sides = try primePhase7Sides(&replica, entry, outward[1], log_host);
+        defer sides.deinit();
+
+        const state_y: u128 = 0x700;
+        const dump = try buildSnapshotDumpWith(&replica.ctrl, .{ .state_id = state_y });
+        defer testing.allocator.free(dump);
+        const header = snapshotHeaderFor(log_host, replica.frame.index_idx, state_y, dump.len);
+        const result = file.installAdoptedSnapshot(&replica.frame, log_host, header, dump);
+        try testing.expectEqual(file.SnapshotInstallResult.installed, result);
+        try testing.expectEqual(state_y, replica.sets[log_host].state);
+
+        // The install reset generation cleared both old sessions and buffers.
+        const rq = &replica.frame.requester.?.logs[log_host];
+        try testing.expect(!rq.snapshot.active);
+        try testing.expect(rq.snapshot.log_buffer == null);
+        try testing.expect(!sides.session.active);
+        try testing.expect(!sides.session.snapshot_fd.isHeld());
+        try testing.expect(file.fdClosed(sides.pinned_fd));
+
+        const sent_before = entry.seq_abs;
+        var stale_hdr: [snapshot_transfer.HEADER_LEN]u8 = undefined;
+        const stale_len = try snapshot_transfer.encodeHeader(&stale_hdr, header);
+        try pushDeliverSnapshotResponseFrame(entry, entry.delivered, log_host, 0, .{ .snapshot = .{
+            .data = stale_hdr[0..stale_len],
+            .final = false,
+        } });
+        file.drainFrames(&replica.frame, entry);
+        try testing.expectEqual(sent_before, entry.seq_abs);
+        try testing.expectEqual(state_y, replica.sets[log_host].state);
+
+        const stale_commit_abs = entry.delivered;
+        try pushSnapshotCommitFrame(entry, log_host, 0, stale_commit_abs);
+        file.drainFrames(&replica.frame, entry);
+        try testing.expectEqual(stale_commit_abs + 1, entry.delivered);
+        try testing.expectEqual(sent_before, entry.seq_abs);
+        try testing.expect(!sides.session.active);
+        try testing.expectEqual(state_y, replica.sets[log_host].state);
+        try testing.expect(rq.snapshot.dump.items.len == 0);
+    }
+}
+
+test "phase 7 orphaned settled adoption jobs are reaped after a canceled transfer" {
+    const testing = std.testing;
+
+    var replica: SnapshotReplicaFixture = undefined;
+    try replica.init(0);
+    defer replica.deinit();
+
+    const log_host: u8 = 1;
+    const outward = try socketPair();
+    defer _ = std.os.linux.close(outward[1]);
+    const entry = try replica.attach(log_host, outward);
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    try replica.ctrl.ensureIndexDir(0);
+    _ = try openPairWriter(&replica.ctrl, log_host, 0, 0x4a);
+    const state_y: u128 = 0xf00;
+    const dump = try buildSnapshotDumpWith(&replica.ctrl, .{ .state_id = state_y });
+    defer testing.allocator.free(dump);
+    const header = snapshotHeaderFor(log_host, replica.frame.index_idx, state_y, dump.len);
+
+    file.queueCatchUpLog(&replica.frame, log_host);
+    file.catchUpTickAt(&replica.frame, 1_000_000_000);
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+    var frame_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    _ = try readSentCatchFrame(outward[1], &frame_buf);
+    try pushDeliverResponseFrame(entry, entry.delivered, log_host, 0, .{
+        .out_of_date = .{ .state_id = state_y },
+    });
+    file.drainFrames(&replica.frame, entry);
+    try testing.expect(file.pumpSends(&replica.frame, entry, deadline));
+    _ = try readSentCatchFrame(outward[1], &frame_buf);
+    const rq = &replica.frame.requester.?.logs[log_host];
+
+    try sendSnapshotHeaderResponse(&replica, entry, outward[1], log_host, header);
+    try sendSnapshotDumpResponses(&replica, entry, outward[1], log_host, dump);
+    const task = try popSnapshotAdoptTask(&replica);
+    try testing.expect(replica.frame.requester.?.logs[log_host].snapshot.adoption_started);
+
+    // The link loss cancels the requester while the elephant still owns the
+    // adoption; its later settlement leaves a job nobody awaits.
+    entry.state = .none;
+    file.catchUpTickAt(&replica.frame, zigring.monotonicNs());
+    try testing.expect(!rq.snapshot.active);
+    try testing.expect(rq.snapshot.dump.items.len == 0);
+    try testing.expect(rq.snapshot.log_buffer == null);
+
+    try runSnapshotAdoptionElephant(&replica, task);
+    replica.frame.snap.pumpAdoptions(replica.frame.host());
+    const job = replica.ctrl.snapshotAdoptionFor(log_host, replica.frame.index_idx).?;
+    try testing.expectEqual(resources.SnapshotAdoptionPhase.switched, job.phase);
+
+    file.reapSettledSnapshotAdoptions(&replica.frame);
+    try testing.expect(replica.ctrl.snapshotAdoptionFor(log_host, replica.frame.index_idx) == null);
+    try testing.expectEqual(@as(usize, 0), replica.ctrl.snapshot_slots.inUseCount());
+    try testing.expectEqual(@as(u128, 0), replica.sets[log_host].state);
 }

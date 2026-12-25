@@ -112,6 +112,25 @@ pub const CrossTask = union(enum) {
         job: usize,
     },
 
+    /// Index -> elephant: durable adoption of a received snapshot dump. The
+    /// job context holds the dump, paths, tag and outcome; only its handle
+    /// travels in the slot.
+    SnapshotAdopt: struct {
+        job: usize,
+    },
+
+    /// Elephant -> index: the snapshot and empty WAL were written and the
+    /// registry commit landed; the job context carries the WAL descriptor.
+    SnapshotAdopted: struct {
+        job: usize,
+    },
+
+    /// Elephant -> index: adoption failed before the registry commit; the
+    /// mapped reason sits in the job context.
+    SnapshotAdoptFailed: struct {
+        job: usize,
+    },
+
     /// Elephant -> index: the create reply, the fd alone.
     SnapshotFd: struct {
         fd: posix.fd_t,

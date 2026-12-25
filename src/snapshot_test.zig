@@ -15,6 +15,7 @@ const wal = @import("wal.zig");
 const cross_task = @import("cross_task.zig");
 const binary = @import("binary.zig");
 const consensus_driver = @import("consensus_driver.zig");
+const snapshot_transfer = @import("snapshot_transfer.zig");
 
 const file = @import("snapshot.zig");
 const posix = std.posix;
@@ -3115,4 +3116,1074 @@ test "untagged legacy WAL replays through the old startup path and returns no co
     try std.testing.expectEqual(tag + 2, st.state);
     try std.testing.expect(st.sessions.get(tag + 1) != null);
     try std.testing.expect(st.sessions.get(tag + 2) != null);
+}
+
+// ============================================================================
+// Phase 4: durable adoption through elephant
+// ============================================================================
+
+fn adoptionDump(ctrl: *resources.Controller, state_y: u128, payload: []const u8) ![]u8 {
+    var st: state.IndexState = undefined;
+    try ctrl.initIndexState(&st);
+    defer ctrl.deinitIndexState(&st);
+    st.state = state_y;
+    if (payload.len != 0) {
+        _ = try ctrl.applyIndexOp(&st, .{
+            .create = .{ .compensator = "marker", .payload = payload },
+        });
+    }
+    return snapshot_transfer.testSnapshotDump(ctrl, &st, null);
+}
+
+fn adoptionHeader(host_idx: u8, index_idx: u16, state_y: u128, dump_len: usize) snapshot_transfer.Header {
+    return .{
+        .host_idx = host_idx,
+        .index_idx = index_idx,
+        .state = state_y,
+        .dump_len = @intCast(dump_len),
+    };
+}
+
+fn expectFileBytes(path: []const u8, expected: []const u8) !void {
+    const bytes = try readRawFile(path);
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expectEqualSlices(u8, expected, bytes);
+}
+
+fn expectFileLen(path: []const u8, expected: usize) !void {
+    const bytes = try readRawFile(path);
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expectEqual(expected, bytes.len);
+}
+
+fn flushWriterToFile(writer: *wal.WalWriteFile) void {
+    while (writer.nextFlush()) |op| {
+        var done: usize = 0;
+        while (done < op.data.len) {
+            const at: posix.off_t = @intCast(op.offset + done);
+            const res = std.os.linux.pwrite(
+                res_handle.borrow(&writer.fd),
+                op.data[done..].ptr,
+                op.data.len - done,
+                at,
+            );
+            const errno = std.os.linux.errno(res);
+            if (errno != .SUCCESS) {
+                writer.onFlushDone(.{ .err = errno });
+                return;
+            }
+            if (res == 0) {
+                writer.onFlushDone(.{ .err = .IO });
+                return;
+            }
+            done += res;
+        }
+        writer.onFlushDone(.{ .ok = op.data.len });
+    }
+}
+
+const AdoptionFixture = struct {
+    tmp: std.testing.TmpDir,
+    dir: []u8,
+    cfg: config.Config,
+    ctrl: resources.Controller,
+    logger: *resources.LoggerStuff,
+    sets: [2]state.IndexState,
+
+    fn init(self: *AdoptionFixture, slots: u32) !void {
+        self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        self.dir = try std.fmt.allocPrint(
+            std.testing.allocator,
+            ".zig-cache/tmp/{s}",
+            .{self.tmp.sub_path[0..]},
+        );
+        errdefer std.testing.allocator.free(self.dir);
+        self.cfg = try file.testConfig(self.dir, 2, 1, .{ .slots = slots, .registry_keep = 2 });
+        self.cfg.session_max_bytes = config.bytes(1024 * 1024);
+        try self.ctrl.init(std.testing.allocator, &self.cfg);
+        errdefer self.ctrl.deinit();
+        try self.ctrl.initRing(1, 1);
+        errdefer self.ctrl.rings[1].deinit();
+        try self.ctrl.initRing(2, 1);
+        self.logger = try self.ctrl.getLogger(1);
+        for (&self.sets) |*st| try self.ctrl.initIndexState(st);
+    }
+
+    fn deinit(self: *AdoptionFixture) void {
+        for (&self.sets) |*st| self.ctrl.deinitIndexState(st);
+        self.ctrl.releaseLogger(self.logger);
+        self.ctrl.rings[2].deinit();
+        self.ctrl.rings[1].deinit();
+        self.ctrl.deinit();
+        std.testing.allocator.free(self.dir);
+        self.tmp.cleanup();
+    }
+
+    fn host(self: *AdoptionFixture) file.Host {
+        return .{
+            .ctrl = &self.ctrl,
+            .ring = &self.ctrl.rings[1],
+            .log = &self.logger.logger,
+            .ring_idx = 1,
+            .index_idx = 0,
+            .data_sets = &self.sets,
+        };
+    }
+
+    fn elephant(self: *AdoptionFixture) file.Elephant {
+        return .{ .ctrl = &self.ctrl, .log = &self.logger.logger, .ring_idx = 2 };
+    }
+
+    fn paths(self: *AdoptionFixture, host_idx: u8, tag: u128) !struct { snapshot: [:0]u8, wal: [:0]u8 } {
+        try self.ctrl.ensureIndexDir(0);
+        const dir = try self.ctrl.indexDirPath(0);
+        defer self.ctrl.allocator.free(dir);
+        return .{
+            .snapshot = try wal.snapshotPath(self.ctrl.allocator, dir, host_idx, 0, tag),
+            .wal = try wal.walPath(self.ctrl.allocator, dir, host_idx, 0, tag),
+        };
+    }
+};
+
+fn pairMark(ctrl: *resources.Controller, host_idx: u8, index_idx: u16) *wal.BufferHeader {
+    const pair = wal.areaIndex(host_idx, index_idx, ctrl.cfg.wal.hosts());
+    const area = ctrl.walArea(pair) catch unreachable;
+    return wal.controlLineOf(area, ctrl.cfg.wal.buffers(), ctrl.cfg.wal.lba());
+}
+
+fn popElephantCrossTask(f: *AdoptionFixture) !cross_task.CrossTask {
+    const cqe = file.cqeBefore(&f.ctrl.rings[2].ring, zigring.monotonicNs() + 2 * std.time.ns_per_s) orelse
+        return error.ElephantDispatchTimeout;
+    try std.testing.expectEqual(messages.CrossTaskMessageIdx, cqe.taskIdx());
+    const slot_idx: u32 = @intCast(cqe.res);
+    const task = f.ctrl.cross_slots.at(slot_idx).*;
+    f.ctrl.cross_slots.release(slot_idx);
+    return task;
+}
+
+fn readIndexReply(f: anytype) !cross_task.CrossTask {
+    return file.recvReply(&f.ctrl, file.replyDeadline());
+}
+
+fn adoptionPathsDeinit(f: *AdoptionFixture, p: anytype) void {
+    f.ctrl.allocator.free(p.snapshot);
+    f.ctrl.allocator.free(p.wal);
+}
+
+test "phase 4 elephant adoption writes snapshot, empty WAL, then registry in order and retries through a seam" {
+    const testing = std.testing;
+
+    var f: file.ElephantFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.ctrl.ensureIndexDir(0);
+
+    const dir = try f.ctrl.indexDirPath(0);
+    defer testing.allocator.free(dir);
+
+    const old_tag: u128 = 0x50;
+    const old_snapshot = try wal.snapshotPath(testing.allocator, dir, 0, 0, old_tag);
+    defer testing.allocator.free(old_snapshot);
+    const old_wal = try wal.walPath(testing.allocator, dir, 0, 0, old_tag);
+    defer testing.allocator.free(old_wal);
+    try writeRawFile(old_snapshot, "old-snapshot-bytes");
+    try writeRawFile(old_wal, "old-wal-bytes");
+    try f.ctrl.rewriteRegistry(0, .{
+        .host_idx = 0,
+        .snapshot_path = old_snapshot,
+        .wal_path = old_wal,
+        .state = old_tag,
+    });
+    const registry_path = try f.ctrl.registryPath(0);
+    defer testing.allocator.free(registry_path);
+    const old_registry = try readRawFile(registry_path);
+    defer testing.allocator.free(old_registry);
+    const old_snapshot_bytes = try readRawFile(old_snapshot);
+    defer testing.allocator.free(old_snapshot_bytes);
+    const old_wal_bytes = try readRawFile(old_wal);
+    defer testing.allocator.free(old_wal_bytes);
+
+    const new_tag: u128 = 0x70;
+    const dump = try adoptionDump(&f.ctrl, new_tag, "received-snapshot");
+    defer testing.allocator.free(dump);
+
+    const k = try f.ctrl.snapshot_slots.acquire();
+    const job = try f.ctrl.mintSnapshotAdoptionJob(0, 0, file.index_ring_idx, k, new_tag, dump);
+    f.ctrl.snapshotAdoptionSlot(0, 0).* = job;
+    defer {
+        f.ctrl.snapshotAdoptionSlot(0, 0).* = null;
+        f.ctrl.releaseSnapshotAdoptionJob(job);
+    }
+    f.ctrl.snapshot_slots.at(k).* = .{ .status = .in_flight, .job = @intFromPtr(job) };
+
+    var el = f.elephant();
+
+    // Seam before the snapshot write: nothing was written.
+    f.ctrl.test_fail_adoption_step = .snapshot_write;
+    el.adoptSnapshot(job);
+    var reply = try readIndexReply(&f);
+    try testing.expectEqual(cross_task.CrossTask.SnapshotAdoptFailed, std.meta.activeTag(reply));
+    try testing.expectEqual(resources.AdoptionFailure.snapshot_write_failed, job.failure.?);
+    try testing.expect(!pathExists(job.snapshot_path));
+    try testing.expect(!pathExists(job.wal_path));
+    try expectFileBytes(registry_path, old_registry);
+    try testing.expectEqual(@as(u8, 0), pairMark(&f.ctrl, 0, 0).snapshot_in_progress);
+
+    // Seam after the snapshot write: snapshot exists, WAL and registry do not.
+    f.ctrl.test_fail_adoption_step = .after_snapshot_write;
+    el.adoptSnapshot(job);
+    reply = try readIndexReply(&f);
+    try testing.expectEqual(cross_task.CrossTask.SnapshotAdoptFailed, std.meta.activeTag(reply));
+    try testing.expectEqual(resources.AdoptionFailure.wal_create_failed, job.failure.?);
+    try expectFileBytes(job.snapshot_path, dump);
+    try testing.expect(!pathExists(job.wal_path));
+    try expectFileBytes(registry_path, old_registry);
+    try testing.expectEqual(@as(u8, 0), pairMark(&f.ctrl, 0, 0).snapshot_in_progress);
+
+    // Seam after the WAL create: snapshot and empty WAL exist, registry stays
+    // old, and the pre-commit failure clears the mark it published.
+    f.ctrl.test_fail_adoption_step = .after_wal_create;
+    el.adoptSnapshot(job);
+    reply = try readIndexReply(&f);
+    try testing.expectEqual(cross_task.CrossTask.SnapshotAdoptFailed, std.meta.activeTag(reply));
+    try testing.expectEqual(resources.AdoptionFailure.registry_rewrite_failed, job.failure.?);
+    try expectFileLen(job.wal_path, 0);
+    try testing.expect(!job.fd.isHeld());
+    try expectFileBytes(registry_path, old_registry);
+    try testing.expectEqual(@as(u8, 0), pairMark(&f.ctrl, 0, 0).snapshot_in_progress);
+
+    // Retry without the seam: same-tag files are truncated and the registry
+    // commit lands; the old pair's files remain untouched.
+    f.ctrl.test_fail_adoption_step = .none;
+    el.adoptSnapshot(job);
+    reply = try readIndexReply(&f);
+    try testing.expectEqual(cross_task.CrossTask.SnapshotAdopted, std.meta.activeTag(reply));
+    try testing.expect(job.committed);
+    try testing.expect(job.failure == null);
+    try testing.expect(job.fd.isHeld());
+    try expectFileBytes(job.snapshot_path, dump);
+    try expectFileLen(job.wal_path, 0);
+    const mark = pairMark(&f.ctrl, 0, 0);
+    try testing.expectEqual(@as(u8, 1), mark.snapshot_in_progress);
+    try testing.expectEqual(@as(u16, @intCast(k)), mark.new_wal_buffer_idx);
+    try testing.expectEqual(new_tag, mark.target_state);
+
+    const entries = (try f.ctrl.loadRegistry(0)).?;
+    defer f.ctrl.freeRegistry(entries);
+    const winning = resources.Controller.lastLineFor(entries, 0).?;
+    try testing.expectEqual(new_tag, winning.state);
+    try testing.expectEqualStrings(job.snapshot_path, winning.snapshot_path);
+    try testing.expectEqualStrings(job.wal_path, winning.wal_path);
+
+    try expectFileBytes(old_snapshot, old_snapshot_bytes);
+    try expectFileBytes(old_wal, old_wal_bytes);
+}
+
+test "phase 4 same-tag adoption overwrites stale orphan files" {
+    const testing = std.testing;
+
+    var f: file.ElephantFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.ctrl.ensureIndexDir(0);
+
+    const dir = try f.ctrl.indexDirPath(0);
+    defer testing.allocator.free(dir);
+    const tag: u128 = 0x80;
+    const stale_snapshot = try wal.snapshotPath(testing.allocator, dir, 0, 0, tag);
+    defer testing.allocator.free(stale_snapshot);
+    const stale_wal = try wal.walPath(testing.allocator, dir, 0, 0, tag);
+    defer testing.allocator.free(stale_wal);
+    try writeRawFile(stale_snapshot, "stale-snapshot-must-be-truncated");
+    try writeRawFile(stale_wal, "stale-wal-bytes-must-be-truncated");
+
+    const dump = try adoptionDump(&f.ctrl, tag, "fresh");
+    defer testing.allocator.free(dump);
+
+    const k = try f.ctrl.snapshot_slots.acquire();
+    const job = try f.ctrl.mintSnapshotAdoptionJob(0, 0, file.index_ring_idx, k, tag, dump);
+    f.ctrl.snapshotAdoptionSlot(0, 0).* = job;
+    defer {
+        f.ctrl.snapshotAdoptionSlot(0, 0).* = null;
+        f.ctrl.releaseSnapshotAdoptionJob(job);
+    }
+    f.ctrl.snapshot_slots.at(k).* = .{ .status = .in_flight, .job = @intFromPtr(job) };
+
+    var el = f.elephant();
+    el.adoptSnapshot(job);
+    try testing.expectEqual(
+        cross_task.CrossTask.SnapshotAdopted,
+        std.meta.activeTag(try readIndexReply(&f)),
+    );
+
+    const written = try readRawFile(job.snapshot_path);
+    defer testing.allocator.free(written);
+    try testing.expectEqualSlices(u8, dump, written);
+    try expectFileLen(job.wal_path, 0);
+    const entries = (try f.ctrl.loadRegistry(0)).?;
+    defer f.ctrl.freeRegistry(entries);
+    try testing.expectEqual(tag, resources.Controller.lastLineFor(entries, 0).?.state);
+}
+
+test "phase 4 restart after registry commit recovers the new snapshot and WAL leaving the old WAL orphan" {
+    const testing = std.testing;
+
+    var f: StartupPmem = undefined;
+    try f.init(1);
+    defer f.deinit();
+
+    const old_tag: u128 = 0x60;
+    const new_tag: u128 = 0x70;
+
+    try f.ctrl.ensureIndexDir(0);
+    const dir = try f.ctrl.indexDirPath(0);
+    defer testing.allocator.free(dir);
+    const old_snapshot = try wal.snapshotPath(testing.allocator, dir, 0, 0, old_tag);
+    defer testing.allocator.free(old_snapshot);
+    const old_wal = try wal.walPath(testing.allocator, dir, 0, 0, old_tag);
+    defer testing.allocator.free(old_wal);
+    const new_snapshot = try wal.snapshotPath(testing.allocator, dir, 0, 0, new_tag);
+    defer testing.allocator.free(new_snapshot);
+    const new_wal = try wal.walPath(testing.allocator, dir, 0, 0, new_tag);
+    defer testing.allocator.free(new_wal);
+
+    var old_wal_bytes: []u8 = &.{};
+    defer if (old_wal_bytes.len != 0) testing.allocator.free(old_wal_bytes);
+
+    {
+        try f.ctrl.initRing(1, 1);
+        defer f.ctrl.rings[1].deinit();
+        const logger = try f.ctrl.getLogger(1);
+        defer f.ctrl.releaseLogger(logger);
+
+        try writeRawFile(old_snapshot, "old-snapshot");
+        try f.ctrl.rewriteRegistry(0, .{
+            .host_idx = 0,
+            .snapshot_path = old_snapshot,
+            .wal_path = old_wal,
+            .state = old_tag,
+        });
+
+        const old_writer = try openPairWriter(&f.ctrl, 0, 0, old_tag);
+        // 16-byte frame + length + 1006 bytes = 1024 bytes, exactly one buffer.
+        var old_data: [1006]u8 = undefined;
+        @memset(&old_data, 0x33);
+        try old_writer.write(old_tag + 1, old_tag, &old_data);
+        flushWriterToFile(old_writer);
+        old_wal_bytes = try readRawFile(old_wal);
+        try testing.expect(old_wal_bytes.len != 0);
+
+        const dump = try adoptionDump(&f.ctrl, new_tag, "restart-new");
+        defer testing.allocator.free(dump);
+        const k = try f.ctrl.snapshot_slots.acquire();
+        const job = try f.ctrl.mintSnapshotAdoptionJob(0, 0, 1, k, new_tag, dump);
+        // The controller owns the job across the restart cleanup; deinit releases it.
+        f.ctrl.snapshotAdoptionSlot(0, 0).* = job;
+        f.ctrl.snapshot_slots.at(k).* = .{ .status = .in_flight, .job = @intFromPtr(job) };
+
+        var el = file.Elephant{ .ctrl = &f.ctrl, .log = &logger.logger, .ring_idx = 1 };
+        el.adoptSnapshot(job);
+        const reply = try file.recvReply(&f.ctrl, file.replyDeadline());
+        try testing.expectEqual(cross_task.CrossTask.SnapshotAdopted, std.meta.activeTag(reply));
+        try testing.expect(job.committed);
+
+        // Crash after the registry commit, before the index's step-5 switch: the
+        // old writer still owns the pair and the old WAL file is untouched.
+        try testing.expectEqual(old_writer, f.ctrl.wal_writers[0].?);
+        try expectFileBytes(old_wal, old_wal_bytes);
+        f.ctrl.closeWalWrite(0, old_writer);
+    }
+
+    // Restart over the same directory and PMEM device.
+    try f.reopen();
+    try f.ctrl.initRing(1, 1);
+    defer f.ctrl.rings[1].deinit();
+    const logger2 = try f.ctrl.getLogger(1);
+    defer f.ctrl.releaseLogger(logger2);
+
+    var st: state.IndexState = undefined;
+    try f.ctrl.initIndexState(&st);
+    defer f.ctrl.deinitIndexState(&st);
+    try file.recoverPair(&f.ctrl, &f.ctrl.rings[1], &logger2.logger, 0, 0, &st);
+
+    try testing.expectEqual(new_tag, st.state);
+    try testing.expect(st.sessions.get(new_tag) != null);
+    const writer = f.ctrl.wal_writers[0].?;
+    try testing.expectEqual(new_tag, writer.tag);
+    try testing.expectEqual(new_tag, writer.head);
+    try expectFileBytes(old_wal, old_wal_bytes);
+    try expectFileLen(new_wal, 0);
+    const entries = (try f.ctrl.loadRegistry(0)).?;
+    defer f.ctrl.freeRegistry(entries);
+    const winning = resources.Controller.lastLineFor(entries, 0).?;
+    try testing.expectEqual(new_tag, winning.state);
+    try testing.expectEqualStrings(new_snapshot, winning.snapshot_path);
+    try testing.expectEqualStrings(new_wal, winning.wal_path);
+}
+
+test "phase 4 adoption corrupt registry requests a process stop and sends no reply" {
+    const testing = std.testing;
+
+    var f: file.ElephantFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.ctrl.ensureIndexDir(0);
+    const registry = try f.ctrl.registryPath(0);
+    defer testing.allocator.free(registry);
+    try writeRawFile(registry, "not a registry line\n");
+
+    const dump = try adoptionDump(&f.ctrl, 0x71, "corrupt-registry");
+    defer testing.allocator.free(dump);
+    const k = try f.ctrl.snapshot_slots.acquire();
+    const job = try f.ctrl.mintSnapshotAdoptionJob(0, 0, file.index_ring_idx, k, 0x71, dump);
+    f.ctrl.snapshotAdoptionSlot(0, 0).* = job;
+    defer {
+        f.ctrl.snapshotAdoptionSlot(0, 0).* = null;
+        f.ctrl.releaseSnapshotAdoptionJob(job);
+    }
+    f.ctrl.snapshot_slots.at(k).* = .{ .status = .in_flight, .job = @intFromPtr(job) };
+
+    var el = f.elephant();
+    el.adoptSnapshot(job);
+
+    const cqe = file.cqeWithin(&f.ctrl.init_ring.ring, file.replyDeadline()) orelse
+        return error.MissingStopRequest;
+    try testing.expectEqual(messages.ProcessStopRequestIdx, cqe.taskIdx());
+    try testing.expect(f.ctrl.rings[file.index_ring_idx].ring.popCQE() == null);
+    try testing.expect(!job.fd.isHeld());
+}
+
+test "phase 4 adoption pre-dispatch validation busy procedure temp slot and second adoption defer without local change" {
+    const testing = std.testing;
+
+    var f: AdoptionFixture = undefined;
+    try f.init(2);
+    defer f.deinit();
+    const host = f.host();
+    var st: file.State = .{};
+
+    const state_y: u128 = 0x90;
+    const dump = try adoptionDump(&f.ctrl, state_y, "validated");
+    defer testing.allocator.free(dump);
+    const header = adoptionHeader(0, 0, state_y, dump.len);
+    const paths = try f.paths(0, state_y);
+    defer adoptionPathsDeinit(&f, paths);
+    const registry_path = try f.ctrl.registryPath(0);
+    defer testing.allocator.free(registry_path);
+
+    const free_before = f.ctrl.snapshot_slots.freeCount();
+
+    // Header mismatch and dump validation reject before any disk write.
+    try testing.expectEqual(
+        file.State.AdoptionStartResult.invalid_header,
+        st.startAdoption(host, 1, header, dump),
+    );
+    try testing.expectEqual(
+        file.State.AdoptionStartResult.invalid_header,
+        st.startAdoption(host, 0, adoptionHeader(0, 0, 0, dump.len), dump),
+    );
+    try testing.expectEqual(
+        file.State.AdoptionStartResult.invalid_header,
+        st.startAdoption(host, 0, adoptionHeader(0, 1, state_y, dump.len), dump),
+    );
+    try testing.expectEqual(
+        file.State.AdoptionStartResult.invalid_header,
+        st.startAdoption(host, 0, adoptionHeader(0, 0, state_y, dump.len - 1), dump),
+    );
+    try testing.expectEqual(
+        file.State.AdoptionStartResult.unsupported_version,
+        st.startAdoption(host, 0, adoptionHeader(0, 0, state_y, 2), &.{ 0xff, 0xff }),
+    );
+    try testing.expectEqual(
+        file.State.AdoptionStartResult.corrupt_dump,
+        st.startAdoption(host, 0, adoptionHeader(0, 0, state_y, 4), &.{ 1, 0, 0xff, 0xff }),
+    );
+    // Stale/older-epoch headers are rejected before any disk write or dispatch.
+    f.sets[0].applied[0] = state_y;
+    try testing.expectEqual(
+        file.State.AdoptionStartResult.stale,
+        st.startAdoption(host, 0, header, dump),
+    );
+    f.sets[0].applied[0] = 0;
+    f.sets[0].state = (@as(u128, 1) << 64) | 1;
+    try testing.expectEqual(
+        file.State.AdoptionStartResult.stale,
+        st.startAdoption(host, 0, header, dump),
+    );
+    f.sets[0].state = 0;
+    f.sets[0].terminal = (@as(u128, 1) << 64) | 1;
+    try testing.expectEqual(
+        file.State.AdoptionStartResult.stale,
+        st.startAdoption(host, 0, header, dump),
+    );
+    f.sets[0].terminal = 0;
+    try testing.expect(!pathExists(paths.snapshot));
+    try testing.expect(!pathExists(paths.wal));
+    try testing.expectEqual(@as(?[]resources.Controller.RegistryEntry, null), try f.ctrl.loadRegistry(0));
+    try testing.expectEqual(free_before, f.ctrl.snapshot_slots.freeCount());
+
+    // A busy local snapshot procedure defers under each guard.
+    var dummy_job: resources.SnapshotJob = undefined;
+    st.procedure = &dummy_job;
+    try testing.expectEqual(
+        file.State.AdoptionStartResult.deferred_busy,
+        st.startAdoption(host, 0, header, dump),
+    );
+    st.procedure = null;
+    var dummy_writer: wal.WalWriteFile = undefined;
+    st.window = .{ .new = &dummy_writer, .old = &dummy_writer, .allocator = testing.allocator };
+    try testing.expectEqual(
+        file.State.AdoptionStartResult.deferred_busy,
+        st.startAdoption(host, 0, header, dump),
+    );
+    st.window = null;
+    st.pending_push = .{ .slot_idx = 0, .target_ring_idx = 2 };
+    try testing.expectEqual(
+        file.State.AdoptionStartResult.deferred_busy,
+        st.startAdoption(host, 0, header, dump),
+    );
+    st.pending_push = null;
+    try testing.expect(!pathExists(paths.snapshot));
+    try testing.expect(!pathExists(paths.wal));
+
+    // No temp ring slot: defer with no job, no slot change and no files.
+    var held_slots: [2]u32 = undefined;
+    var held: usize = 0;
+    while (f.ctrl.snapshot_slots.freeCount() != 0) : (held += 1) {
+        held_slots[held] = try f.ctrl.snapshot_slots.acquire();
+    }
+    try testing.expectEqual(@as(usize, 0), f.ctrl.snapshot_slots.freeCount());
+    try testing.expectEqual(
+        file.State.AdoptionStartResult.deferred_no_slot,
+        st.startAdoption(host, 0, header, dump),
+    );
+    try testing.expect(f.ctrl.snapshotAdoptionSlot(0, 0).* == null);
+    var i: usize = 0;
+    while (i < held) : (i += 1) f.ctrl.snapshot_slots.release(held_slots[i]);
+    try testing.expectEqual(free_before, f.ctrl.snapshot_slots.freeCount());
+    try testing.expect(!pathExists(paths.snapshot));
+    try testing.expect(!pathExists(paths.wal));
+
+    // A second adoption for the same pair defers while the first is active.
+    try testing.expectEqual(
+        file.State.AdoptionStartResult.started,
+        st.startAdoption(host, 0, header, dump),
+    );
+    const job = f.ctrl.snapshotAdoptionSlot(0, 0).*.?;
+    try testing.expectEqual(file.State.AdoptionStartResult.deferred_active, st.startAdoption(host, 0, header, dump));
+    try testing.expectEqual(job, f.ctrl.snapshotAdoptionSlot(0, 0).*.?);
+    try testing.expect(f.ctrl.snapshotAdoptionActiveFor(0, 0));
+    try testing.expectEqual(@as(usize, 1), f.ctrl.snapshot_slots.inUseCount());
+    try testing.expect(!pathExists(job.snapshot_path));
+    try testing.expect(!pathExists(job.wal_path));
+
+    // Consume the dispatched request and release the job/slot.
+    const task = try popElephantCrossTask(&f);
+    try testing.expectEqual(cross_task.CrossTask.SnapshotAdopt, std.meta.activeTag(task));
+    f.ctrl.snapshotAdoptionSlot(0, 0).* = null;
+    f.ctrl.releaseSnapshotAdoptionJob(job);
+    try testing.expectEqual(@as(usize, 0), f.ctrl.snapshot_slots.inUseCount());
+}
+
+test "phase 4 adoption IO failures map to reasons leave old pair valid and keep the elephant as the writer" {
+    const testing = std.testing;
+
+    var f: AdoptionFixture = undefined;
+    try f.init(2);
+    defer f.deinit();
+    const host = f.host();
+    var st: file.State = .{};
+
+    const old_tag: u128 = 0x40;
+    const state_y: u128 = 0x70;
+    try f.ctrl.ensureIndexDir(0);
+    const old_paths = try f.paths(0, old_tag);
+    defer adoptionPathsDeinit(&f, old_paths);
+    const old_snapshot_path = old_paths.snapshot;
+    const old_wal_path = old_paths.wal;
+    try writeRawFile(old_snapshot_path, "old-snapshot");
+    const old_writer = try openPairWriter(&f.ctrl, 0, 0, old_tag);
+    var old_data: [1006]u8 = undefined;
+    @memset(&old_data, 0x22);
+    try old_writer.write(old_tag + 1, old_tag, &old_data);
+    flushWriterToFile(old_writer);
+    try f.ctrl.rewriteRegistry(0, .{
+        .host_idx = 0,
+        .snapshot_path = old_snapshot_path,
+        .wal_path = old_wal_path,
+        .state = old_tag,
+    });
+    const registry_path = try f.ctrl.registryPath(0);
+    defer testing.allocator.free(registry_path);
+    const old_registry = try readRawFile(registry_path);
+    defer testing.allocator.free(old_registry);
+    const old_wal_bytes = try readRawFile(old_wal_path);
+    defer testing.allocator.free(old_wal_bytes);
+
+    const dump = try adoptionDump(&f.ctrl, state_y, "io-failure");
+    defer testing.allocator.free(dump);
+    const header = adoptionHeader(0, 0, state_y, dump.len);
+
+    const cases = [_]struct {
+        step: resources.AdoptionTestStep,
+        direct_io: bool,
+        registry_rename: bool,
+        want: resources.AdoptionFailure,
+    }{
+        .{ .step = .snapshot_write, .direct_io = false, .registry_rename = false, .want = .snapshot_write_failed },
+        .{ .step = .wal_create, .direct_io = false, .registry_rename = false, .want = .wal_create_failed },
+        .{ .step = .none, .direct_io = true, .registry_rename = false, .want = .wal_create_failed },
+        .{ .step = .registry_rewrite, .direct_io = false, .registry_rename = false, .want = .registry_rewrite_failed },
+        .{ .step = .none, .direct_io = false, .registry_rename = true, .want = .registry_rewrite_failed },
+    };
+    for (cases) |case| {
+        f.ctrl.test_fail_adoption_step = case.step;
+        f.ctrl.test_fail_direct_io = case.direct_io;
+        f.ctrl.test_fail_registry_rename = case.registry_rename;
+
+        try testing.expectEqual(
+            file.State.AdoptionStartResult.started,
+            st.startAdoption(host, 0, header, dump),
+        );
+        const job = f.ctrl.snapshotAdoptionSlot(0, 0).*.?;
+        const task = try popElephantCrossTask(&f);
+        try testing.expectEqual(cross_task.CrossTask.SnapshotAdopt, std.meta.activeTag(task));
+        var el = f.elephant();
+        switch (task) {
+            .SnapshotAdopt => |req| try testing.expect(el.handle(.{ .SnapshotAdopt = req })),
+            else => unreachable,
+        }
+        const reply = try readIndexReply(&f);
+        try testing.expectEqual(cross_task.CrossTask.SnapshotAdoptFailed, std.meta.activeTag(reply));
+        try testing.expectEqual(case.want, job.failure.?);
+        try testing.expect(!job.committed);
+        st.resync(host);
+        st.onReply(host, reply);
+        try testing.expectEqual(resources.SnapshotAdoptionPhase.failed, job.phase);
+        try testing.expect(!f.ctrl.snapshotAdoptionActiveFor(0, 0));
+        try testing.expect(!job.slot_held);
+        try testing.expectEqual(old_writer, f.ctrl.wal_writers[0].?);
+        try expectFileBytes(registry_path, old_registry);
+        try expectFileBytes(old_wal_path, old_wal_bytes);
+
+        f.ctrl.test_fail_adoption_step = .none;
+        f.ctrl.test_fail_direct_io = false;
+        f.ctrl.test_fail_registry_rename = false;
+    }
+
+    const last = f.ctrl.snapshotAdoptionSlot(0, 0).*.?;
+    f.ctrl.snapshotAdoptionSlot(0, 0).* = null;
+    f.ctrl.releaseSnapshotAdoptionJob(last);
+}
+
+test "phase 4 adoption fdatasync and large writes happen on the elephant thread not the index thread" {
+    const testing = std.testing;
+
+    var f: AdoptionFixture = undefined;
+    try f.init(2);
+    defer f.deinit();
+    const host = f.host();
+    var st: file.State = .{};
+
+    const state_y: u128 = 0x77;
+    var payload: [16 * 1024]u8 = undefined;
+    for (&payload, 0..) |*b, i| b.* = @truncate(i *% 7 +% 1);
+    const dump = try adoptionDump(&f.ctrl, state_y, &payload);
+    defer testing.allocator.free(dump);
+    try testing.expect(dump.len > snapshot_transfer.DUMP_CHUNK_MAX);
+    const header = adoptionHeader(0, 0, state_y, dump.len);
+    const paths = try f.paths(0, state_y);
+    defer adoptionPathsDeinit(&f, paths);
+
+    f.ctrl.test_snapshot_file_writes.store(0, .monotonic);
+    f.ctrl.test_snapshot_syncs.store(0, .monotonic);
+    f.ctrl.test_snapshot_io_tid.store(0, .monotonic);
+
+    try testing.expectEqual(
+        file.State.AdoptionStartResult.started,
+        st.startAdoption(host, 0, header, dump),
+    );
+    const job = f.ctrl.snapshotAdoptionSlot(0, 0).*.?;
+
+    // The index-side validation/dispatch performed no durable file I/O and
+    // touched no local files; only the elephant runs the large writes/syncs.
+    try testing.expectEqual(@as(u32, 0), f.ctrl.test_snapshot_file_writes.load(.acquire));
+    try testing.expectEqual(@as(u32, 0), f.ctrl.test_snapshot_syncs.load(.acquire));
+    try testing.expect(!pathExists(paths.snapshot));
+    try testing.expect(!pathExists(paths.wal));
+
+    const task = try popElephantCrossTask(&f);
+    try testing.expectEqual(cross_task.CrossTask.SnapshotAdopt, std.meta.activeTag(task));
+
+    const Ctx = struct {
+        ctrl: *resources.Controller,
+        log: *logging.Logger,
+        job: *resources.SnapshotAdoptionJob,
+        tid: i32 = 0,
+        fn run(ctx: *@This()) void {
+            ctx.tid = @intCast(std.os.linux.gettid());
+            var el = file.Elephant{ .ctrl = ctx.ctrl, .log = ctx.log, .ring_idx = 2 };
+            el.adoptSnapshot(ctx.job);
+        }
+    };
+    const main_tid: i32 = @intCast(std.os.linux.gettid());
+    var ctx = Ctx{ .ctrl = &f.ctrl, .log = &f.logger.logger, .job = job };
+    const thread = try std.Thread.spawn(.{}, Ctx.run, .{&ctx});
+    thread.join();
+
+    const reply = try readIndexReply(&f);
+    try testing.expectEqual(cross_task.CrossTask.SnapshotAdopted, std.meta.activeTag(reply));
+    try testing.expect(f.ctrl.test_snapshot_file_writes.load(.acquire) >= 2);
+    try testing.expect(f.ctrl.test_snapshot_syncs.load(.acquire) >= 2);
+    const io_tid = f.ctrl.test_snapshot_io_tid.load(.acquire);
+    try testing.expectEqual(ctx.tid, io_tid);
+    try testing.expect(io_tid != main_tid);
+    try expectFileLen(paths.snapshot, dump.len);
+    try expectFileLen(paths.wal, 0);
+
+    st.resync(host);
+    st.onReply(host, reply);
+    f.ctrl.snapshotAdoptionSlot(0, 0).* = null;
+    f.ctrl.releaseSnapshotAdoptionJob(job);
+}
+
+test "phase 4 index step 5 waits for the old writer, switches the pair, retries a failed copy and keeps the old WAL orphan" {
+    const testing = std.testing;
+
+    var f: AdoptionFixture = undefined;
+    try f.init(2);
+    defer f.deinit();
+    const host = f.host();
+    var st: file.State = .{};
+
+    const old_tag: u128 = 0x40;
+    const state_y: u128 = 0x70;
+    try f.ctrl.ensureIndexDir(0);
+    const old_paths = try f.paths(0, old_tag);
+    defer adoptionPathsDeinit(&f, old_paths);
+    const old_snapshot_path = old_paths.snapshot;
+    try writeRawFile(old_snapshot_path, "old-snapshot");
+    const old_writer = try openPairWriter(&f.ctrl, 0, 0, old_tag);
+    const old_fd = res_handle.borrow(&old_writer.fd);
+
+    // One flushed buffer, then one filled buffer still awaiting its flush:
+    // step 5 must drain the old writer's flush/in-flight completion first.
+    var data: [1006]u8 = undefined;
+    @memset(&data, 0x21);
+    try old_writer.write(old_tag + 1, old_tag, &data);
+    flushWriterToFile(old_writer);
+    @memset(&data, 0x22);
+    try old_writer.write(old_tag + 2, old_tag + 1, &data);
+    try testing.expect(old_writer.isQuiet());
+    try testing.expectEqual(@as(u64, 1), old_writer.flushed_upto);
+
+    try f.ctrl.rewriteRegistry(0, .{
+        .host_idx = 0,
+        .snapshot_path = old_paths.snapshot,
+        .wal_path = old_paths.wal,
+        .state = old_tag,
+    });
+
+    const dump = try adoptionDump(&f.ctrl, state_y, "step5");
+    defer testing.allocator.free(dump);
+    const header = adoptionHeader(0, 0, state_y, dump.len);
+    const new_paths = try f.paths(0, state_y);
+    defer adoptionPathsDeinit(&f, new_paths);
+
+    try testing.expectEqual(
+        file.State.AdoptionStartResult.started,
+        st.startAdoption(host, 0, header, dump),
+    );
+    const job = f.ctrl.snapshotAdoptionSlot(0, 0).*.?;
+    defer {
+        f.ctrl.snapshotAdoptionSlot(0, 0).* = null;
+        f.ctrl.releaseSnapshotAdoptionJob(job);
+    }
+
+    const task = try popElephantCrossTask(&f);
+    var el = f.elephant();
+    switch (task) {
+        .SnapshotAdopt => |req| try testing.expect(el.handle(.{ .SnapshotAdopt = req })),
+        else => unreachable,
+    }
+    const reply = try readIndexReply(&f);
+    try testing.expectEqual(cross_task.CrossTask.SnapshotAdopted, std.meta.activeTag(reply));
+    st.resync(host);
+    st.onReply(host, reply);
+    try testing.expectEqual(resources.SnapshotAdoptionPhase.switch_pending, job.phase);
+    try testing.expect(f.ctrl.snapshotAdoptionActiveFor(0, 0));
+    try testing.expect(job.slot_held);
+    try testing.expectEqual(@as(u8, 1), pairMark(&f.ctrl, 0, 0).snapshot_in_progress);
+    try testing.expectEqual(state_y, pairMark(&f.ctrl, 0, 0).target_state);
+
+    // First pump kicks the old writer's pending flush; no switch yet.
+    st.pumpAdoptions(host);
+    try testing.expectEqual(resources.SnapshotAdoptionPhase.switch_pending, job.phase);
+    try testing.expectEqual(old_writer, f.ctrl.wal_writers[0].?);
+    try testing.expect(job.switch_writer == null);
+    try testing.expect(f.ctrl.snapshotAdoptionActiveFor(0, 0));
+
+    // Drain the flush completion through the existing ring machinery.
+    var saw_completion = false;
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    while (!saw_completion) {
+        if (f.ctrl.rings[1].ring.popCQE()) |cqe| {
+            file.stepWindowCQE(&f.ctrl, host, &st, cqe);
+            saw_completion = true;
+            break;
+        }
+        if (zigring.monotonicNs() >= deadline) return error.FlushCompletionTimeout;
+        std.atomic.spinLoopHint();
+    }
+    try testing.expect(old_writer.isQuiet());
+
+    // A failed pair-area copy before the switch keeps the old writer and the
+    // pending retry state; the next pass succeeds.
+    f.ctrl.test_fail_adoption_pair_copy = true;
+    st.pumpAdoptions(host);
+    try testing.expectEqual(resources.SnapshotAdoptionPhase.switch_pending, job.phase);
+    try testing.expectEqual(old_writer, f.ctrl.wal_writers[0].?);
+    try testing.expect(job.switch_writer != null);
+    try testing.expect(f.ctrl.snapshotAdoptionActiveFor(0, 0));
+
+    _ = f.ctrl.test_fail_adoption_pair_copy;
+    st.pumpAdoptions(host);
+    try testing.expectEqual(resources.SnapshotAdoptionPhase.switched, job.phase);
+    try testing.expect(!f.ctrl.snapshotAdoptionActiveFor(0, 0));
+    try testing.expect(!job.slot_held);
+    try testing.expect(job.switch_writer == null);
+    try testing.expectEqual(@as(u8, 0), pairMark(&f.ctrl, 0, 0).snapshot_in_progress);
+    const new_writer = f.ctrl.wal_writers[0].?;
+    try testing.expect(new_writer != old_writer);
+    try testing.expectEqual(state_y, new_writer.tag);
+    try testing.expectEqual(state_y, new_writer.head);
+    try testing.expect(file.fdIsClosed(old_fd));
+    try testing.expectEqual(@as(usize, 0), f.ctrl.snapshot_slots.inUseCount());
+
+    const old_bytes_after_switch = try readRawFile(old_paths.wal);
+    defer testing.allocator.free(old_bytes_after_switch);
+    try testing.expect(old_bytes_after_switch.len != 0);
+
+    // The pair writer now writes the new tagged WAL; the old WAL file stays
+    // untouched as an orphan.
+    var tail_data: [1006]u8 = undefined;
+    @memset(&tail_data, 0x55);
+    try new_writer.write(state_y + 1, state_y, &tail_data);
+    flushWriterToFile(new_writer);
+    try expectFileBytes(old_paths.wal, old_bytes_after_switch);
+    const new_wal_bytes = try readRawFile(new_paths.wal);
+    defer testing.allocator.free(new_wal_bytes);
+    try testing.expect(new_wal_bytes.len != 0);
+}
+
+test "phase 4 queued adoption retries dispatch after cross-task backpressure" {
+    const testing = std.testing;
+
+    var f: AdoptionFixture = undefined;
+    try f.init(2);
+    defer f.deinit();
+    const host = f.host();
+    var st: file.State = .{};
+
+    const state_y: u128 = 0xa0;
+    const dump = try adoptionDump(&f.ctrl, state_y, "queued-dispatch");
+    defer testing.allocator.free(dump);
+    const header = adoptionHeader(0, 0, state_y, dump.len);
+    const paths = try f.paths(0, state_y);
+    defer adoptionPathsDeinit(&f, paths);
+
+    // Fill every cross-task slot so the first dispatch is refused.
+    const free_cross = f.ctrl.cross_slots.freeCount();
+    const held = try testing.allocator.alloc(u32, free_cross);
+    defer testing.allocator.free(held);
+    var acquired: usize = 0;
+    while (acquired < held.len) : (acquired += 1) {
+        held[acquired] = try f.ctrl.cross_slots.acquire();
+    }
+    try testing.expectEqual(@as(usize, 0), f.ctrl.cross_slots.freeCount());
+
+    try testing.expectEqual(
+        file.State.AdoptionStartResult.started,
+        st.startAdoption(host, 0, header, dump),
+    );
+    const job = f.ctrl.snapshotAdoptionSlot(0, 0).*.?;
+    defer {
+        f.ctrl.snapshotAdoptionSlot(0, 0).* = null;
+        f.ctrl.releaseSnapshotAdoptionJob(job);
+    }
+    try testing.expectEqual(resources.SnapshotAdoptionPhase.queued, job.phase);
+    try testing.expect(f.ctrl.rings[2].ring.popCQE() == null);
+    try testing.expect(!pathExists(paths.snapshot));
+    try testing.expect(!pathExists(paths.wal));
+
+    // One slot returns; the next pass dispatches the queued request once.
+    f.ctrl.cross_slots.release(held[0]);
+    var i: usize = 1;
+    while (i < held.len) : (i += 1) f.ctrl.cross_slots.release(held[i]);
+    st.pumpAdoptions(host);
+    try testing.expectEqual(resources.SnapshotAdoptionPhase.elephant, job.phase);
+    const task = try popElephantCrossTask(&f);
+    switch (task) {
+        .SnapshotAdopt => |req| try testing.expectEqual(@intFromPtr(job), req.job),
+        else => return error.UnexpectedTask,
+    }
+}
+
+test "phase 4 active adoption defers a local snapshot tick" {
+    const testing = std.testing;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var cfg = try file.testConfig(dir, 1, 1, .{
+        .size_barrier = config.mib(1),
+        .interval = config.seconds(1),
+        .slots = 2,
+        .registry_keep = 8,
+    });
+    var ctrl: resources.Controller = undefined;
+    try ctrl.init(testing.allocator, &cfg);
+    defer ctrl.deinit();
+    try ctrl.initRing(1, 1);
+    defer ctrl.rings[1].deinit();
+    try ctrl.initRing(2, 1);
+    defer ctrl.rings[2].deinit();
+
+    const logger = try ctrl.getLogger(1);
+    defer file.dropTestLogger(&ctrl, logger);
+
+    try ctrl.ensureIndexDir(0);
+    try testWriter(&ctrl, 0, 0x300, 1300, 1000);
+
+    var sets = [_]state.IndexState{undefined};
+    try ctrl.initIndexState(&sets[0]);
+    defer ctrl.deinitIndexState(&sets[0]);
+    sets[0].state = 0x301;
+
+    const host = file.testHost(&ctrl, 1, logger, &sets);
+    var st: file.State = .{};
+
+    const k = try ctrl.snapshot_slots.acquire();
+    const adoption = try ctrl.mintSnapshotAdoptionJob(0, 0, 1, k, 0x777, &.{});
+    ctrl.snapshotAdoptionSlot(0, 0).* = adoption;
+    defer {
+        ctrl.snapshotAdoptionSlot(0, 0).* = null;
+        ctrl.releaseSnapshotAdoptionJob(adoption);
+    }
+    ctrl.snapshot_slots.at(k).* = .{ .status = .in_flight, .job = @intFromPtr(adoption) };
+    adoption.phase = .elephant;
+
+    const free_before = ctrl.snapshot_slots.freeCount();
+    st.tickPass(host);
+    try testing.expectEqual(@as(u32, 1), st.ticks);
+    try testing.expect(st.procedure == null);
+    try testing.expect(st.pending_push == null);
+    try testing.expectEqual(free_before, ctrl.snapshot_slots.freeCount());
+    try testing.expect(ctrl.rings[2].ring.popCQE() == null);
+
+    // Switched on disk but not yet installed in memory: the local tick must
+    // still wait so it cannot tag the old data set over the committed line.
+    adoption.phase = .switched;
+    st.tickPass(host);
+    try testing.expectEqual(@as(u32, 2), st.ticks);
+    try testing.expect(st.procedure == null);
+    try testing.expectEqual(free_before, ctrl.snapshot_slots.freeCount());
+    try testing.expect(ctrl.rings[2].ring.popCQE() == null);
+}
+
+test "phase 4 restart after commit recovers through the adoption mark over a full unflushed old buffer" {
+    const testing = std.testing;
+
+    var f: StartupPmem = undefined;
+    try f.init(1);
+    defer f.deinit();
+
+    const old_tag: u128 = 0x60;
+    const new_tag: u128 = 0x70;
+
+    try f.ctrl.ensureIndexDir(0);
+    const dir = try f.ctrl.indexDirPath(0);
+    defer testing.allocator.free(dir);
+    const old_snapshot = try wal.snapshotPath(testing.allocator, dir, 0, 0, old_tag);
+    defer testing.allocator.free(old_snapshot);
+    const old_wal = try wal.walPath(testing.allocator, dir, 0, 0, old_tag);
+    defer testing.allocator.free(old_wal);
+    const new_snapshot = try wal.snapshotPath(testing.allocator, dir, 0, 0, new_tag);
+    defer testing.allocator.free(new_snapshot);
+    const new_wal = try wal.walPath(testing.allocator, dir, 0, 0, new_tag);
+    defer testing.allocator.free(new_wal);
+
+    {
+        try f.ctrl.initRing(1, 1);
+        defer f.ctrl.rings[1].deinit();
+        const logger = try f.ctrl.getLogger(1);
+        defer f.ctrl.releaseLogger(logger);
+
+        try writeRawFile(old_snapshot, "old-snapshot");
+        try f.ctrl.rewriteRegistry(0, .{
+            .host_idx = 0,
+            .snapshot_path = old_snapshot,
+            .wal_path = old_wal,
+            .state = old_tag,
+        });
+
+        const old_writer = try openPairWriter(&f.ctrl, 0, 0, old_tag);
+        // Exactly one full buffer, left unflushed: the pair battery has a
+        // filled ordinal-0 line while the old WAL file is still empty.
+        var old_data: [1006]u8 = undefined;
+        @memset(&old_data, 0x33);
+        try old_writer.write(old_tag + 1, old_tag, &old_data);
+        try testing.expectEqual(@as(u64, 1), old_writer.current);
+        try testing.expectEqual(@as(u64, 0), (try res_handle.fileSize(res_handle.borrow(&old_writer.fd))));
+
+        const dump = try adoptionDump(&f.ctrl, new_tag, "mark-recovery");
+        defer testing.allocator.free(dump);
+        const k = try f.ctrl.snapshot_slots.acquire();
+        const job = try f.ctrl.mintSnapshotAdoptionJob(0, 0, 1, k, new_tag, dump);
+        f.ctrl.snapshotAdoptionSlot(0, 0).* = job;
+        f.ctrl.snapshot_slots.at(k).* = .{ .status = .in_flight, .job = @intFromPtr(job) };
+
+        var el = file.Elephant{ .ctrl = &f.ctrl, .log = &logger.logger, .ring_idx = 1 };
+        el.adoptSnapshot(job);
+        const reply = try file.recvReply(&f.ctrl, file.replyDeadline());
+        try testing.expectEqual(cross_task.CrossTask.SnapshotAdopted, std.meta.activeTag(reply));
+        try testing.expect(job.committed);
+        const mark = pairMark(&f.ctrl, 0, 0);
+        try testing.expectEqual(@as(u8, 1), mark.snapshot_in_progress);
+        try testing.expectEqual(new_tag, mark.target_state);
+        try testing.expectEqual(@as(u16, @intCast(k)), mark.new_wal_buffer_idx);
+
+        // Crash after the commit, before index step 5: the old writer still
+        // owns the pair and its WAL is still empty.
+        try testing.expectEqual(old_writer, f.ctrl.wal_writers[0].?);
+        try testing.expectEqual(@as(u64, 0), (try res_handle.fileSize(res_handle.borrow(&old_writer.fd))));
+    }
+
+    try f.reopen();
+    try f.ctrl.initRing(1, 1);
+    defer f.ctrl.rings[1].deinit();
+    const logger2 = try f.ctrl.getLogger(1);
+    defer f.ctrl.releaseLogger(logger2);
+
+    var st: state.IndexState = undefined;
+    try f.ctrl.initIndexState(&st);
+    defer f.ctrl.deinitIndexState(&st);
+    try file.recoverPair(&f.ctrl, &f.ctrl.rings[1], &logger2.logger, 0, 0, &st);
+
+    try testing.expectEqual(new_tag, st.state);
+    try testing.expect(st.sessions.get(new_tag) != null);
+    const writer = f.ctrl.wal_writers[0].?;
+    try testing.expectEqual(new_tag, writer.tag);
+    try testing.expectEqual(new_tag, writer.head);
+    try testing.expectEqual(@as(u64, 0), writer.current);
+    try testing.expectEqual(@as(u64, 0), writer.cursor);
+    try testing.expectEqual(@as(u8, 0), pairMark(&f.ctrl, 0, 0).snapshot_in_progress);
+    try expectFileLen(old_wal, 0);
+    try expectFileLen(new_wal, 0);
+    const entries = (try f.ctrl.loadRegistry(0)).?;
+    defer f.ctrl.freeRegistry(entries);
+    try testing.expectEqual(new_tag, resources.Controller.lastLineFor(entries, 0).?.state);
 }

@@ -2834,3 +2834,100 @@ test "the delivery list finds, removes and bounds its attempts" {
     }
     try testing.expectEqual(@as(?*file.Delivery, null), pool.addDelivery(session));
 }
+
+test "phase 5 installLogPersistedReplace clears old sections keeps bases monotonic and rejects corrupt atomically" {
+    var ctx: file.TestController = .{};
+    try ctx.init();
+    defer ctx.deinit();
+
+    var dest = try ctx.ctrl.initConsensus(2, 4);
+    defer ctx.ctrl.deinitConsensus(&dest);
+
+    const old_registry = [_]state.IsolationRecord{
+        .{ .host = 1, .epoch = 2, .slice = 30, .decided = true },
+    };
+    const old_members = [_]u128{ 31, 32 };
+    const old_parked = [_]state.ChainMember{.{ .host = 1, .slice = 33 }};
+    const old_chains = [_]state.ChainPersisted{
+        .{
+            .key = .{ .lost_host = 1, .epoch = 2 },
+            .terminal = 30,
+            .last_host = 0,
+            .last_state = 32,
+            .members = &old_members,
+            .parked = &old_parked,
+        },
+    };
+    const old_persisted: state.LogPersisted = .{ .registry = &old_registry, .chains = &old_chains };
+    try ctx.ctrl.installLogPersisted(dest.logs, 0, &old_persisted);
+
+    var old_frontier = [_]u128{ 40, 41 };
+    try ctx.ctrl.installBase(&dest.logs[1], 50, &old_frontier);
+
+    const new_registry = [_]state.IsolationRecord{
+        .{ .host = 0, .epoch = 4, .slice = 60, .decided = false },
+    };
+    const new_members = [_]u128{61};
+    const new_parked = [_]state.ChainMember{.{ .host = 1, .slice = 62 }};
+    const new_chains = [_]state.ChainPersisted{
+        .{
+            .key = .{ .lost_host = 0, .epoch = 4 },
+            .terminal = 60,
+            .last_host = 1,
+            .last_state = 61,
+            .members = &new_members,
+            .parked = &new_parked,
+        },
+    };
+    var new_frontier = [_]u128{ 70, 71 };
+    const bases = [_]state.BaseEntry{
+        // Host 0 has no base yet: installed.
+        .{ .host = 0, .base = .{ .slice = 20, .frontier = &new_frontier } },
+        // Host 1's local base is newer: monotonic installBase keeps it.
+        .{ .host = 1, .base = .{ .slice = 10, .frontier = &new_frontier } },
+    };
+    var persisted: state.LogPersisted = .{
+        .registry = &new_registry,
+        .chains = &new_chains,
+        .bases = &bases,
+    };
+
+    try ctx.ctrl.installLogPersistedReplace(dest.logs, 0, &persisted);
+
+    try std.testing.expect(dest.logs[0].registry.get(.{ .host = 1, .epoch = 2 }) == null);
+    const record = dest.logs[0].registry.get(.{ .host = 0, .epoch = 4 }).?;
+    try std.testing.expectEqual(@as(u128, 60), record.slice);
+    try std.testing.expect(!record.decided);
+    try std.testing.expect(dest.logs[0].chains.get(.{ .lost_host = 1, .epoch = 2 }) == null);
+    const chain = dest.logs[0].chains.getPtr(.{ .lost_host = 0, .epoch = 4 }).?;
+    try std.testing.expectEqualSlices(u128, &new_members, chain.members.items);
+    try std.testing.expectEqualSlices(state.ChainMember, &new_parked, chain.parked.items);
+
+    try std.testing.expectEqual(@as(u128, 20), dest.logs[0].base.?.slice);
+    try std.testing.expectEqualSlices(u128, &new_frontier, dest.logs[0].base.?.frontier);
+    try std.testing.expectEqual(@as(u128, 50), dest.logs[1].base.?.slice);
+    try std.testing.expectEqualSlices(u128, &old_frontier, dest.logs[1].base.?.frontier);
+
+    // Corrupt persisted sections fail validation before clearing anything.
+    const bad_registry = [_]state.IsolationRecord{
+        .{ .host = 9, .epoch = 0, .slice = 1 },
+    };
+    var corrupt: state.LogPersisted = .{ .registry = &bad_registry };
+    try std.testing.expectError(
+        error.CorruptInput,
+        ctx.ctrl.installLogPersistedReplace(dest.logs, 0, &corrupt),
+    );
+    try std.testing.expect(dest.logs[0].registry.get(.{ .host = 0, .epoch = 4 }) != null);
+    try std.testing.expect(dest.logs[0].chains.get(.{ .lost_host = 0, .epoch = 4 }) != null);
+
+    var bad_frontier = [_]u128{0};
+    const bad_bases = [_]state.BaseEntry{
+        .{ .host = 0, .base = .{ .slice = 99, .frontier = &bad_frontier } },
+    };
+    corrupt = .{ .bases = &bad_bases };
+    try std.testing.expectError(
+        error.CorruptInput,
+        ctx.ctrl.installLogPersistedReplace(dest.logs, 0, &corrupt),
+    );
+    try std.testing.expectEqual(@as(u128, 20), dest.logs[0].base.?.slice);
+}

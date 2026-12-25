@@ -20,6 +20,7 @@ const replay_queue = @import("replay_queue.zig");
 const cross_task = @import("cross_task.zig");
 const slots = @import("slots.zig");
 const snapshot = @import("snapshot.zig");
+const snapshot_transfer = @import("snapshot_transfer.zig");
 const cluster_transport = @import("cluster_transport.zig");
 const consensus_driver = @import("consensus_driver.zig");
 const client_protocol = @import("client_protocol.zig");
@@ -70,6 +71,10 @@ pub const Frame = struct {
     /// Set once the drain closed every link (§3.7). A hand-over that races the
     /// shutdown is then closed instead of greeted.
     links_closed: bool = false,
+    /// Snapshot transfers are canceled for both sides on shutdown and no new
+    /// snapshot phase or responder stream starts afterwards. Ordinary log
+    /// catch-up stays available during a soft drain.
+    snapshot_transfers_closed: bool = false,
     /// The snapshot procedure's policy state.
     snap: snapshot.State = .{},
     /// Set once the startup entry condition armed the per-index restart state
@@ -307,6 +312,12 @@ pub fn run(ctrl: *resources.Controller, role: resources.Role, logger: *resources
         // submit through the same ring.
         drainWindow(&frame);
         pumpPairWriters(&frame);
+        // Adoption replies arm step 5; the pump advances it outside the CQ
+        // window and retries on backpressure instead of spinning.
+        if (!frame.stopping) {
+            frame.snap.pumpAdoptions(frame.host());
+            reapSettledSnapshotAdoptions(&frame);
+        }
         // A record applied in this drain may have finalized the own restart;
         // readiness, the chain drive gate and survivor recovery follow
         // `.operational` without waiting for a wheel tick.
@@ -415,9 +426,343 @@ pub fn ownWalTailSettled(frame: *Frame) bool {
     return true;
 }
 
+/// Phase 4 gate helper for callers (Phase 5 snapshot install): true while the
+/// pair's durable adoption is pending or committed-but-not-switched.
+pub fn snapshotInstallBlocked(frame: *const Frame, host_idx: u8) bool {
+    return frame.ctrl.snapshotAdoptionActiveFor(host_idx, frame.index_idx);
+}
+
+/// Outcome of the Phase 5 in-memory snapshot install entry point. Every
+/// rejection happens before any local state, log or runtime mutation.
+pub const SnapshotInstallResult = enum {
+    installed,
+    stale_state,
+    older_epoch,
+    header_mismatch,
+    applied_len_mismatch,
+    corrupt_dump,
+    unsupported_version,
+    out_of_memory,
+    adoption_pending,
+    own_state_busy,
+    invalid_target,
+
+    /// The stable diagnostic string the requester/catch-up vocabulary uses.
+    pub fn diag(self: SnapshotInstallResult) []const u8 {
+        return switch (self) {
+            .installed => "installed",
+            .own_state_busy => "own_state_busy",
+            .stale_state, .older_epoch, .header_mismatch, .applied_len_mismatch => "stale",
+            .corrupt_dump, .unsupported_version => "corrupt_dump",
+            .out_of_memory => "out_of_memory",
+            .adoption_pending => "adoption_pending",
+            .invalid_target => "invalid_target",
+        };
+    }
+
+    pub fn isStale(self: SnapshotInstallResult) bool {
+        return switch (self) {
+            .stale_state, .older_epoch, .header_mismatch, .applied_len_mismatch => true,
+            else => false,
+        };
+    }
+};
+
+/// Whether replacing the own data set is unsafe: active local sessions,
+/// pending client ops, queued answers, `.riding` deliveries or any live
+/// timing-wheel entry still reference it. The clean restart window before the
+/// client gate opens passes.
+pub fn ownHostStateBusy(frame: *const Frame) bool {
+    const own = ownHost(frame);
+    if (own < frame.data_sets.len and frame.data_sets[own].sessions.count() != 0) return true;
+    if (frame.pool) |pool| {
+        if (pool.pending_ops_len != 0) return true;
+        if (pool.answer_len != 0) return true;
+        for (pool.deliveries[0..pool.delivery_len]) |*delivery| {
+            if (delivery.stage == .riding) return true;
+        }
+    }
+    if (frame.ring.wheel) |wheel| {
+        if (!wheel.isEmpty()) return true;
+    }
+    return false;
+}
+
+/// Whether the newly installed snapshot leaves a known log gap: a retained
+/// local record slice above Y, a requester target above Y, or a seen position
+/// beyond the ring tail. Used only to decide whether ordinary log catch-up
+/// must be queued immediately after install.
+fn snapshotInstallGapRemains(frame: *const Frame, host_idx: u8, state_y: u128) bool {
+    const logic = frame.logic orelse return false;
+    if (host_idx >= logic.logs.len) return false;
+    const log = &logic.logs[host_idx];
+    if (log.known_high >= log.status.tail and log.status.tail != 0) return true;
+    if (frame.requester) |req_state| {
+        if (host_idx < req_state.logs.len) {
+            const rq = &req_state.logs[host_idx];
+            if (rq.to_state_id > state_y) return true;
+            if (rq.last_out_of_date_state_id > state_y) return true;
+            if (rq.from_state_id > state_y) return true;
+        }
+    }
+    const first = if (log.status.tail > log.ring.slots.len)
+        log.status.tail - log.ring.slots.len
+    else
+        1;
+    var pos = first;
+    while (pos < log.status.tail) : (pos += 1) {
+        if (log.ring.retainedAt(pos)) |entry| {
+            if (entry.slice > state_y) return true;
+        }
+    }
+    return false;
+}
+
+/// Keeps the requester in ordinary log catch-up after an install rejection:
+/// the snapshot attempt is stale, so its log session is cancelled and the
+/// ordinary OP_DELIVER_LOG request is queued from the unchanged applied
+/// frontier. No local state or log is mutated.
+fn resumeOrdinaryCatchUpAfterInstallFailure(
+    frame: *Frame,
+    host_idx: u8,
+    result: SnapshotInstallResult,
+) void {
+    if (host_idx >= frame.data_sets.len) return;
+    if (requesterLogFor(frame, host_idx, true)) |rq| {
+        rq.setDiag(result.diag());
+        rq.session = .{};
+        rq.wanted = true;
+        rq.completed = false;
+        rq.next_attempt_ns = 0;
+        rq.round_started = false;
+        rq.round_exhausted = false;
+        rq.tried = catchUpBitsEmpty();
+        rq.out_of_date = catchUpBitsEmpty();
+        rq.all_out_of_date = false;
+        rq.strict_after_reset = true;
+        rq.failure_emitted_cursor = appliedSliceOf(frame, host_idx);
+        clearFailureDedup(rq);
+    }
+}
+
+/// Preconditions for `installLoadedSnapshot`: target/header agreement, the
+/// adoption gate, shared state precheck (diagonal frontier, epoch/terminal,
+/// applied-vector length), consensus-section structural validation and the
+/// own-host busy gate. Pure inspection: no mutation and no allocation.
+fn checkSnapshotInstall(
+    frame: *Frame,
+    host_idx: u8,
+    header: snapshot_transfer.Header,
+    loaded: *const resources.Controller.LoadedIndex,
+) SnapshotInstallResult {
+    const logic = frame.logic orelse return .invalid_target;
+    const hosts = frame.ctrl.cfg.wal.hosts();
+    if (host_idx >= hosts or host_idx >= frame.data_sets.len or host_idx >= logic.logs.len) {
+        return .invalid_target;
+    }
+    if (header.host_idx != host_idx or header.index_idx != frame.index_idx or header.state == 0) {
+        return .header_mismatch;
+    }
+    if (snapshotInstallBlocked(frame, host_idx)) return .adoption_pending;
+    switch (state.snapshotPrecheck(
+        &frame.data_sets[host_idx],
+        host_idx,
+        header.state,
+        loaded.st.applied.len,
+        hosts,
+    )) {
+        .ok => {},
+        .stale_state => return .stale_state,
+        .older_epoch => return .older_epoch,
+        .applied_len_mismatch => return .applied_len_mismatch,
+    }
+    frame.ctrl.validateLogPersisted(logic.logs.len, &loaded.log) catch return .corrupt_dump;
+    if (host_idx == ownHost(frame) and ownHostStateBusy(frame)) return .own_state_busy;
+    return .installed;
+}
+
+/// Releases the completed adoption job after a successful in-memory install.
+/// Only a `.switched` job is completed; active/failed attempts stay untouched.
+fn releaseCompletedAdoptionJob(frame: *Frame, host_idx: u8) void {
+    const slot = frame.ctrl.snapshotAdoptionSlot(host_idx, frame.index_idx);
+    const job = slot.* orelse return;
+    if (job.phase != .switched) return;
+    slot.* = null;
+    frame.ctrl.releaseSnapshotAdoptionJob(job);
+}
+
+/// Clears one log host's snapshot requester transfer and frees its dump and
+/// log-phase buffers. The ordinary log reassembly buffer is left untouched;
+/// install post-processing clears this after the reset generation folded the
+/// old session.
+fn clearSnapshotRequesterState(frame: *Frame, host_idx: u8) void {
+    const req_state = frame.requester orelse return;
+    if (host_idx >= req_state.logs.len) return;
+    clearSnapshotTransfer(frame, &req_state.logs[host_idx]);
+}
+
+/// Phase 5 install entry point once the dump is already loaded. Consumes
+/// `loaded` on every path: on success its data set is moved into
+/// `data_sets[host_idx]` (preserving the `states[host_idx]` pointer) and its
+/// consensus sections are copied; on failure both halves are freed. The
+/// caller must not call `deinitLoadedIndex` afterwards.
+pub fn installLoadedSnapshot(
+    frame: *Frame,
+    host_idx: u8,
+    header: snapshot_transfer.Header,
+    loaded: *resources.Controller.LoadedIndex,
+) SnapshotInstallResult {
+    const precheck = checkSnapshotInstall(frame, host_idx, header, loaded);
+    if (precheck != .installed) {
+        frame.ctrl.deinitLoadedIndex(loaded);
+        conditionallyRecordInstallFailure(frame, host_idx, precheck);
+        return precheck;
+    }
+
+    const gap_remains = snapshotInstallGapRemains(frame, host_idx, header.state);
+    const had_requester = if (frame.requester) |req_state|
+        (host_idx < req_state.logs.len and
+            (req_state.logs[host_idx].wanted or
+                req_state.logs[host_idx].session.active or
+                req_state.logs[host_idx].snapshot.active or
+                req_state.logs[host_idx].completed))
+    else
+        false;
+
+    // Apply the diagonal Y and keep the other horizon components from
+    // regressing: componentwise max with the old local vector.
+    const old_applied = frame.data_sets[host_idx].applied;
+    for (loaded.st.applied, 0..) |*component, i| {
+        if (i == host_idx) {
+            component.* = header.state;
+        } else if (i < old_applied.len and old_applied[i] > component.*) {
+            component.* = old_applied[i];
+        }
+    }
+    loaded.st.state = header.state;
+
+    const logic = frame.logic.?;
+    logic.installSnapshotSections(host_idx, &loaded.log) catch |err| {
+        frame.ctrl.deinitLoadedIndex(loaded);
+        const result: SnapshotInstallResult = switch (err) {
+            error.OutOfMemory => .out_of_memory,
+            else => .corrupt_dump,
+        };
+        conditionallyRecordInstallFailure(frame, host_idx, result);
+        return result;
+    };
+
+    // Move the data set into the existing slot, preserving pointer identity.
+    frame.ctrl.replaceIndexState(&frame.data_sets[host_idx], &loaded.st);
+    frame.ctrl.freeLogPersisted(&loaded.log);
+
+    // Success post-processing: release the completed adoption job, cancel old
+    // requester/responder sessions through the reset generation, clear
+    // snapshot requester state, and resume or complete ordinary catch-up.
+    releaseCompletedAdoptionJob(frame, host_idx);
+    syncCatchUpLogResets(frame);
+    clearSnapshotRequesterState(frame, host_idx);
+    if (gap_remains) {
+        if (requesterLogFor(frame, host_idx, true)) |rq| {
+            rq.completed = false;
+            rq.resume_after_snapshot = true;
+            rq.setDiag("snapshot_installed");
+        }
+        queueCatchUpLog(frame, host_idx);
+    } else if (had_requester) {
+        if (requesterLogFor(frame, host_idx, false)) |rq| {
+            completeRequester(frame, host_idx, rq, zigring.monotonicNs());
+        }
+    } else if (requesterLogFor(frame, host_idx, false)) |rq| {
+        rq.wanted = false;
+        rq.completed = true;
+        rq.session = .{};
+    }
+    return .installed;
+}
+
+fn conditionallyRecordInstallFailure(
+    frame: *Frame,
+    host_idx: u8,
+    result: SnapshotInstallResult,
+) void {
+    if (result == .installed or result == .adoption_pending) return;
+    if (host_idx == ownHost(frame) and result == .own_state_busy) {
+        frame.logger.logger.warn("snapshot install rejected: own_state_busy", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = host_idx,
+            .index_idx = frame.index_idx,
+        });
+    }
+    if (result.isStale() or result == .own_state_busy) {
+        resumeOrdinaryCatchUpAfterInstallFailure(frame, host_idx, result);
+        if (result == .own_state_busy) {
+            if (requesterLogFor(frame, host_idx, false)) |rq| {
+                // Retry the delayed install after a bounded backoff rather
+                // than spinning every wheel pass on the same busy predicate.
+                rq.next_attempt_ns = zigring.monotonicNs() +% rq.backoff_ns;
+                rq.backoff_ns = nextBackoff(rq.backoff_ns);
+            }
+        }
+    }
+}
+
+/// Loads and installs an adopted snapshot dump. Validates the target header
+/// and byte length before loading; the loaded state is consumed on every path.
+pub fn installAdoptedSnapshot(
+    frame: *Frame,
+    host_idx: u8,
+    header: snapshot_transfer.Header,
+    dump_bytes: []const u8,
+) SnapshotInstallResult {
+    if (frame.logic == null) return .invalid_target;
+    const hosts = frame.ctrl.cfg.wal.hosts();
+    if (host_idx >= hosts or host_idx >= frame.data_sets.len) return .invalid_target;
+    if (header.host_idx != host_idx or header.index_idx != frame.index_idx or header.state == 0) {
+        conditionallyRecordInstallFailure(frame, host_idx, .header_mismatch);
+        return .header_mismatch;
+    }
+    snapshot_transfer.validateCompleteLength(header, dump_bytes.len) catch {
+        conditionallyRecordInstallFailure(frame, host_idx, .header_mismatch);
+        return .header_mismatch;
+    };
+    if (snapshotInstallBlocked(frame, host_idx)) return .adoption_pending;
+
+    var loaded = frame.ctrl.loadIndexState(dump_bytes) catch |err| {
+        const result: SnapshotInstallResult = switch (err) {
+            error.OutOfMemory => .out_of_memory,
+            error.UnsupportedVersion => .unsupported_version,
+            else => .corrupt_dump,
+        };
+        conditionallyRecordInstallFailure(frame, host_idx, result);
+        return result;
+    };
+    return installLoadedSnapshot(frame, host_idx, header, &loaded);
+}
+
+/// Installs the dump owned by a completed adoption job. The job must be in
+/// `.switched`; its handle/header fields must match the target. On success the
+/// job is released by the install post-processing.
+pub fn installAdoptedSnapshotFromJob(
+    frame: *Frame,
+    host_idx: u8,
+    header: snapshot_transfer.Header,
+    job: *resources.SnapshotAdoptionJob,
+) SnapshotInstallResult {
+    if (job.phase != .switched) return .adoption_pending;
+    if (job.host_idx != host_idx or job.index_idx != frame.index_idx or
+        job.tag != header.state or
+        job.dump.len != @as(usize, @intCast(header.dump_len)))
+    {
+        conditionallyRecordInstallFailure(frame, host_idx, .header_mismatch);
+        return .header_mismatch;
+    }
+    return installAdoptedSnapshot(frame, host_idx, header, job.dump);
+}
+
 /// Whether a soft-draining index satisfies every report condition: no active
-/// session, no `.riding` delivery, no unfinished snapshot procedure and no
-/// unflushed WAL tail on its own writers.
+/// session, no `.riding` delivery, no unfinished snapshot procedure, no active
+/// adoption and no unflushed WAL tail on its own writers.
 pub fn softDrainReady(frame: *Frame) bool {
     if (!frame.soft_draining) return false;
     if (localSet(frame)) |st| {
@@ -427,6 +772,7 @@ pub fn softDrainReady(frame: *Frame) bool {
     if (frame.snap.procedure != null) return false;
     if (frame.snap.pending_push != null) return false;
     if (frame.snap.window != null) return false;
+    if (frame.ctrl.snapshotAdoptionsActiveForIndex(frame.index_idx)) return false;
     return ownWalTailSettled(frame);
 }
 
@@ -520,15 +866,21 @@ fn onShutdownDemand(frame: *Frame, kind: cqe_view.ShutdownKind, res: i32) void {
         .soft => {
             if (frame.soft_draining) return;
             frame.soft_draining = true;
+            frame.snapshot_transfers_closed = true;
+            cancelActiveSnapshotTransfers(frame);
             frame.ctrl.setAccepting(frame.index_idx, false);
             frame.logger.logger.info("index soft shutdown", .{ .ring_idx = frame.ring_idx });
         },
         .hard => {
             if (frame.stopping) return;
             frame.stopping = true;
+            frame.snapshot_transfers_closed = true;
+            cancelActiveSnapshotTransfers(frame);
             // The process is coming down: drop any waiting snapshot procedure
-            // without awaiting a reply the elephant will not send.
+            // and queued unstarted adoption without awaiting a reply the
+            // elephant will not send; in-flight adoption stays for exit/recovery.
             frame.snap.abandonProcedure(frame.host());
+            frame.snap.abandonAdoptions(frame.host());
             frame.logger.logger.info("index hard shutdown", .{ .ring_idx = frame.ring_idx });
         },
         // `MSG_RING` hands the sender's `msg_result` over verbatim, so an
@@ -3970,9 +4322,9 @@ pub fn dispatchFrame(
 }
 
 /// Transport-class frames: catch-up requests, responses, and commits drive
-/// the requester/responder, and snapshot transfer is deferred with a
-/// diagnostic reply. Reserved transport codes are consumed with a warning so
-/// no frame stalls a link.
+/// the requester/responder, and snapshot requests select a pinned source for
+/// the responder session. Reserved transport codes are consumed with a warning
+/// so no frame stalls a link.
 fn onTransportFrame(
     frame: *Frame,
     entry: *cluster_transport.LinkEntry,
@@ -3984,9 +4336,8 @@ fn onTransportFrame(
         cluster_transport.OP_DELIVER_LOG_RESPONSE => return onDeliverLogResponseFrame(frame, entry, bytes),
         cluster_transport.OP_DELIVER_LOG_COMMIT => return onDeliverLogCommitFrame(frame, entry, bytes),
         cluster_transport.OP_DELIVER_SNAPSHOT => return onDeliverSnapshotFrame(frame, entry, bytes),
-        cluster_transport.OP_DELIVER_SNAPSHOT_RESPONSE,
-        cluster_transport.OP_DELIVER_SNAPSHOT_COMMIT,
-        => return onUnexpectedSnapshotFrame(frame, entry, bytes, op),
+        cluster_transport.OP_DELIVER_SNAPSHOT_COMMIT => return onDeliverSnapshotCommitFrame(frame, entry, bytes),
+        cluster_transport.OP_DELIVER_SNAPSHOT_RESPONSE => return onDeliverSnapshotResponseFrame(frame, entry, bytes),
         else => {
             frame.logger.logger.warn("reserved transport op code ignored", .{
                 .ring_idx = frame.ring_idx,
@@ -4007,6 +4358,8 @@ const responder_diag_wal_read_error = "wal_read_error";
 const responder_diag_send_pressure = "send_pressure";
 const responder_diag_source_unavailable = "source_unavailable";
 const responder_diag_registry_error = "registry_read_error";
+const responder_diag_no_snapshot = "no_snapshot";
+const responder_diag_snapshot_read_error = "snapshot_read_error";
 
 /// The history source a responder session reads from. Chosen per request and
 /// runtime-only: the live in-memory ring while resident, else the durable
@@ -4034,14 +4387,74 @@ const ResponderSession = struct {
     pending_diag_seq: u32 = 0,
 };
 
+/// One responder session for a `(link, log_host)` snapshot transfer. The
+/// registry line, WAL tag, and open snapshot descriptor are pinned at session
+/// start so neither a newer registry line nor a concurrent local snapshot
+/// procedure can change an already-started transfer. Runtime-only and never
+/// persisted or snapshotted.
+pub const SnapshotResponderSession = struct {
+    active: bool = false,
+    seq_id: u32 = 0,
+    awaiting_commit: bool = false,
+    /// The committed registry line's `state = Y` and `wal_path`, plus the tag
+    /// parsed from that path.
+    state: u128 = 0,
+    wal_path: ?[]u8 = null,
+    tag: u128 = 0,
+    /// Pinned descriptor of the snapshot dump; closed on every session
+    /// cleanup path.
+    snapshot_fd: res_handle.FileHandle = .{},
+    dump_len: u64 = 0,
+    /// The fixed header and header/data/log cursor state Phase 3 drives.
+    header: snapshot_transfer.Header = .{
+        .host_idx = 0,
+        .index_idx = 0,
+        .state = 0,
+        .dump_len = 0,
+    },
+    phase: snapshot_transfer.Phase = .header,
+    dump_cursor: snapshot_transfer.DumpCursor = .{ .dump_len = 0, .offset = 0 },
+    /// Length of the data chunk currently in flight. Set only after a
+    /// successful send and consumed by the matching commit when advancing the
+    /// cursor, so a backpressured send never moves the offset.
+    pending_chunk_len: usize = 0,
+    /// A matching commit was accepted and the next response still has to be
+    /// submitted. The visible phase/seq/cursor stay at the previous exchange
+    /// until that next send succeeds, so backpressure at a commit never
+    /// advances the session.
+    next_pending: bool = false,
+    /// The request frame itself is being replayed after send backpressure;
+    /// the replay resumes the pinned session instead of restarting at seq 0.
+    request_retry: bool = false,
+    /// Source failure reply waiting for `sendFrame`: a backpressure retry
+    /// resends this exact diagnostic instead of re-selecting or duplicating
+    /// the failure.
+    pending_failure: ?[]const u8 = null,
+    pending_failure_seq: u32 = 0,
+    /// Test-only seam: makes the next snapshot response send report a
+    /// terminal failure.
+    test_send_failure: bool = false,
+};
+
 /// The runtime blob attached to a LinkEntry: one session per local log host.
 const ResponderLinkState = struct {
     sessions: []ResponderSession,
+    snapshots: ?[]SnapshotResponderSession = null,
 };
+
+fn cleanupSnapshotSession(allocator: std.mem.Allocator, session: *SnapshotResponderSession) void {
+    _ = res_handle.close(&session.snapshot_fd);
+    if (session.wal_path) |path| allocator.free(path);
+    session.* = .{};
+}
 
 fn responderLinkDeinit(allocator: std.mem.Allocator, slot: *?*anyopaque) void {
     const raw = slot.* orelse return;
     const link_state: *ResponderLinkState = @ptrCast(@alignCast(raw));
+    if (link_state.snapshots) |snapshots| {
+        for (snapshots) |*session| cleanupSnapshotSession(allocator, session);
+        allocator.free(snapshots);
+    }
     allocator.free(link_state.sessions);
     allocator.destroy(link_state);
     slot.* = null;
@@ -4072,6 +4485,44 @@ fn responderSessions(
     entry.runtime_state = @ptrCast(link_state);
     entry.runtime_state_deinit = responderLinkDeinit;
     return sessions;
+}
+
+/// The lazily allocated snapshot session table beside the log sessions. It
+/// shares the link's runtime blob, so every `clearRuntimeState` path releases
+/// both tables and closes any pinned snapshot descriptor.
+fn responderSnapshotSessions(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    create: bool,
+) ?[]SnapshotResponderSession {
+    const logic = frame.logic orelse return null;
+    _ = responderSessions(frame, entry, create) orelse return null;
+    const raw = entry.runtime_state orelse return null;
+    const link_state: *ResponderLinkState = @ptrCast(@alignCast(raw));
+    if (link_state.snapshots) |snapshots| return snapshots;
+    if (!create) return null;
+    if (logic.logs.len == 0) return null;
+    const snapshots = frame.ctrl.allocator.alloc(
+        SnapshotResponderSession,
+        logic.logs.len,
+    ) catch return null;
+    for (snapshots) |*session| session.* = .{};
+    link_state.snapshots = snapshots;
+    return snapshots;
+}
+
+/// Read-only access to one `(link, host)` snapshot responder session. Used by
+/// the tests and Phase 3 stream code; returns null when no table exists yet.
+pub fn responderSnapshotSessionFor(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    host_id: u8,
+) ?*SnapshotResponderSession {
+    const logic = frame.logic orelse return null;
+    if (host_id >= logic.logs.len) return null;
+    const snapshots = responderSnapshotSessions(frame, entry, false) orelse return null;
+    if (host_id >= snapshots.len) return null;
+    return &snapshots[host_id];
 }
 
 const PairFloorInfo = struct {
@@ -4928,17 +5379,60 @@ pub const RequesterSession = struct {
     deadline_ns: u64 = 0,
 };
 
+/// The requester's snapshot transfer phase: `snapshot` receives the fixed
+/// header and dump chunks, `log` receives the terminating empty final `.log`
+/// chunk. Runtime-only and never persisted or snapshotted.
+pub const SnapshotRequesterPhase = enum { snapshot, log };
+
+/// One active snapshot transfer for a log host. It is independent of the
+/// ordinary log reassembly buffer: the dump grows in an `ArrayList(u8)` on the
+/// controller allocator and the log-phase buffer/parser is separate, so stale
+/// log chunks cannot mix with the snapshot stream.
+pub const SnapshotRequester = struct {
+    active: bool = false,
+    peer: u8 = 0,
+    seq_id: u32 = 0,
+    request_send_pending: bool = false,
+    awaiting_response: bool = false,
+    commit_pending: bool = false,
+    commit_seq: u32 = 0,
+    commit_final: bool = false,
+    deadline_ns: u64 = 0,
+    phase: SnapshotRequesterPhase = .snapshot,
+    header: ?snapshot_transfer.Header = null,
+    /// Dump bytes received so far, on the controller allocator.
+    dump: std.ArrayList(u8) = .empty,
+    /// Separate log-phase buffer/parser (the final `.log` chunk is empty).
+    log_buffer: ?[]u8 = null,
+    log_buffer_len: usize = 0,
+    log_parser: cluster_transport.LogStreamParser = .{},
+    /// Set once the terminating `.log` chunk was committed and durable
+    /// adoption was started through the elephant; no chunk deadline applies
+    /// while the elephant owns the job.
+    adoption_started: bool = false,
+};
+
 /// Runtime-only requester state for one log host: at most one active session
 /// and source peer, a reassembly buffer, counters for the current request,
 /// the last applied cursor as `after_state_id`, and retry/rotation state.
 pub const RequesterLog = struct {
     wanted: bool = false,
     session: RequesterSession = .{},
+    snapshot: SnapshotRequester = .{},
     buffer: ?[]u8 = null,
     /// Set after a log epoch reset canceled an active request: the re-issued
     /// request must reject stale slices from before the reset that do not
     /// match the restored applied frontier. Cleared on completion.
     strict_after_reset: bool = false,
+    /// Set when a successful snapshot install still leaves a known log gap:
+    /// the resumed OP_DELIVER_LOG belongs to the same catch-up attempt, so the
+    /// snapshot bytes and starting state stay accumulated in the existing
+    /// lifecycle event counters. Runtime-only; no event field is added.
+    resume_after_snapshot: bool = false,
+    /// The frontier the next OP_DELIVER_LOG asks from. Normally equal to
+    /// `from_state_id`, but after a snapshot install it advances to the
+    /// installed applied frontier while the event starting state is kept.
+    request_after_state_id: u128 = 0,
 
     /// Candidates already failed in the current rotation round.
     tried: CatchUpBits = .{ 0, 0, 0, 0 },
@@ -4983,10 +5477,52 @@ pub const RequesterState = struct {
     logs: []RequesterLog,
 };
 
+fn freeSnapshotRequesterBuffers(frame: *Frame, snap: *SnapshotRequester) void {
+    snap.dump.deinit(frame.ctrl.allocator);
+    snap.dump = .empty;
+    if (snap.log_buffer) |buf| frame.ctrl.allocator.free(buf);
+    snap.log_buffer = null;
+    snap.log_buffer_len = 0;
+    snap.log_parser = .{};
+}
+
+fn clearSnapshotTransfer(frame: *Frame, rq: *RequesterLog) void {
+    freeSnapshotRequesterBuffers(frame, &rq.snapshot);
+    rq.snapshot = .{};
+}
+
+/// Shutdown cancellation for snapshot transfers on both sides: every active
+/// requester transfer is dropped with its dump/log buffers (and a settled
+/// adoption job released), and every responder snapshot session closes its
+/// pinned descriptor and frees its pinned WAL path. In-flight adoption jobs
+/// are left for the elephant reply/soft drain or process exit.
+pub fn cancelActiveSnapshotTransfers(frame: *Frame) void {
+    if (frame.requester) |req_state| {
+        for (req_state.logs, 0..) |*rq, idx| {
+            if (!rq.snapshot.active) continue;
+            const had_adoption = rq.snapshot.adoption_started;
+            clearSnapshotTransfer(frame, rq);
+            if (had_adoption) releaseSettledSnapshotAdoption(frame, @intCast(idx));
+            rq.session = .{};
+            rq.completed = false;
+        }
+    }
+    const table = linkTable(frame) orelse return;
+    for (table.entries) |maybe| {
+        const entry = maybe orelse continue;
+        if (responderSnapshotSessions(frame, entry, false)) |snapshots| {
+            for (snapshots) |*session| {
+                cleanupSnapshotSession(frame.ctrl.allocator, session);
+            }
+        }
+    }
+}
+
 fn deinitCatchUpRequester(frame: *Frame) void {
     const req_state = frame.requester orelse return;
     for (req_state.logs) |*log| {
         if (log.buffer) |buf| frame.ctrl.allocator.free(buf);
+        freeSnapshotRequesterBuffers(frame, &log.snapshot);
     }
     frame.ctrl.allocator.free(req_state.logs);
     frame.ctrl.allocator.destroy(req_state);
@@ -5123,6 +5659,380 @@ fn allReachableOutOfDate(frame: *Frame, rq: *const RequesterLog) bool {
         if (!catchUpBit(&rq.out_of_date, h)) return false;
     }
     return any;
+}
+
+/// The local frontier a snapshot trigger compares against: the diagonal
+/// applied component, falling back to the pair's pair-state when applied is
+/// empty or zero.
+fn localSnapshotFrontier(frame: *Frame, log_host: u8) u128 {
+    const applied = appliedSliceOf(frame, log_host);
+    if (applied != 0) return applied;
+    if (frame.logic) |logic| {
+        if (log_host < logic.states.len) return logic.states[log_host].state;
+    }
+    if (log_host < frame.data_sets.len) return frame.data_sets[log_host].state;
+    return 0;
+}
+
+/// Releases an adoption job that is no longer running on an elephant and can
+/// be discarded without corrupting its committed state (queued never posted,
+/// switched already complete, or failed before commit). In-flight jobs stay
+/// for their elephant reply and later pump pass.
+fn releaseSettledSnapshotAdoption(frame: *Frame, host_idx: u8) void {
+    const slot = frame.ctrl.snapshotAdoptionSlot(host_idx, frame.index_idx);
+    const job = slot.* orelse return;
+    switch (job.phase) {
+        // A post-commit retry is queued again after the elephant failure reply:
+        // its registry commit already landed, so the job must stay to finish
+        // step 5 and hold the gate. Only a never-posted job is disposable.
+        .queued => if (!job.committed) {
+            slot.* = null;
+            frame.ctrl.releaseSnapshotAdoptionJob(job);
+        },
+        .switched, .failed => {
+            slot.* = null;
+            frame.ctrl.releaseSnapshotAdoptionJob(job);
+        },
+        .elephant, .switch_pending => {},
+    }
+}
+
+/// Whether a requester snapshot transfer is still waiting for this pair's
+/// adoption result (and therefore must be allowed to consume `.switched` or
+/// `.failed` itself).
+fn snapshotAdoptionNeededByRequester(frame: *Frame, host_idx: u8) bool {
+    const req_state = frame.requester orelse return false;
+    if (host_idx >= req_state.logs.len) return false;
+    const snap = &req_state.logs[host_idx].snapshot;
+    return snap.active and snap.adoption_started;
+}
+
+/// Releases settled adoption jobs that no requester transfer owns any more.
+/// Cancellation (link loss, epoch reset, shutdown) can leave an in-flight job
+/// whose elephant result later settles as `.switched` or `.failed`; without
+/// this reaper its dump copy, paths and adoption slot would linger until a
+/// later snapshot request or controller teardown.
+pub fn reapSettledSnapshotAdoptions(frame: *Frame) void {
+    const hosts = frame.ctrl.cfg.wal.hosts();
+    var host_idx: u32 = 0;
+    while (host_idx < hosts) : (host_idx += 1) {
+        const host: u8 = @intCast(host_idx);
+        const slot = frame.ctrl.snapshotAdoptionSlot(host, frame.index_idx);
+        const job = slot.* orelse continue;
+        switch (job.phase) {
+            .switched, .failed => {
+                if (snapshotAdoptionNeededByRequester(frame, host)) continue;
+                slot.* = null;
+                frame.ctrl.releaseSnapshotAdoptionJob(job);
+            },
+            .queued, .elephant, .switch_pending => {},
+        }
+    }
+}
+
+fn snapshotSendError(
+    frame: *Frame,
+    log_host: u8,
+    rq: *RequesterLog,
+    op_name: []const u8,
+    err: anyerror,
+    now_ns: u64,
+) void {
+    if (consensus_driver.isTransientWalError(err) or err == error.Backpressure) return;
+    frame.logger.logger.warn("snapshot requester frame could not be sent", .{
+        .ring_idx = frame.ring_idx,
+        .log_host_id = log_host,
+        .op = op_name,
+        .err = @errorName(err),
+    });
+    failSnapshotRequester(frame, log_host, rq, .delivery_failure, @errorName(err), now_ns);
+}
+
+fn failSnapshotRequester(
+    frame: *Frame,
+    log_host: u8,
+    rq: *RequesterLog,
+    outcome: CatchUpOutcome,
+    diag: []const u8,
+    now_ns: u64,
+) void {
+    const source: ?u8 = if (rq.snapshot.active) rq.snapshot.peer else null;
+    const had_adoption = rq.snapshot.active and rq.snapshot.adoption_started;
+    clearSnapshotTransfer(frame, rq);
+    if (had_adoption) releaseSettledSnapshotAdoption(frame, log_host);
+    rq.session = .{};
+
+    const applied = appliedSliceOf(frame, log_host);
+    if (!rq.round_started or rq.round_cursor != applied) {
+        rq.round_started = true;
+        rq.round_cursor = applied;
+        resetRequesterRound(rq);
+        if (rq.failure_emitted_cursor != applied) clearFailureDedup(rq);
+    }
+    if (source) |peer| {
+        catchUpBitSet(&rq.tried, peer);
+        if (outcome == .out_of_date) catchUpBitSet(&rq.out_of_date, peer);
+    }
+    rq.last_failure = outcome;
+    if (diag.len != 0) rq.setDiag(diag);
+    if (outcome != .out_of_date) rq.all_out_of_date = false;
+    rq.wanted = true;
+    rq.completed = false;
+
+    if (outcome == .out_of_date) {
+        if (allReachableOutOfDate(frame, rq)) {
+            rq.all_out_of_date = true;
+            emitCatchUpOutOfDateFailure(frame, log_host, rq);
+        }
+    } else {
+        const reason = if (diag.len != 0) diag else catchUpFailureOutcomeName(outcome);
+        emitCatchUpFailure(frame, log_host, rq, outcome, source, reason);
+    }
+    advanceRequester(frame, log_host, rq, now_ns);
+}
+
+fn trySendSnapshotRequesterRequest(
+    frame: *Frame,
+    log_host: u8,
+    rq: *RequesterLog,
+    now_ns: u64,
+) void {
+    const snap = &rq.snapshot;
+    if (!snap.active or !snap.request_send_pending) return;
+    const entry = linkEntry(frame, snap.peer) orelse {
+        failSnapshotRequester(frame, log_host, rq, .link_lost, "source link missing", now_ns);
+        return;
+    };
+    if (!catchUpPeerEligible(frame, entry)) {
+        const outcome: CatchUpOutcome = if (catchUpHostIsolated(frame, snap.peer)) .isolation else .link_lost;
+        clearResponderLinkState(entry);
+        failSnapshotRequester(frame, log_host, rq, outcome, "source link ineligible", now_ns);
+        return;
+    }
+    var payload: [32]u8 = undefined;
+    const len = cluster_transport.encodeDeliverSnapshot(&payload, .{
+        .host_id = log_host,
+    }) catch |err| {
+        failSnapshotRequester(frame, log_host, rq, .protocol_error, @errorName(err), now_ns);
+        return;
+    };
+    sendFrame(frame, entry, cluster_transport.OP_DELIVER_SNAPSHOT, payload[0..len], null) catch |err| {
+        if (err == error.Backpressure or err == error.RingFull or err == error.NoFreeSlots) return;
+        snapshotSendError(frame, log_host, rq, "snapshot_request", err, now_ns);
+        return;
+    };
+    snap.request_send_pending = false;
+    snap.awaiting_response = true;
+    snap.deadline_ns = now_ns +% catchUpTimeoutNs(frame);
+}
+
+fn beginSnapshotAdoption(
+    frame: *Frame,
+    log_host: u8,
+    rq: *RequesterLog,
+    now_ns: u64,
+) void {
+    const snap = &rq.snapshot;
+    const header = snap.header orelse {
+        failSnapshotRequester(frame, log_host, rq, .protocol_error, "missing_header", now_ns);
+        return;
+    };
+    snapshot_transfer.validateCompleteLength(header, snap.dump.items.len) catch {
+        failSnapshotRequester(frame, log_host, rq, .protocol_error, "LengthMismatch", now_ns);
+        return;
+    };
+    const result = frame.snap.startAdoption(frame.host(), log_host, header, snap.dump.items);
+    switch (result) {
+        .started => {
+            snap.adoption_started = true;
+            snap.request_send_pending = false;
+            snap.commit_pending = false;
+            snap.awaiting_response = false;
+            snap.deadline_ns = 0;
+        },
+        .deferred_busy => failSnapshotRequester(frame, log_host, rq, .delivery_failure, "snapshot_procedure_busy", now_ns),
+        .deferred_active => failSnapshotRequester(frame, log_host, rq, .delivery_failure, "adoption_active", now_ns),
+        .deferred_no_slot => failSnapshotRequester(frame, log_host, rq, .delivery_failure, "no_snapshot_slot", now_ns),
+        .stale => failSnapshotRequester(frame, log_host, rq, .delivery_failure, "stale", now_ns),
+        .invalid_header => failSnapshotRequester(frame, log_host, rq, .protocol_error, "invalid_header", now_ns),
+        .corrupt_dump => failSnapshotRequester(frame, log_host, rq, .protocol_error, "corrupt_dump", now_ns),
+        .unsupported_version => failSnapshotRequester(frame, log_host, rq, .protocol_error, "unsupported_version", now_ns),
+        .out_of_memory => failSnapshotRequester(frame, log_host, rq, .delivery_failure, "OutOfMemory", now_ns),
+        .setup_failed => failSnapshotRequester(frame, log_host, rq, .delivery_failure, "adoption_setup_failed", now_ns),
+    }
+}
+
+fn trySendSnapshotRequesterCommit(
+    frame: *Frame,
+    log_host: u8,
+    rq: *RequesterLog,
+    now_ns: u64,
+) void {
+    const snap = &rq.snapshot;
+    if (!snap.active or !snap.commit_pending) return;
+    const entry = linkEntry(frame, snap.peer) orelse {
+        failSnapshotRequester(frame, log_host, rq, .link_lost, "source link missing", now_ns);
+        return;
+    };
+    if (!catchUpPeerEligible(frame, entry)) {
+        const outcome: CatchUpOutcome = if (catchUpHostIsolated(frame, snap.peer)) .isolation else .link_lost;
+        clearResponderLinkState(entry);
+        failSnapshotRequester(frame, log_host, rq, outcome, "source link ineligible", now_ns);
+        return;
+    }
+    var payload: [32]u8 = undefined;
+    const len = cluster_transport.encodeDeliverSnapshotCommit(&payload, .{
+        .host_id = log_host,
+        .seq_id = snap.commit_seq,
+    }) catch |err| {
+        failSnapshotRequester(frame, log_host, rq, .protocol_error, @errorName(err), now_ns);
+        return;
+    };
+    sendFrame(frame, entry, cluster_transport.OP_DELIVER_SNAPSHOT_COMMIT, payload[0..len], null) catch |err| {
+        if (err == error.Backpressure or err == error.RingFull or err == error.NoFreeSlots) return;
+        snapshotSendError(frame, log_host, rq, "snapshot_commit", err, now_ns);
+        return;
+    };
+    const was_final = snap.commit_final;
+    snap.commit_pending = false;
+    snap.commit_final = false;
+    emitCatchUpProgress(frame, log_host, rq, snap.peer);
+    clearFailureDedup(rq);
+    rq.backoff_ns = cluster_transport.RETRY_MIN;
+    if (was_final) {
+        snap.awaiting_response = false;
+        beginSnapshotAdoption(frame, log_host, rq, now_ns);
+        return;
+    }
+    snap.seq_id = snap.commit_seq +% 1;
+    snap.awaiting_response = true;
+    snap.deadline_ns = now_ns +% catchUpTimeoutNs(frame);
+}
+
+fn progressSnapshotAdoption(
+    frame: *Frame,
+    log_host: u8,
+    rq: *RequesterLog,
+    now_ns: u64,
+) void {
+    const snap = &rq.snapshot;
+    const job = frame.ctrl.snapshotAdoptionFor(log_host, frame.index_idx) orelse {
+        failSnapshotRequester(frame, log_host, rq, .delivery_failure, "adoption_missing", now_ns);
+        return;
+    };
+    switch (job.phase) {
+        .queued, .elephant, .switch_pending => return,
+        .failed => {
+            const reason = if (job.failure) |failure| @tagName(failure) else "adoption_failed";
+            failSnapshotRequester(frame, log_host, rq, .delivery_failure, reason, now_ns);
+            return;
+        },
+        .switched => {
+            const header = snap.header orelse {
+                failSnapshotRequester(frame, log_host, rq, .protocol_error, "missing_header", now_ns);
+                return;
+            };
+            const result = installAdoptedSnapshotFromJob(frame, log_host, header, job);
+            switch (result) {
+                .installed, .adoption_pending => return,
+                .own_state_busy => {
+                    // Phase 5 already set the diagnostic, restored ordinary
+                    // catch-up and applied requester backoff. Release the
+                    // completed job and keep that backoff, only marking the
+                    // peer for ordinary rotation.
+                    const peer = snap.peer;
+                    clearSnapshotTransfer(frame, rq);
+                    releaseSettledSnapshotAdoption(frame, log_host);
+                    catchUpBitSet(&rq.tried, peer);
+                    rq.last_failure = .delivery_failure;
+                    rq.setDiag("own_state_busy");
+                    emitCatchUpFailure(frame, log_host, rq, .delivery_failure, peer, "own_state_busy");
+                    return;
+                },
+                else => {
+                    const outcome: CatchUpOutcome = switch (result) {
+                        .corrupt_dump, .unsupported_version, .header_mismatch, .invalid_target => .protocol_error,
+                        else => .delivery_failure,
+                    };
+                    failSnapshotRequester(frame, log_host, rq, outcome, result.diag(), now_ns);
+                    return;
+                },
+            }
+        },
+    }
+}
+
+fn snapshotTickHost(
+    frame: *Frame,
+    log_host: u8,
+    rq: *RequesterLog,
+    now_ns: u64,
+) void {
+    const snap = &rq.snapshot;
+    if (!snap.active) return;
+    const peer = snap.peer;
+    if (!catchUpRequesterEligible(frame, peer)) {
+        const outcome: CatchUpOutcome = if (catchUpHostIsolated(frame, peer)) .isolation else .link_lost;
+        failSnapshotRequester(frame, log_host, rq, outcome, "source link unavailable", now_ns);
+        return;
+    }
+    if (!snap.adoption_started and snap.deadline_ns != 0 and now_ns >= snap.deadline_ns) {
+        failSnapshotRequester(frame, log_host, rq, .timeout, "snapshot wait expired", now_ns);
+        return;
+    }
+    if (snap.request_send_pending) {
+        trySendSnapshotRequesterRequest(frame, log_host, rq, now_ns);
+        return;
+    }
+    if (snap.commit_pending) {
+        trySendSnapshotRequesterCommit(frame, log_host, rq, now_ns);
+        return;
+    }
+    if (snap.adoption_started) {
+        progressSnapshotAdoption(frame, log_host, rq, now_ns);
+    }
+}
+
+fn startSnapshotRequester(
+    frame: *Frame,
+    log_host: u8,
+    rq: *RequesterLog,
+    peer: u8,
+    now_ns: u64,
+) void {
+    if (frame.snapshot_transfers_closed) {
+        failRequester(frame, log_host, rq, .out_of_date, "out_of_date", now_ns);
+        return;
+    }
+    if (rq.snapshot.active) {
+        if (rq.snapshot.adoption_started) releaseSettledSnapshotAdoption(frame, log_host);
+        clearSnapshotTransfer(frame, rq);
+    }
+    const log_buffer = frame.ctrl.allocator.alloc(u8, requester_buffer_cap) catch |err| {
+        frame.logger.logger.err("snapshot log buffer allocation failed", .{
+            .ring_idx = frame.ring_idx,
+            .log_host_id = log_host,
+            .err = @errorName(err),
+        });
+        failRequester(frame, log_host, rq, .delivery_failure, "OutOfMemory", now_ns);
+        return;
+    };
+    // Switching from the ordinary log session to the snapshot phase replaces
+    // any active log request; snapshot bytes use their own dump buffer.
+    rq.session = .{};
+    rq.snapshot = .{
+        .active = true,
+        .peer = peer,
+        .seq_id = 0,
+        .request_send_pending = true,
+        .deadline_ns = now_ns +% catchUpTimeoutNs(frame),
+        .phase = .snapshot,
+        .log_buffer = log_buffer,
+    };
+    rq.wanted = true;
+    rq.completed = false;
+    rq.next_attempt_ns = 0;
+    trySendSnapshotRequesterRequest(frame, log_host, rq, now_ns);
 }
 
 /// The structured failure outcome name. Source isolation is a lost source
@@ -5295,6 +6205,7 @@ fn completeRequester(frame: *Frame, log_host: u8, rq: *RequesterLog, now_ns: u64
     clearFailureDedup(rq);
     rq.failure_emitted_cursor = rq.to_state_id;
     rq.strict_after_reset = false;
+    rq.resume_after_snapshot = false;
 }
 
 /// Clears one log host's responder sessions on every link without touching
@@ -5310,6 +6221,11 @@ fn clearResponderLogSessions(frame: *Frame, log_host: u8) void {
         if (responderSessions(frame, entry, false)) |sessions| {
             if (log_host < sessions.len) sessions[log_host] = .{};
         }
+        if (responderSnapshotSessions(frame, entry, false)) |snapshots| {
+            if (log_host < snapshots.len) {
+                cleanupSnapshotSession(frame.ctrl.allocator, &snapshots[log_host]);
+            }
+        }
     }
 }
 
@@ -5317,9 +6233,15 @@ fn clearResponderLogSessions(frame: *Frame, log_host: u8) void {
 /// log epoch reset. A re-issued request starts from the restored applied
 /// frontier and rejects stale pre-reset slices.
 fn resetRequesterLogRuntime(frame: *Frame, log_host: u8, rq: *RequesterLog) void {
+    const snapshot_was_active = rq.snapshot.active;
+    const snapshot_adoption = snapshot_was_active and rq.snapshot.adoption_started;
     const was_active = rq.session.active or
         rq.session.buffer_len != 0 or
-        rq.session.parser.last_slice != null;
+        rq.session.parser.last_slice != null or
+        snapshot_was_active or
+        rq.snapshot.dump.items.len != 0;
+    clearSnapshotTransfer(frame, rq);
+    if (snapshot_adoption) releaseSettledSnapshotAdoption(frame, log_host);
     rq.session = .{};
     rq.round_started = false;
     rq.round_exhausted = false;
@@ -5363,6 +6285,7 @@ fn resetAllCatchUpRuntime(frame: *Frame) void {
     if (frame.requester) |req_state| {
         for (req_state.logs) |*rq| {
             const buf = rq.buffer;
+            freeSnapshotRequesterBuffers(frame, &rq.snapshot);
             rq.* = .{};
             rq.buffer = buf;
         }
@@ -5390,6 +6313,10 @@ fn catchUpCancelPeer(
         var idx: usize = 0;
         while (idx < req_state.logs.len and idx < logic.logs.len) : (idx += 1) {
             const rq = &req_state.logs[idx];
+            if (rq.snapshot.active and rq.snapshot.peer == peer) {
+                failSnapshotRequester(frame, @intCast(idx), rq, outcome, diag, now_ns);
+                continue;
+            }
             if (!rq.session.active or rq.session.peer != peer) continue;
             failRequester(frame, @intCast(idx), rq, outcome, diag, now_ns);
         }
@@ -5410,6 +6337,13 @@ fn catchUpCancelIneligibleSources(frame: *Frame, now_ns: u64) void {
         var idx: usize = 0;
         while (idx < req_state.logs.len and idx < logic.logs.len) : (idx += 1) {
             const rq = &req_state.logs[idx];
+            if (rq.snapshot.active) {
+                const peer = rq.snapshot.peer;
+                if (catchUpRequesterEligible(frame, peer)) continue;
+                const outcome: CatchUpOutcome = if (catchUpHostIsolated(frame, peer)) .isolation else .link_lost;
+                failSnapshotRequester(frame, @intCast(idx), rq, outcome, "source link unavailable", now_ns);
+                continue;
+            }
             if (!rq.session.active) continue;
             const peer = rq.session.peer;
             if (catchUpRequesterEligible(frame, peer)) continue;
@@ -5498,15 +6432,22 @@ fn startRequesterSession(
         };
     }
     const applied = appliedSliceOf(frame, log_host);
+    const resume_snapshot = rq.resume_after_snapshot;
+    rq.resume_after_snapshot = false;
     if (rq.last_peer) |previous_peer| {
         if (previous_peer != peer and rq.failure_emitted and rq.failure_emitted_source != null) {
             clearFailureDedup(rq);
         }
     }
-    rq.from_state_id = applied;
-    rq.to_state_id = applied;
-    rq.records = 0;
-    rq.bytes = 0;
+    rq.request_after_state_id = applied;
+    if (!resume_snapshot) {
+        rq.from_state_id = applied;
+        rq.to_state_id = applied;
+        rq.records = 0;
+        rq.bytes = 0;
+    } else if (applied > rq.to_state_id) {
+        rq.to_state_id = applied;
+    }
     rq.last_peer = peer;
     rq.completed = false;
     rq.next_attempt_ns = 0;
@@ -5517,7 +6458,7 @@ fn startRequesterSession(
         .request_send_pending = true,
         .deadline_ns = now_ns +% catchUpTimeoutNs(frame),
     };
-    emitCatchUpStarted(frame, log_host, rq, peer);
+    if (!resume_snapshot) emitCatchUpStarted(frame, log_host, rq, peer);
     trySendRequesterRequest(frame, log_host, rq, now_ns);
 }
 
@@ -5560,7 +6501,7 @@ fn trySendRequesterRequest(
     var payload: [32]u8 = undefined;
     const len = cluster_transport.encodeDeliverLog(&payload, .{
         .host_id = log_host,
-        .after_state_id = rq.from_state_id,
+        .after_state_id = rq.request_after_state_id,
     }) catch |err| {
         failRequester(frame, log_host, rq, .protocol_error, @errorName(err), now_ns);
         return;
@@ -5676,6 +6617,14 @@ fn processRequesterBuffer(
 ) DispatchResult {
     const logic = frame.logic orelse return .consumed;
     const session = &rq.session;
+    // Phase 4 gate: while the pair's snapshot adoption is pending or
+    // committed-but-not-switched, no tail record may be installed or
+    // persisted. Keep the buffered bytes and retry when step 5 opens the gate.
+    if (frame.ctrl.snapshotAdoptionActiveFor(log_host, frame.index_idx)) {
+        session.blocked_local = true;
+        session.deadline_ns = now_ns +% catchUpTimeoutNs(frame);
+        return .consumed;
+    }
     const buf = rq.buffer orelse {
         failRequester(frame, log_host, rq, .protocol_error, "missing_reassembly_buffer", now_ns);
         return .consumed;
@@ -5696,7 +6645,7 @@ fn processRequesterBuffer(
                 return .consumed;
             },
         };
-        if (rq.strict_after_reset and header.slice <= rq.from_state_id) {
+        if (rq.strict_after_reset and header.slice <= appliedSliceOf(frame, log_host)) {
             discardStaleRequesterChunk(rq);
             return .consumed;
         }
@@ -5856,6 +6805,10 @@ fn catchUpTickHost(
     rq: *RequesterLog,
     now_ns: u64,
 ) void {
+    if (rq.snapshot.active) {
+        snapshotTickHost(frame, log_host, rq, now_ns);
+        return;
+    }
     if (rq.session.active) {
         const peer = rq.session.peer;
         if (!catchUpRequesterEligible(frame, peer)) {
@@ -5924,6 +6877,191 @@ fn triggerEnvelopeAbsence(
             continue;
         };
         _ = pos;
+    }
+}
+
+/// `OP_DELIVER_SNAPSHOT_RESPONSE` is the requester side of one snapshot
+/// transfer. Host, source peer, eligibility, phase, sequence and the
+/// awaiting-response window are validated before any byte is buffered. The
+/// fixed header comes first, then dump chunks up to `DUMP_CHUNK_MAX`, then the
+/// terminating empty final `.log` chunk. Every accepted chunk is committed
+/// with `OP_DELIVER_SNAPSHOT_COMMIT` before `seq_id` advances; the final chunk
+/// starts durable adoption and install only after its commit is sent.
+fn onDeliverSnapshotResponseFrame(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    bytes: []const u8,
+) DispatchResult {
+    const view = cluster_transport.decodeFrame(bytes) catch return .death;
+    syncCatchUpLogResets(frame);
+    const response = cluster_transport.decodeDeliverSnapshotResponse(view.payload) catch |err| {
+        frame.logger.logger.warn("deliver snapshot response malformed", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = entry.host_idx,
+            .err = @errorName(err),
+        });
+        return .consumed;
+    };
+
+    const logic = frame.logic orelse return .consumed;
+    const req_state = frame.requester orelse {
+        frame.logger.logger.warn("unsolicited snapshot response ignored", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = entry.host_idx,
+            .log_host_id = response.host_id,
+            .seq_id = response.seq_id,
+        });
+        return .consumed;
+    };
+    if (response.host_id >= req_state.logs.len or response.host_id >= logic.logs.len) {
+        frame.logger.logger.warn("unsolicited snapshot response ignored", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = entry.host_idx,
+            .log_host_id = response.host_id,
+            .seq_id = response.seq_id,
+        });
+        return .consumed;
+    }
+    const log_host = response.host_id;
+    const rq = &req_state.logs[log_host];
+    const now_ns = zigring.monotonicNs();
+
+    if (!rq.snapshot.active) {
+        frame.logger.logger.warn("unsolicited snapshot response ignored", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = entry.host_idx,
+            .log_host_id = log_host,
+            .seq_id = response.seq_id,
+        });
+        return .consumed;
+    }
+    if (rq.snapshot.peer != entry.host_idx) {
+        frame.logger.logger.warn("snapshot response from non-source peer ignored", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = entry.host_idx,
+            .log_host_id = log_host,
+            .seq_id = response.seq_id,
+        });
+        return .consumed;
+    }
+    if (!catchUpPeerEligible(frame, entry)) {
+        const outcome: CatchUpOutcome = if (catchUpHostIsolated(frame, entry.host_idx)) .isolation else .link_lost;
+        clearResponderLinkState(entry);
+        failSnapshotRequester(frame, log_host, rq, outcome, "source link ineligible", now_ns);
+        return .consumed;
+    }
+    if (response.seq_id != rq.snapshot.seq_id or !rq.snapshot.awaiting_response) {
+        frame.logger.logger.warn("stale snapshot response ignored", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = entry.host_idx,
+            .log_host_id = log_host,
+            .seq_id = response.seq_id,
+            .want_seq_id = rq.snapshot.seq_id,
+        });
+        return .consumed;
+    }
+
+    switch (response.data) {
+        .delivery_failure => |arm| {
+            failSnapshotRequester(frame, log_host, rq, .delivery_failure, arm.diag, now_ns);
+            return .consumed;
+        },
+        .log => |arm| {
+            const snap = &rq.snapshot;
+            if (snap.phase != .log) {
+                failSnapshotRequester(frame, log_host, rq, .protocol_error, "unexpected_log_chunk", now_ns);
+                return .consumed;
+            }
+            if (!arm.final or arm.data.len != 0) {
+                failSnapshotRequester(frame, log_host, rq, .protocol_error, "invalid_final_log", now_ns);
+                return .consumed;
+            }
+            const header = snap.header orelse {
+                failSnapshotRequester(frame, log_host, rq, .protocol_error, "missing_header", now_ns);
+                return .consumed;
+            };
+            snapshot_transfer.validateCompleteLength(header, snap.dump.items.len) catch {
+                failSnapshotRequester(frame, log_host, rq, .protocol_error, "LengthMismatch", now_ns);
+                return .consumed;
+            };
+            snap.log_buffer_len = 0;
+            snap.commit_pending = true;
+            snap.commit_seq = snap.seq_id;
+            snap.commit_final = true;
+            snap.awaiting_response = false;
+            snap.deadline_ns = now_ns +% catchUpTimeoutNs(frame);
+            trySendSnapshotRequesterCommit(frame, log_host, rq, now_ns);
+            return .consumed;
+        },
+        .snapshot => |arm| {
+            const snap = &rq.snapshot;
+            if (snap.phase == .log) {
+                failSnapshotRequester(frame, log_host, rq, .protocol_error, "unexpected_snapshot_after_log", now_ns);
+                return .consumed;
+            }
+            if (snap.header == null) {
+                if (arm.data.len != snapshot_transfer.HEADER_LEN) {
+                    failSnapshotRequester(frame, log_host, rq, .protocol_error, "invalid_header_length", now_ns);
+                    return .consumed;
+                }
+                const header = snapshot_transfer.decodeHeader(arm.data) catch |err| {
+                    failSnapshotRequester(frame, log_host, rq, .protocol_error, @errorName(err), now_ns);
+                    return .consumed;
+                };
+                snapshot_transfer.validateHeader(header, log_host, frame.index_idx, 0) catch |err| {
+                    failSnapshotRequester(frame, log_host, rq, .protocol_error, @errorName(err), now_ns);
+                    return .consumed;
+                };
+                if (header.state == 0) {
+                    failSnapshotRequester(frame, log_host, rq, .protocol_error, "InvalidHeader", now_ns);
+                    return .consumed;
+                }
+                snap.header = header;
+                snap.phase = if (header.dump_len == 0) .log else .snapshot;
+                if (header.state > rq.to_state_id) rq.to_state_id = header.state;
+                snap.commit_pending = true;
+                snap.commit_seq = snap.seq_id;
+                snap.commit_final = false;
+                snap.awaiting_response = false;
+                snap.deadline_ns = now_ns +% catchUpTimeoutNs(frame);
+                trySendSnapshotRequesterCommit(frame, log_host, rq, now_ns);
+                return .consumed;
+            }
+
+            const header = snap.header.?;
+            if (arm.data.len == 0 or arm.data.len > snapshot_transfer.DUMP_CHUNK_MAX) {
+                failSnapshotRequester(frame, log_host, rq, .protocol_error, "invalid_chunk_length", now_ns);
+                return .consumed;
+            }
+            const have: u64 = @intCast(snap.dump.items.len);
+            const add_len: u64 = @intCast(arm.data.len);
+            const next = std.math.add(u64, have, add_len) catch {
+                failSnapshotRequester(frame, log_host, rq, .protocol_error, "Overflow", now_ns);
+                return .consumed;
+            };
+            if (next > header.dump_len) {
+                failSnapshotRequester(frame, log_host, rq, .protocol_error, "LengthMismatch", now_ns);
+                return .consumed;
+            }
+            snap.dump.appendSlice(frame.ctrl.allocator, arm.data) catch |err| {
+                frame.logger.logger.err("snapshot dump buffer allocation failed", .{
+                    .ring_idx = frame.ring_idx,
+                    .log_host_id = log_host,
+                    .err = @errorName(err),
+                });
+                failSnapshotRequester(frame, log_host, rq, .delivery_failure, "OutOfMemory", now_ns);
+                return .consumed;
+            };
+            rq.bytes +%= add_len;
+            if (next == header.dump_len) snap.phase = .log;
+            snap.commit_pending = true;
+            snap.commit_seq = snap.seq_id;
+            snap.commit_final = false;
+            snap.awaiting_response = false;
+            snap.deadline_ns = now_ns +% catchUpTimeoutNs(frame);
+            trySendSnapshotRequesterCommit(frame, log_host, rq, now_ns);
+            return .consumed;
+        },
     }
 }
 
@@ -6016,6 +7154,17 @@ fn onDeliverLogResponseFrame(
         },
         .out_of_date => |arm| {
             rq.last_out_of_date_state_id = arm.state_id;
+            const local_frontier = localSnapshotFrontier(frame, log_host);
+            if (!frame.snapshot_transfers_closed and
+                arm.state_id != 0 and arm.state_id > local_frontier)
+            {
+                // The peer has a committed snapshot strictly ahead of the
+                // local frontier: switch to the snapshot phase and ask the
+                // same eligible peer for it at seq_id 0. A state_id == 0
+                // empty peer never becomes a snapshot source.
+                startSnapshotRequester(frame, log_host, rq, entry.host_idx, now_ns);
+                return .consumed;
+            }
             failRequester(frame, log_host, rq, .out_of_date, "out_of_date", now_ns);
             return .consumed;
         },
@@ -6103,16 +7252,394 @@ fn onDeliverLogCommitFrame(
     return sendNextResponderReply(frame, entry, commit.host_id, session, true);
 }
 
-/// Snapshot transfer is deferred. A valid request gets exactly one
-/// `delivery_failure` reply with `seq_id = 0`; backpressure retries only until
-/// that reply has been submitted. An unreadable request payload is consumed
-/// with a warning rather than left at the cursor.
+const SnapshotSourceError = error{
+    NoSnapshot,
+    RegistryReadError,
+    SnapshotReadError,
+    WalReadError,
+};
+
+/// The source pinned for one snapshot responder session: the last committed
+/// registry line's state, WAL path and tag, plus the validated dump length and
+/// held snapshot descriptor.
+const SnapshotSource = struct {
+    state: u128,
+    wal_path: []u8,
+    tag: u128,
+    snapshot_fd: res_handle.FileHandle,
+    dump_len: u64,
+};
+
+const OpenedSnapshot = struct {
+    fd: res_handle.FileHandle,
+    dump_len: u64,
+};
+
+fn snapshotSourceDiag(err: SnapshotSourceError) []const u8 {
+    return switch (err) {
+        error.NoSnapshot => responder_diag_no_snapshot,
+        error.RegistryReadError => responder_diag_registry_error,
+        error.SnapshotReadError => responder_diag_snapshot_read_error,
+        error.WalReadError => responder_diag_wal_read_error,
+    };
+}
+
+/// Opens the snapshot leaf for reading and validates its bytes with the
+/// recovery loader, which enforces the dump format and version. The loaded
+/// state is released immediately; only the pinned descriptor and exact byte
+/// length survive. Every open, read, or validation failure maps to
+/// `snapshot_read_error`.
+fn openSnapshotForSource(frame: *Frame, path: []const u8) SnapshotSourceError!OpenedSnapshot {
+    const allocator = frame.ctrl.allocator;
+    var fd = frame.ctrl.openFileRead(path) catch return error.SnapshotReadError;
+    errdefer _ = res_handle.close(&fd);
+
+    const size = res_handle.fileSize(res_handle.borrow(&fd)) catch return error.SnapshotReadError;
+    const len = std.math.cast(usize, size) orelse return error.SnapshotReadError;
+    const bytes = allocator.alloc(u8, len) catch return error.SnapshotReadError;
+    defer allocator.free(bytes);
+    res_handle.readFully(res_handle.borrow(&fd), bytes, 0) catch return error.SnapshotReadError;
+
+    var loaded = frame.ctrl.loadIndexState(bytes) catch return error.SnapshotReadError;
+    frame.ctrl.deinitLoadedIndex(&loaded);
+
+    return .{ .fd = fd, .dump_len = @intCast(len) };
+}
+
+/// Selects the source for `log_host` only from the last valid committed
+/// registry line. A missing line (or an empty `state == 0` line) is
+/// `no_snapshot`; an unreadable/corrupt registry is `registry_read_error`; the
+/// snapshot path/open/read/validation is `snapshot_read_error`; a missing or
+/// malformed WAL tag or an unreadable WAL tail is `wal_read_error`. Validation
+/// uses the canonical WAL tail reader: an undecided tail is readable and does
+/// not reject the source, and no WAL record is retained for the stream.
+fn loadSnapshotSource(frame: *Frame, log_host: u8) SnapshotSourceError!SnapshotSource {
+    const allocator = frame.ctrl.allocator;
+
+    const registry = frame.ctrl.loadRegistry(frame.index_idx) catch return error.RegistryReadError;
+    defer if (registry) |entries| frame.ctrl.freeRegistry(entries);
+    const entries = registry orelse return error.NoSnapshot;
+    const entry = resources.Controller.lastLineFor(entries, log_host) orelse return error.NoSnapshot;
+    if (entry.state == 0) return error.NoSnapshot;
+
+    const opened = try openSnapshotForSource(frame, entry.snapshot_path);
+    var snapshot_fd = opened.fd;
+    errdefer _ = res_handle.close(&snapshot_fd);
+
+    const tag = wal.walTagFromPath(entry.wal_path) orelse return error.WalReadError;
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    _ = readWalRecordsFor(
+        frame,
+        log_host,
+        tag,
+        entry.state,
+        arena.allocator(),
+    ) catch return error.WalReadError;
+
+    const wal_path = allocator.dupe(u8, entry.wal_path) catch return error.WalReadError;
+    errdefer allocator.free(wal_path);
+
+    return .{
+        .state = entry.state,
+        .wal_path = wal_path,
+        .tag = tag,
+        .snapshot_fd = snapshot_fd,
+        .dump_len = opened.dump_len,
+    };
+}
+
+const SnapshotReplySendResult = enum { sent, backpressure, failed };
+
+fn sendSnapshotReplyNow(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    host_id: u8,
+    seq_id: u32,
+    delivery: cluster_transport.SnapshotDelivery,
+    session: *const SnapshotResponderSession,
+) SnapshotReplySendResult {
+    if (session.test_send_failure) {
+        frame.logger.logger.warn("snapshot response send failed", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = entry.host_idx,
+            .log_host_id = host_id,
+            .seq_id = seq_id,
+            .err = "InjectedSendFailure",
+        });
+        return .failed;
+    }
+    var payload: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const len = cluster_transport.encodeDeliverSnapshotResponse(&payload, .{
+        .host_id = host_id,
+        .seq_id = seq_id,
+        .data = delivery,
+    }) catch |err| {
+        frame.logger.logger.err("snapshot response could not be encoded", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = entry.host_idx,
+            .log_host_id = host_id,
+            .seq_id = seq_id,
+            .err = @errorName(err),
+        });
+        return .failed;
+    };
+    sendFrame(
+        frame,
+        entry,
+        cluster_transport.OP_DELIVER_SNAPSHOT_RESPONSE,
+        payload[0..len],
+        null,
+    ) catch |err| switch (err) {
+        error.Backpressure, error.RingFull, error.NoFreeSlots, error.OutOfMemory => return .backpressure,
+        else => {
+            frame.logger.logger.warn("snapshot response could not be sent", .{
+                .ring_idx = frame.ring_idx,
+                .host_idx = entry.host_idx,
+                .log_host_id = host_id,
+                .seq_id = seq_id,
+                .err = @errorName(err),
+            });
+            return .failed;
+        },
+    };
+    return .sent;
+}
+
+/// Sends the one pending source failure with `seq_id = 0`. Backpressure
+/// leaves the marker in place so the retry submits exactly the same reply;
+/// success or a terminal send failure releases the session.
+fn flushSnapshotPendingFailure(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    host_id: u8,
+    session: *SnapshotResponderSession,
+) DispatchResult {
+    const diag = session.pending_failure orelse return .consumed;
+    const seq = session.pending_failure_seq;
+    switch (sendSnapshotReplyNow(frame, entry, host_id, seq, .{
+        .delivery_failure = .{ .diag = diag },
+    }, session)) {
+        .sent => {
+            cleanupSnapshotSession(frame.ctrl.allocator, session);
+            return .consumed;
+        },
+        .backpressure => return .retry,
+        .failed => {
+            cleanupSnapshotSession(frame.ctrl.allocator, session);
+            return .consumed;
+        },
+    }
+}
+
+/// One snapshot stream step: the header, a dump chunk, or the terminating
+/// empty `.log` chunk. `offset` is the dump offset of a data chunk.
+const SnapshotStep = struct {
+    phase: snapshot_transfer.Phase,
+    seq_id: u32,
+    offset: u64,
+    chunk_len: usize = 0,
+};
+
+fn currentSnapshotStep(session: *const SnapshotResponderSession) SnapshotStep {
+    return .{
+        .phase = session.phase,
+        .seq_id = session.seq_id,
+        .offset = session.dump_cursor.offset,
+    };
+}
+
+/// The step after a committed response: header -> data/final_log, data ->
+/// next data/final_log. `null` means the committed response was the final
+/// `.log` chunk and the session is complete.
+fn nextSnapshotStep(session: *const SnapshotResponderSession) ?SnapshotStep {
+    switch (session.phase) {
+        .header => {
+            const next_phase: snapshot_transfer.Phase = if (session.dump_len == 0) .final_log else .data;
+            return .{
+                .phase = next_phase,
+                .seq_id = session.seq_id +% 1,
+                .offset = 0,
+            };
+        },
+        .data => {
+            const next_offset = std.math.add(
+                u64,
+                session.dump_cursor.offset,
+                @as(u64, @intCast(session.pending_chunk_len)),
+            ) catch return null;
+            if (next_offset > session.dump_len) return null;
+            const next_phase: snapshot_transfer.Phase = if (next_offset == session.dump_len) .final_log else .data;
+            return .{
+                .phase = next_phase,
+                .seq_id = session.seq_id +% 1,
+                .offset = next_offset,
+            };
+        },
+        .final_log => return null,
+    }
+}
+
+/// Applies a step only after its frame was submitted. The cursor, phase and
+/// seq all move here, never on a backpressured send or a mismatched commit.
+fn applySnapshotStep(session: *SnapshotResponderSession, step: SnapshotStep) void {
+    session.phase = step.phase;
+    session.seq_id = step.seq_id;
+    session.dump_cursor.offset = step.offset;
+    session.pending_chunk_len = step.chunk_len;
+    session.awaiting_commit = true;
+    session.next_pending = false;
+    session.request_retry = false;
+}
+
+const SnapshotStepResult = enum { sent, backpressure, failed, read_error };
+
+/// Builds and submits one stream step. Header bytes and dump chunks live on
+/// the stack and are encoded into the send buffer before returning; the dump
+/// is read from the pinned descriptor on demand, never retained whole.
+fn sendSnapshotStep(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    host_id: u8,
+    session: *SnapshotResponderSession,
+    step: SnapshotStep,
+) SnapshotStepResult {
+    var header_buf: [snapshot_transfer.HEADER_LEN]u8 = undefined;
+    var data_buf: [snapshot_transfer.DUMP_CHUNK_MAX]u8 = undefined;
+    var actual = step;
+
+    const delivery: cluster_transport.SnapshotDelivery = switch (step.phase) {
+        .header => blk: {
+            const len = snapshot_transfer.encodeHeader(&header_buf, session.header) catch return .failed;
+            break :blk snapshot_transfer.snapshotDelivery(header_buf[0..len]);
+        },
+        .data => blk: {
+            const remaining = snapshot_transfer.DumpCursor{
+                .dump_len = session.dump_len,
+                .offset = step.offset,
+            };
+            const want64 = remaining.remaining();
+            const want_usize = @min(want64, @as(u64, snapshot_transfer.DUMP_CHUNK_MAX));
+            const want: usize = std.math.cast(usize, want_usize) orelse return .read_error;
+            if (want == 0) return .read_error;
+            res_handle.readFully(
+                res_handle.borrow(&session.snapshot_fd),
+                data_buf[0..want],
+                step.offset,
+            ) catch |err| {
+                frame.logger.logger.warn("snapshot dump read failed", .{
+                    .ring_idx = frame.ring_idx,
+                    .host_idx = entry.host_idx,
+                    .log_host_id = host_id,
+                    .seq_id = step.seq_id,
+                    .offset = step.offset,
+                    .err = @errorName(err),
+                });
+                return .read_error;
+            };
+            actual.chunk_len = want;
+            break :blk snapshot_transfer.snapshotDelivery(data_buf[0..want]);
+        },
+        .final_log => snapshot_transfer.finalLogDelivery(),
+    };
+
+    switch (sendSnapshotReplyNow(frame, entry, host_id, step.seq_id, delivery, session)) {
+        .sent => {
+            applySnapshotStep(session, actual);
+            return .sent;
+        },
+        .backpressure => return .backpressure,
+        .failed => return .failed,
+    }
+}
+
+/// A read error on the pinned dump becomes one `delivery_failure` for the
+/// exchange that could not be generated. The descriptor and pinned path are
+/// released first; backpressure on this failure replays the same marker.
+fn failSnapshotRead(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    host_id: u8,
+    session: *SnapshotResponderSession,
+    seq_id: u32,
+) DispatchResult {
+    frame.logger.logger.warn("snapshot dump read failed; sending delivery_failure", .{
+        .ring_idx = frame.ring_idx,
+        .host_idx = entry.host_idx,
+        .log_host_id = host_id,
+        .seq_id = seq_id,
+    });
+    cleanupSnapshotSession(frame.ctrl.allocator, session);
+    session.* = .{
+        .active = true,
+        .seq_id = seq_id,
+        .pending_failure = responder_diag_snapshot_read_error,
+        .pending_failure_seq = seq_id,
+    };
+    return flushSnapshotPendingFailure(frame, entry, host_id, session);
+}
+
+/// Sends the response for the current (not yet committed) exchange. Used on
+/// the initial request and on a replay of that request after backpressure.
+fn sendCurrentSnapshotResponse(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    host_id: u8,
+    session: *SnapshotResponderSession,
+) DispatchResult {
+    const step = currentSnapshotStep(session);
+    switch (sendSnapshotStep(frame, entry, host_id, session, step)) {
+        .sent => return .consumed,
+        .backpressure => {
+            session.request_retry = true;
+            return .retry;
+        },
+        .failed => {
+            cleanupSnapshotSession(frame.ctrl.allocator, session);
+            return .consumed;
+        },
+        .read_error => return failSnapshotRead(frame, entry, host_id, session, step.seq_id),
+    }
+}
+
+/// Sends the response after a matching commit. State still names the previous
+/// exchange until this send succeeds, so backpressure leaves offset and seq
+/// untouched and the commit frame replays without double-advancing.
+fn sendNextSnapshotAfterCommit(
+    frame: *Frame,
+    entry: *cluster_transport.LinkEntry,
+    host_id: u8,
+    session: *SnapshotResponderSession,
+) DispatchResult {
+    const step = nextSnapshotStep(session) orelse {
+        cleanupSnapshotSession(frame.ctrl.allocator, session);
+        return .consumed;
+    };
+    switch (sendSnapshotStep(frame, entry, host_id, session, step)) {
+        .sent => return .consumed,
+        .backpressure => return .retry,
+        .failed => {
+            cleanupSnapshotSession(frame.ctrl.allocator, session);
+            return .consumed;
+        },
+        .read_error => return failSnapshotRead(frame, entry, host_id, session, step.seq_id),
+    }
+}
+
+/// `OP_DELIVER_SNAPSHOT` selects the responder snapshot source and drives the
+/// first stop-and-wait response. Malformed requests and unknown
+/// hosts/ineligible peers are consumed with a warning; a repeated request
+/// replaces the session at `seq_id = 0`, while a request replayed after send
+/// backpressure resumes the pinned session. Source errors answer with exactly
+/// one `delivery_failure` (`seq_id = 0`), retried on backpressure until sent.
 fn onDeliverSnapshotFrame(
     frame: *Frame,
     entry: *cluster_transport.LinkEntry,
     bytes: []const u8,
 ) DispatchResult {
     const view = cluster_transport.decodeFrame(bytes) catch return .death;
+    syncCatchUpLogResets(frame);
     const request = cluster_transport.decodeDeliverSnapshot(view.payload) catch |err| {
         frame.logger.logger.warn("snapshot request malformed", .{
             .ring_idx = frame.ring_idx,
@@ -6122,95 +7649,189 @@ fn onDeliverSnapshotFrame(
         return .consumed;
     };
 
-    var payload: ["snapshot_transfer_deferred".len + 16]u8 = undefined;
-    const len = cluster_transport.encodeDeliverSnapshotResponse(&payload, .{
-        .host_id = request.host_id,
-        .seq_id = 0,
-        .data = .{ .delivery_failure = .{ .diag = "snapshot_transfer_deferred" } },
-    }) catch |err| {
-        frame.logger.logger.warn("snapshot deferred reply could not be encoded", .{
+    const logic = frame.logic orelse {
+        clearResponderLinkState(entry);
+        frame.logger.logger.warn("snapshot request ignored: no consensus driver", .{
             .ring_idx = frame.ring_idx,
             .host_idx = entry.host_idx,
-            .err = @errorName(err),
+            .log_host_id = request.host_id,
         });
         return .consumed;
     };
+    if (!catchUpPeerEligible(frame, entry)) {
+        clearResponderLinkState(entry);
+        frame.logger.logger.warn("snapshot request ignored: peer not eligible", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = entry.host_idx,
+            .log_host_id = request.host_id,
+        });
+        return .consumed;
+    }
+    if (request.host_id >= logic.logs.len) {
+        clearResponderLinkState(entry);
+        frame.logger.logger.warn("snapshot request ignored: unknown log host", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = entry.host_idx,
+            .log_host_id = request.host_id,
+        });
+        return .consumed;
+    }
+    if (frame.snapshot_transfers_closed) {
+        if (responderSnapshotSessions(frame, entry, false)) |snapshots| {
+            if (request.host_id < snapshots.len) {
+                cleanupSnapshotSession(frame.ctrl.allocator, &snapshots[request.host_id]);
+            }
+        }
+        frame.logger.logger.warn("snapshot request ignored: shutting down", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = entry.host_idx,
+            .log_host_id = request.host_id,
+        });
+        return .consumed;
+    }
 
-    sendFrame(
-        frame,
-        entry,
-        cluster_transport.OP_DELIVER_SNAPSHOT_RESPONSE,
-        payload[0..len],
-        null,
-    ) catch |err| switch (err) {
-        error.Backpressure, error.RingFull => return .retry,
-        else => {
-            frame.logger.logger.warn("snapshot deferred reply could not be sent", .{
-                .ring_idx = frame.ring_idx,
-                .host_idx = entry.host_idx,
-                .err = @errorName(err),
-            });
-            return .consumed;
-        },
+    const sessions = responderSnapshotSessions(frame, entry, true) orelse {
+        frame.logger.logger.err("snapshot session allocation failed", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = entry.host_idx,
+            .log_host_id = request.host_id,
+        });
+        return .consumed;
     };
-    return .consumed;
+    const session = &sessions[request.host_id];
+
+    if (session.active and session.pending_failure != null) {
+        return flushSnapshotPendingFailure(frame, entry, request.host_id, session);
+    }
+    if (session.active and session.request_retry) {
+        session.request_retry = false;
+        return sendCurrentSnapshotResponse(frame, entry, request.host_id, session);
+    }
+
+    // A repeated request replaces the old session: the old pinned descriptor
+    // and path are released before the new source is selected at seq_id 0.
+    cleanupSnapshotSession(frame.ctrl.allocator, session);
+
+    const source = loadSnapshotSource(frame, request.host_id) catch |err| {
+        const diag = snapshotSourceDiag(err);
+        frame.logger.logger.warn("snapshot source unavailable", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = entry.host_idx,
+            .log_host_id = request.host_id,
+            .diag = diag,
+        });
+        session.* = .{
+            .active = true,
+            .seq_id = 0,
+            .pending_failure = diag,
+            .pending_failure_seq = 0,
+        };
+        return flushSnapshotPendingFailure(frame, entry, request.host_id, session);
+    };
+
+    session.* = .{
+        .active = true,
+        .seq_id = 0,
+        .awaiting_commit = false,
+        .state = source.state,
+        .wal_path = source.wal_path,
+        .tag = source.tag,
+        .snapshot_fd = source.snapshot_fd,
+        .dump_len = source.dump_len,
+        .header = .{
+            .host_idx = request.host_id,
+            .index_idx = frame.index_idx,
+            .state = source.state,
+            .dump_len = source.dump_len,
+        },
+        .phase = .header,
+        .dump_cursor = snapshot_transfer.DumpCursor.init(source.dump_len),
+    };
+    return sendCurrentSnapshotResponse(frame, entry, request.host_id, session);
 }
 
-/// Unexpected snapshot responses and commits are consumed and ignored with a
-/// warning, never retried. Decoding is only for the diagnostic fields; a
-/// malformed payload does not keep the frame at the cursor either.
-fn onUnexpectedSnapshotFrame(
+/// `OP_DELIVER_SNAPSHOT_COMMIT` is the responder stop-and-wait commit path.
+/// Only a commit matching the active session's outstanding `seq_id` advances
+/// the stream; a malformed, stale, or unexpected commit is consumed with a
+/// warning. Backpressure on the next response keeps the commit frame at the
+/// cursor and leaves offset/seq unadvanced.
+fn onDeliverSnapshotCommitFrame(
     frame: *Frame,
     entry: *cluster_transport.LinkEntry,
     bytes: []const u8,
-    op: u8,
 ) DispatchResult {
-    const view = cluster_transport.decodeFrame(bytes) catch |err| {
-        frame.logger.logger.warn("unexpected snapshot frame ignored", .{
+    const view = cluster_transport.decodeFrame(bytes) catch return .death;
+    syncCatchUpLogResets(frame);
+    const commit = cluster_transport.decodeDeliverSnapshotCommit(view.payload) catch |err| {
+        frame.logger.logger.warn("snapshot commit malformed", .{
             .ring_idx = frame.ring_idx,
             .host_idx = entry.host_idx,
-            .op_code = op,
             .err = @errorName(err),
         });
         return .consumed;
     };
 
-    switch (op) {
-        cluster_transport.OP_DELIVER_SNAPSHOT_RESPONSE => {
-            if (cluster_transport.decodeDeliverSnapshotResponse(view.payload)) |response| {
-                frame.logger.logger.warn("unexpected snapshot response ignored", .{
-                    .ring_idx = frame.ring_idx,
-                    .host_idx = entry.host_idx,
-                    .log_host_id = response.host_id,
-                    .seq_id = response.seq_id,
-                });
-            } else |err| {
-                frame.logger.logger.warn("unexpected snapshot response ignored", .{
-                    .ring_idx = frame.ring_idx,
-                    .host_idx = entry.host_idx,
-                    .err = @errorName(err),
-                });
-            }
-        },
-        cluster_transport.OP_DELIVER_SNAPSHOT_COMMIT => {
-            if (cluster_transport.decodeDeliverSnapshotCommit(view.payload)) |commit| {
-                frame.logger.logger.warn("unexpected snapshot commit ignored", .{
-                    .ring_idx = frame.ring_idx,
-                    .host_idx = entry.host_idx,
-                    .log_host_id = commit.host_id,
-                    .seq_id = commit.seq_id,
-                });
-            } else |err| {
-                frame.logger.logger.warn("unexpected snapshot commit ignored", .{
-                    .ring_idx = frame.ring_idx,
-                    .host_idx = entry.host_idx,
-                    .err = @errorName(err),
-                });
-            }
-        },
-        else => unreachable,
+    const logic = frame.logic orelse return .consumed;
+    if (!catchUpPeerEligible(frame, entry)) {
+        clearResponderLinkState(entry);
+        frame.logger.logger.warn("snapshot commit ignored: peer not eligible", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = entry.host_idx,
+            .log_host_id = commit.host_id,
+            .seq_id = commit.seq_id,
+        });
+        return .consumed;
     }
-    return .consumed;
+    if (commit.host_id >= logic.logs.len) {
+        frame.logger.logger.warn("stale snapshot commit ignored", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = entry.host_idx,
+            .log_host_id = commit.host_id,
+            .seq_id = commit.seq_id,
+        });
+        return .consumed;
+    }
+    const snapshots = responderSnapshotSessions(frame, entry, false) orelse {
+        frame.logger.logger.warn("stale snapshot commit ignored", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = entry.host_idx,
+            .log_host_id = commit.host_id,
+            .seq_id = commit.seq_id,
+        });
+        return .consumed;
+    };
+    if (commit.host_id >= snapshots.len) {
+        frame.logger.logger.warn("stale snapshot commit ignored", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = entry.host_idx,
+            .log_host_id = commit.host_id,
+            .seq_id = commit.seq_id,
+        });
+        return .consumed;
+    }
+    const session = &snapshots[commit.host_id];
+
+    if (session.active and session.pending_failure != null) {
+        return flushSnapshotPendingFailure(frame, entry, commit.host_id, session);
+    }
+    if (!session.active or !session.awaiting_commit or commit.seq_id != session.seq_id) {
+        frame.logger.logger.warn("stale snapshot commit ignored", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = entry.host_idx,
+            .log_host_id = commit.host_id,
+            .seq_id = commit.seq_id,
+        });
+        return .consumed;
+    }
+
+    if (!session.next_pending) {
+        if (session.phase == .final_log) {
+            cleanupSnapshotSession(frame.ctrl.allocator, session);
+            return .consumed;
+        }
+        session.next_pending = true;
+    }
+    return sendNextSnapshotAfterCommit(frame, entry, commit.host_id, session);
 }
 
 /// A consensus frame: a record a peer authored, or its vote on a record of
@@ -6929,6 +8550,11 @@ pub fn teardownLinks(frame: *Frame) void {
 
 pub fn closeLinks(frame: *Frame) void {
     frame.links_closed = true;
+    // Closing every link cancels requester transfers and frees dump/log
+    // buffers before the shutdown report; responder runtime state is released
+    // by each entry's resetConnection below and by resetAllCatchUpRuntime.
+    resetAllCatchUpRuntime(frame);
+    reapSettledSnapshotAdoptions(frame);
     const table = linkTable(frame) orelse return;
     const now_ns = zigring.monotonicNs();
 

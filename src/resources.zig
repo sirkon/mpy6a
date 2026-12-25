@@ -85,6 +85,80 @@ pub const SnapshotJob = struct {
     snapshot_path: [:0]u8,
 };
 
+/// Why an elephant-side snapshot adoption failed before its registry commit.
+/// These are the mapped reasons the index sees in `SnapshotAdoptFailed`.
+pub const AdoptionFailure = enum {
+    snapshot_write_failed,
+    wal_create_failed,
+    registry_rewrite_failed,
+    cancelled,
+};
+
+/// Where a received snapshot's adoption stands. The index thread advances the
+/// phases across the elephant reply and its step-5 continuation; the elephant
+/// writes only `fd`, `committed` and `failure` before replying.
+pub const SnapshotAdoptionPhase = enum {
+    /// Validated and accepted, but the adopt request has not reached an
+    /// elephant ring yet (cross-task backpressure retries it later).
+    queued,
+    /// `SnapshotAdopt` was posted; the elephant owns the file work.
+    elephant,
+    /// The elephant committed snapshot+WAL+registry; the index's step 5
+    /// (writer quiet, temp-ring adopt, pair-area copy, retirement) is due.
+    switch_pending,
+    /// Step 5 switched the pair writer; the gate is open.
+    switched,
+    /// The attempt ended in failure; local pair state was never switched.
+    failed,
+};
+
+/// One received snapshot's durable adoption context, owned by the controller
+/// allocator and addressed across threads by its handle. `dump` and the two
+/// paths are owned here; `fd` is the empty WAL descriptor the elephant hands
+/// to the index for `walAdoptWrite`; `switch_writer` is the index-side writer
+/// built over temp ring `k` until the pair-area copy completes.
+pub const SnapshotAdoptionJob = struct {
+    host_idx: u8,
+    index_idx: u16,
+    /// The requesting index ring: the elephant replies there.
+    ring_idx: u16,
+    /// The temporary snapshot slot (also its temp ring index).
+    k: u32,
+    /// `Y`, the received snapshot's state; used as both path tag and WAL head.
+    tag: u128,
+    dump: []u8,
+    snapshot_path: [:0]u8,
+    wal_path: [:0]u8,
+    /// Elephant output: the empty tagged WAL kept open for writer adoption.
+    fd: res_handle.FileHandle = .{},
+    /// Elephant output: true once the registry rewrite committed.
+    committed: bool = false,
+    /// Elephant output on failure: the mapped step failure.
+    failure: ?AdoptionFailure = null,
+    /// Index-thread phase (the elephant never reads it).
+    phase: SnapshotAdoptionPhase = .queued,
+    /// Whether the snapshot slot `k` is still held by this job.
+    slot_held: bool = true,
+    /// Index step 5's adopted writer before the pair-area copy/retirement.
+    switch_writer: ?*wal.WalWriteFile = null,
+    /// Whether the elephant published this job's pair adoption mark before the
+    /// registry commit. Cleared by index step 5 once the pair-area copy lands
+    /// (or by the elephant on a pre-commit failure).
+    mark_published: bool = false,
+    /// Index-thread retry delay for queued work after a post-commit failure.
+    retry_at_ns: u64 = 0,
+};
+
+/// Test-only adoption failure seams, checked by the elephant at each step.
+pub const AdoptionTestStep = enum {
+    none,
+    snapshot_write,
+    after_snapshot_write,
+    wal_create,
+    after_wal_create,
+    registry_rewrite,
+};
+
 /// One index thread's link storage: a slot per host of the replication group,
 /// the own slot never used (designs/CONSENSUS-TOPOLOGY-AND-TRANSPORT.md §2).
 ///
@@ -788,6 +862,16 @@ pub const Controller = struct {
     /// also the procedure's temp ring (designs/SNAPSHOTS.md §2.1).
     snapshot_slots: cross_slots.SlotPool(cross_task.SnapshotSlot),
 
+    /// One active or last-completed received-snapshot adoption per pair,
+    /// indexed exactly as `wal_writers`. Runtime-only; the job is owned by the
+    /// controller allocator.
+    snapshot_adoptions: []?*SnapshotAdoptionJob,
+
+    /// Serializes `rewriteRegistry` when two elephants rewrite one index's
+    /// registry concurrently (local snapshot procedure and received adoption,
+    /// or two received adoptions for different hosts). Elephant-side only.
+    registry_lock: std.atomic.Mutex = .unlocked,
+
     /// Round-robin cursor over the elephant rings, shared by every thread that
     /// dispatches a snapshot task. Tasks are rare, so the contention this
     /// creates is a non-issue (§2.1).
@@ -887,6 +971,21 @@ pub const Controller = struct {
     /// `O_DIRECT`. Production never sets it.
     test_fail_direct_io: bool = false,
 
+    /// Test seam: fail adoption at a chosen elephant step. Production never
+    /// sets it.
+    test_fail_adoption_step: AdoptionTestStep = .none,
+
+    /// Test seam: fail the next index-side step-5 pair-area copy once, leaving
+    /// the old writer and the pending adoption retry state in place.
+    test_fail_adoption_pair_copy: bool = false,
+
+    /// Test observation: file-work counters and the tid of the last blocking
+    /// snapshot write/sync, so tests can prove the index thread performed no
+    /// durable file I/O. Production reads none of them.
+    test_snapshot_file_writes: std.atomic.Value(u32) = .init(0),
+    test_snapshot_syncs: std.atomic.Value(u32) = .init(0),
+    test_snapshot_io_tid: std.atomic.Value(i32) = .init(0),
+
     /// Allocates the shared arrays. Rings stay `undefined` here: each thread
     /// publishes its own ring during its initialization.
     pub fn init(self: *Self, allocator: std.mem.Allocator, cfg: *const config.Config) !void {
@@ -916,6 +1015,10 @@ pub const Controller = struct {
         const wal_writers = try allocator.alloc(?*wal.WalWriteFile, @as(usize, cfg.indexes) * cfg.wal.hosts());
         errdefer allocator.free(wal_writers);
         @memset(wal_writers, null);
+
+        const snapshot_adoptions = try allocator.alloc(?*SnapshotAdoptionJob, @as(usize, cfg.indexes) * cfg.wal.hosts());
+        errdefer allocator.free(snapshot_adoptions);
+        @memset(snapshot_adoptions, null);
 
         // The transport is dark with a single host: no peer table, no link
         // storage, nothing allocated before a link exists.
@@ -954,6 +1057,7 @@ pub const Controller = struct {
             .init_ring = undefined,
             .cross_slots = undefined,
             .snapshot_slots = undefined,
+            .snapshot_adoptions = snapshot_adoptions,
             .elephant_cursor = std.atomic.Value(u32).init(0),
             .compensators = state.CompensatorMap.init(allocator),
             .compensator_names = .empty,
@@ -996,6 +1100,17 @@ pub const Controller = struct {
     /// caller must have joined all working threads first. The init ring goes
     /// last because it may be the poller master every worker ring attaches to.
     pub fn deinit(self: *Self) void {
+        // Received-snapshot adoptions still holding a job or temp slot are
+        // released before the pools and writers go; their files are already
+        // on disk (orphans or committed) and need no thread drain here.
+        for (self.snapshot_adoptions, 0..) |maybe_adoption, pair| {
+            if (maybe_adoption) |job| {
+                self.releaseSnapshotAdoptionJob(job);
+                self.snapshot_adoptions[pair] = null;
+            }
+        }
+        self.allocator.free(self.snapshot_adoptions);
+
         // Live WAL writers outlive their index thread only in a failed
         // shutdown; release whichever are still registered. Their thread rings
         // are already gone, so nothing is drained here: only the descriptor is
@@ -1220,10 +1335,12 @@ pub const Controller = struct {
         const fd: posix.fd_t = @intCast(fd_raw);
         var held = res_handle.adopt(fd);
 
+        self.noteSnapshotFileIo(false);
         res_handle.syncAll(fd) catch |err| {
             _ = res_handle.close(&held);
             return err;
         };
+        self.noteSnapshotFileIo(true);
 
         return held;
     }
@@ -1232,7 +1349,6 @@ pub const Controller = struct {
     /// `fdatasync`, close. The data is durable before a refused close is
     /// reported, so the caller's error means the bytes reached the device.
     pub fn writeSnapshotDump(self: *Self, path: [:0]const u8, bytes: []const u8) !void {
-        _ = self;
         const fd_raw = std.os.linux.open(path, .{
             .ACCMODE = .RDWR,
             .CREAT = true,
@@ -1243,6 +1359,7 @@ pub const Controller = struct {
 
         const fd: posix.fd_t = @intCast(fd_raw);
         var held = res_handle.adopt(fd);
+        self.noteSnapshotFileIo(false);
         res_handle.writeAll(fd, bytes) catch |err| {
             _ = res_handle.close(&held);
             return err;
@@ -1251,6 +1368,7 @@ pub const Controller = struct {
             _ = res_handle.close(&held);
             return err;
         };
+        self.noteSnapshotFileIo(true);
 
         const closed = res_handle.close(&held);
         if (closed != .SUCCESS) return std.posix.unexpectedErrno(closed);
@@ -1261,6 +1379,22 @@ pub const Controller = struct {
     pub fn unlinkFile(self: *Self, path: [:0]const u8) std.os.linux.E {
         _ = self;
         return std.os.linux.errno(std.os.linux.unlink(path));
+    }
+
+    /// Opens `path` read-only and returns the owned descriptor. The responder
+    /// pins it for the lifetime of a snapshot session and reads through it on
+    /// demand; the caller releases it with `res_handle.close`.
+    pub fn openFileRead(self: *Self, path: []const u8) !res_handle.FileHandle {
+        const path_z = try self.allocator.dupeSentinel(u8, path, 0);
+        defer self.allocator.free(path_z);
+
+        const fd_raw = std.os.linux.open(path_z, .{ .ACCMODE = .RDONLY }, 0);
+        const errno = std.os.linux.errno(fd_raw);
+        if (errno != .SUCCESS) return switch (errno) {
+            .NOENT => error.FileNotFound,
+            else => std.posix.unexpectedErrno(errno),
+        };
+        return res_handle.adopt(@intCast(fd_raw));
     }
 
     /// Reads `path` whole, raw: the snapshot's bytes before `loadIndexState`.
@@ -1802,6 +1936,23 @@ pub const Controller = struct {
         }
     }
 
+    /// Prepares a received adoption's crash marker before the registry commit:
+    /// mints temp ring `k` as the empty `Y` chain, then publishes the adoption
+    /// mark. A crash before the commit aborts the mark with an empty temp ring;
+    /// a crash after the commit makes `runAdoptionRule` copy this ring into the
+    /// pair area even when the old pair battery still holds a live tail.
+    pub fn prepareAdoptionMark(
+        self: *Self,
+        host_idx: u8,
+        index_idx: u16,
+        k: u32,
+        tag: u128,
+    ) !void {
+        const area = try self.walArea(wal.tempAreaIdx(k, self.wal_pairs));
+        wal.mintArea(area, self.cfg.wal.buffers(), self.cfg.wal.lba(), tag, self.wal_mode);
+        try self.publishAdoptionMark(host_idx, index_idx, k, tag);
+    }
+
     /// Zeroes the pair area's control line: the procedure is over, swapped or
     /// unwound, and no mark references temp ring `k` any more (§3.4, §8).
     pub fn clearAdoptionMark(self: *Self, host_idx: u8, index_idx: u16) !void {
@@ -2212,6 +2363,9 @@ pub const Controller = struct {
     /// needs no directory sync, since after any crash either the old or the
     /// new content stands whole. `entry` borrows its paths for the render.
     pub fn rewriteRegistry(self: *Self, index_idx: u16, entry: RegistryEntry) !void {
+        while (!self.registry_lock.tryLock()) std.Thread.yield() catch {};
+        defer self.registry_lock.unlock();
+
         const read = try self.readRegistryRaw(index_idx);
         defer if (read) |bytes| self.allocator.free(bytes);
         const raw = read orelse "";
@@ -2279,10 +2433,12 @@ pub const Controller = struct {
             _ = std.os.linux.close(fd);
             return err;
         };
+        self.noteSnapshotFileIo(false);
         res_handle.syncAll(fd) catch |err| {
             _ = std.os.linux.close(fd);
             return err;
         };
+        self.noteSnapshotFileIo(true);
         const closed = std.os.linux.errno(std.os.linux.close(fd));
         if (closed != .SUCCESS) return std.posix.unexpectedErrno(closed);
 
@@ -3864,6 +4020,31 @@ pub const Controller = struct {
         return persisted;
     }
 
+    /// Validates a loaded snapshot's consensus sections against the live log
+    /// count before any mutation: every registry/chain/base host must name an
+    /// existing log, every base frontier must have `log_count` components, and
+    /// a log may appear at most once in the base list.
+    pub fn validateLogPersisted(
+        self: *Self,
+        log_count: usize,
+        persisted: *const state.LogPersisted,
+    ) !void {
+        _ = self;
+        for (persisted.registry) |record| {
+            if (record.host >= log_count) return error.CorruptInput;
+        }
+        for (persisted.chains) |chain| {
+            if (chain.key.lost_host >= log_count) return error.CorruptInput;
+        }
+        for (persisted.bases, 0..) |entry, i| {
+            if (entry.host >= log_count) return error.CorruptInput;
+            if (entry.base.frontier.len != log_count) return error.CorruptInput;
+            for (persisted.bases[0..i]) |previous| {
+                if (previous.host == entry.host) return error.CorruptInput;
+            }
+        }
+    }
+
     /// Installs a loaded snapshot's consensus sections into the live logs.
     /// The pair's own log takes the registry and the chain history; every
     /// log named by a `Base` entry gets its horizon map. The loader's memory
@@ -3875,16 +4056,15 @@ pub const Controller = struct {
         persisted: *const state.LogPersisted,
     ) !void {
         if (logs.len == 0 or host_idx >= logs.len) return;
+        try self.validateLogPersisted(logs.len, persisted);
         const log = &logs[host_idx];
 
         for (persisted.registry) |record| {
-            if (record.host >= logs.len) return error.CorruptInput;
             const got = try log.registry.getOrPut(.{ .host = record.host, .epoch = record.epoch });
             got.value_ptr.* = record;
         }
 
         for (persisted.chains) |chain| {
-            if (chain.key.lost_host >= logs.len) return error.CorruptInput;
             const got = try log.chains.getOrPut(chain.key);
             if (!got.found_existing) {
                 got.value_ptr.* = .{
@@ -3900,10 +4080,103 @@ pub const Controller = struct {
         }
 
         for (persisted.bases) |entry| {
-            if (entry.host >= logs.len) return error.CorruptInput;
-            if (entry.base.frontier.len != logs.len) return error.CorruptInput;
             try self.installBase(&logs[entry.host], entry.base.slice, entry.base.frontier);
         }
+    }
+
+    /// Replace variant of `installLogPersisted`: clears the pair's own log
+    /// registry and chain history (freeing every member/parked list), installs
+    /// the snapshot's sections, and updates every log's `Base` monotonically
+    /// like `installBase`. All validation and allocations happen before the
+    /// commit point, so corrupt input or OOM leaves the live logs unchanged.
+    pub fn installLogPersistedReplace(
+        self: *Self,
+        logs: []state.Log,
+        host_idx: u8,
+        persisted: *const state.LogPersisted,
+    ) !void {
+        if (logs.len == 0 or host_idx >= logs.len) return;
+        try self.validateLogPersisted(logs.len, persisted);
+
+        var new_registry = state.IsolationRegistry.init(self.allocator);
+        errdefer new_registry.deinit();
+        for (persisted.registry) |record| {
+            const got = try new_registry.getOrPut(.{ .host = record.host, .epoch = record.epoch });
+            got.value_ptr.* = record;
+        }
+
+        var new_chains = state.ChainMap.init(self.allocator);
+        errdefer {
+            var cleanup = new_chains.iterator();
+            while (cleanup.nextMut(&new_chains)) |bucket| {
+                bucket.val.members.deinit(self.allocator);
+                bucket.val.parked.deinit(self.allocator);
+            }
+            new_chains.deinit();
+        }
+        for (persisted.chains) |chain| {
+            const got = try new_chains.getOrPut(chain.key);
+            if (!got.found_existing) {
+                got.value_ptr.* = .{
+                    .terminal = chain.terminal,
+                    .position = chain.position,
+                    .last_host = chain.last_host,
+                    .last_state = chain.last_state,
+                    .finished = chain.finished,
+                };
+            }
+            try got.value_ptr.members.appendSlice(self.allocator, chain.members);
+            try got.value_ptr.parked.appendSlice(self.allocator, chain.parked);
+        }
+
+        const BaseUpdate = struct { host: u8, slice: u128, frontier: []u128 };
+        var base_updates: std.ArrayList(BaseUpdate) = .empty;
+        defer base_updates.deinit(self.allocator);
+        errdefer for (base_updates.items) |update| self.allocator.free(update.frontier);
+        for (persisted.bases) |entry| {
+            const log = &logs[entry.host];
+            if (log.base) |old| {
+                if (entry.base.slice <= old.slice) continue;
+            }
+            const copy = try self.allocator.dupe(u128, entry.base.frontier);
+            base_updates.append(self.allocator, .{
+                .host = entry.host,
+                .slice = entry.base.slice,
+                .frontier = copy,
+            }) catch |err| {
+                self.allocator.free(copy);
+                return err;
+            };
+        }
+
+        // Commit point: every fallible allocation above succeeded. The old
+        // own-log sections are freed and replaced; base maps are monotonic.
+        const log = &logs[host_idx];
+        {
+            var it = log.chains.iterator();
+            while (it.nextMut(&log.chains)) |bucket| {
+                bucket.val.members.deinit(self.allocator);
+                bucket.val.parked.deinit(self.allocator);
+            }
+            log.chains.deinit();
+            log.registry.deinit();
+        }
+        log.registry = new_registry;
+        log.chains = new_chains;
+        for (base_updates.items) |update| {
+            const target = &logs[update.host];
+            if (target.base) |old| self.allocator.free(old.frontier);
+            target.base = .{ .slice = update.slice, .frontier = update.frontier };
+            target.base_seq = update.slice;
+        }
+    }
+
+    /// Replaces `dest` with the owned contents of `src` while keeping the
+    /// `dest` pointer identity. The old data set is fully released; `src` is
+    /// moved out and must not be deinitialized afterwards.
+    pub fn replaceIndexState(self: *Self, dest: *state.IndexState, src: *state.IndexState) void {
+        self.deinitIndexState(dest);
+        dest.* = src.*;
     }
 
     /// Replaces one log's horizon map with a copy of `frontier`.
@@ -3987,6 +4260,125 @@ pub const Controller = struct {
     /// acquires or a terminal handler releases.
     pub fn snapshotWorkOutstanding(self: *Self) bool {
         return self.snapshot_slots.inUseCount() != 0;
+    }
+
+    /// Marks one blocking snapshot file write/sync observation for tests. The
+    /// tid identifies the calling thread, so an index-thread test can prove
+    /// the elephant performed the durable work.
+    fn noteSnapshotFileIo(self: *Self, sync: bool) void {
+        _ = self.test_snapshot_file_writes.fetchAdd(1, .monotonic);
+        if (sync) {
+            _ = self.test_snapshot_syncs.fetchAdd(1, .monotonic);
+            self.test_snapshot_io_tid.store(@intCast(std.os.linux.gettid()), .release);
+        } else {
+            self.test_snapshot_io_tid.store(@intCast(std.os.linux.gettid()), .release);
+        }
+    }
+
+    /// Mints a received-snapshot adoption job on the controller allocator:
+    /// duplicates the validated dump, renders the pair's local snapshot and WAL
+    /// paths with tag `Y`, and records the temp ring slot and requesting ring.
+    pub fn mintSnapshotAdoptionJob(
+        self: *Self,
+        host_idx: u8,
+        index_idx: u16,
+        ring_idx: u16,
+        k: u32,
+        tag: u128,
+        dump_bytes: []const u8,
+    ) !*SnapshotAdoptionJob {
+        const job = try self.allocator.create(SnapshotAdoptionJob);
+        errdefer self.allocator.destroy(job);
+
+        const dump = try self.allocator.dupe(u8, dump_bytes);
+        errdefer self.allocator.free(dump);
+
+        const dir = try self.indexDirPath(index_idx);
+        defer self.allocator.free(dir);
+
+        const wal_path = try wal.walPath(self.allocator, dir, host_idx, index_idx, tag);
+        errdefer self.allocator.free(wal_path);
+        const snapshot_path = try wal.snapshotPath(self.allocator, dir, host_idx, index_idx, tag);
+        errdefer self.allocator.free(snapshot_path);
+
+        job.* = .{
+            .host_idx = host_idx,
+            .index_idx = index_idx,
+            .ring_idx = ring_idx,
+            .k = k,
+            .tag = tag,
+            .dump = dump,
+            .snapshot_path = snapshot_path,
+            .wal_path = wal_path,
+        };
+        return job;
+    }
+
+    /// Releases one adoption job: closes any held descriptor, retires a
+    /// still-pending index step-5 writer, releases its temp ring slot if still
+    /// held, frees the dump and paths, and destroys the shell.
+    pub fn releaseSnapshotAdoptionJob(self: *Self, job: *SnapshotAdoptionJob) void {
+        if (job.switch_writer) |writer| {
+            self.closeWalWrite(null, writer);
+            job.switch_writer = null;
+        }
+        _ = self.closeHeld(&job.fd);
+        if (job.slot_held) {
+            self.snapshot_slots.at(job.k).status = .idle;
+            self.snapshot_slots.release(job.k);
+            job.slot_held = false;
+        }
+        if (job.dump.len != 0) self.allocator.free(job.dump);
+        self.allocator.free(job.snapshot_path);
+        self.allocator.free(job.wal_path);
+        self.allocator.destroy(job);
+    }
+
+    /// The adoption slot of one pair, matching `wal_writers` indexing.
+    pub fn snapshotAdoptionSlot(self: *Self, host_idx: u8, index_idx: u16) *?*SnapshotAdoptionJob {
+        return &self.snapshot_adoptions[self.walPairOf(host_idx, index_idx)];
+    }
+
+    /// The pair's adoption job, or null.
+    pub fn snapshotAdoptionFor(self: *Self, host_idx: u8, index_idx: u16) ?*SnapshotAdoptionJob {
+        return self.snapshotAdoptionSlot(host_idx, index_idx).*;
+    }
+
+    /// Whether the pair has an adoption that is pending or committed but not
+    /// yet switched. While true the tail gate and snapshot install must hold.
+    pub fn snapshotAdoptionActiveFor(self: *Self, host_idx: u8, index_idx: u16) bool {
+        const job = self.snapshotAdoptionFor(host_idx, index_idx) orelse return false;
+        return switch (job.phase) {
+            .queued, .elephant, .switch_pending => true,
+            .switched, .failed => false,
+        };
+    }
+
+    /// Whether any pair of one index has an active adoption.
+    pub fn snapshotAdoptionsActiveForIndex(self: *Self, index_idx: u16) bool {
+        const hosts = self.cfg.wal.hosts();
+        var host: u32 = 0;
+        while (host < hosts) : (host += 1) {
+            if (self.snapshotAdoptionActiveFor(@intCast(host), index_idx)) return true;
+        }
+        return false;
+    }
+
+    /// Whether a received-snapshot adoption of one index still excludes a
+    /// local snapshot procedure: either still active, or switched on disk and
+    /// awaiting the requester's in-memory install. A local procedure started
+    /// in that window would tag and clone the old data set and could publish a
+    /// registry line over the committed snapshot.
+    pub fn snapshotAdoptionBlocksLocalProcedure(self: *Self, index_idx: u16) bool {
+        const hosts = self.cfg.wal.hosts();
+        var host: u32 = 0;
+        while (host < hosts) : (host += 1) {
+            const idx: u8 = @intCast(host);
+            if (self.snapshotAdoptionActiveFor(idx, index_idx)) return true;
+            const job = self.snapshotAdoptionSlot(idx, index_idx).* orelse continue;
+            if (job.phase == .switched) return true;
+        }
+        return false;
     }
 
     /// The next elephant ring, in round-robin order over all elephants.

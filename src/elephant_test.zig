@@ -192,3 +192,95 @@ test "hard exits immediately between CQEs without waiting for snapshot jobs" {
     f.ctrl.snapshot_slots.release(job.k);
     f.ctrl.releaseSnapshotJob(job);
 }
+
+
+test "soft elephant drain waits for an in-flight adoption slot released by index step 5" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.ctrl.ensureIndexDir(0);
+
+    const k = try f.ctrl.snapshot_slots.acquire();
+    const dump = "adoption-dump";
+    const job = try f.ctrl.mintSnapshotAdoptionJob(0, 0, index_ring_idx, k, 0x91, dump);
+    f.ctrl.snapshotAdoptionSlot(0, 0).* = job;
+    defer {
+        f.ctrl.snapshotAdoptionSlot(0, 0).* = null;
+        f.ctrl.releaseSnapshotAdoptionJob(job);
+    }
+    f.ctrl.snapshot_slots.at(k).* = .{ .status = .in_flight, .job = @intFromPtr(job) };
+    job.phase = .elephant;
+
+    var loop = f.loop();
+    try expect(!loop.handleCQE(demandCqe(messages.SoftShutdownMsgResult)));
+    try expectEqual(file.Phase.soft_draining, loop.phase);
+
+    // The queued adoption CQE is still served during the drain; the reply
+    // lands on the index ring but the slot stays held through index step 5.
+    try expect(!loop.handleCQE(try crossCqe(&f.ctrl, .{
+        .SnapshotAdopt = .{ .job = @intFromPtr(job) },
+    })));
+    const reply = try recvCrossTask(&f.ctrl, index_ring_idx, replyDeadline());
+    try expectEqual(cross_task.CrossTask.SnapshotAdopted, std.meta.activeTag(reply));
+    try expect(job.fd.isHeld());
+    try expectEqual(@as(usize, 1), f.ctrl.snapshot_slots.inUseCount());
+    try expect(!loop.pollDrain());
+    try expect(f.ctrl.init_ring.ring.popCQE() == null);
+
+    // Index step 5 completes and releases the temp slot: the elephant notices
+    // without another CQE and reports done.
+    f.ctrl.snapshot_slots.at(k).status = .idle;
+    f.ctrl.snapshot_slots.release(k);
+    job.slot_held = false;
+    try expect(loop.pollDrain());
+    try expectShutdownDone(&f.ctrl, elephant_ring_idx, replyDeadline());
+}
+
+test "hard elephant shutdown stops at the CQE boundary with a queued adoption uncommitted" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.ctrl.ensureIndexDir(0);
+
+    const k = try f.ctrl.snapshot_slots.acquire();
+    const job = try f.ctrl.mintSnapshotAdoptionJob(0, 0, index_ring_idx, k, 0x92, "queued");
+    f.ctrl.snapshotAdoptionSlot(0, 0).* = job;
+    defer {
+        f.ctrl.snapshotAdoptionSlot(0, 0).* = null;
+        f.ctrl.releaseSnapshotAdoptionJob(job);
+    }
+    f.ctrl.snapshot_slots.at(k).* = .{ .status = .in_flight, .job = @intFromPtr(job) };
+    job.phase = .elephant;
+
+    var loop = f.loop();
+    const queued_adopt = try crossCqe(&f.ctrl, .{
+        .SnapshotAdopt = .{ .job = @intFromPtr(job) },
+    });
+    const sequence = [_]zigring.CQE{ demandCqe(messages.HardShutdownMsgResult), queued_adopt };
+    var stopped = false;
+    for (sequence) |cqe| {
+        if (loop.handleCQE(cqe)) {
+            stopped = true;
+            break;
+        }
+    }
+    try expect(stopped);
+    try expectEqual(file.Phase.serving, loop.phase);
+    try expectEqual(@as(usize, 1), f.ctrl.snapshot_slots.inUseCount());
+    try expect(f.ctrl.rings[index_ring_idx].ring.popCQE() == null);
+    try expectShutdownDone(&f.ctrl, elephant_ring_idx, replyDeadline());
+
+    // The queued adoption never ran: no files were written and the stored
+    // request slot is still unconsumed; release it for fixture cleanup.
+    try expect(!testFileExists(job.snapshot_path));
+    try expect(!testFileExists(job.wal_path));
+    const slot_idx: u32 = @intCast(queued_adopt.res);
+    f.ctrl.cross_slots.release(slot_idx);
+}
+
+fn testFileExists(path: [:0]const u8) bool {
+    const fd_raw = std.os.linux.open(path, .{ .ACCMODE = .RDONLY }, 0);
+    if (std.os.linux.errno(fd_raw) != .SUCCESS) return false;
+    _ = std.os.linux.close(@intCast(fd_raw));
+    return true;
+}

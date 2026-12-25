@@ -89,6 +89,9 @@ type clusterConfigOptions struct {
 	compensatorName      string
 	compensatorAddrs     []string
 	inflightTimeoutTicks uint64
+	snapshotInterval     time.Duration
+	snapshotBarrierMiB   uint64
+	sessionMaxBytes      uint64
 }
 
 func (o clusterConfigOptions) withDefaults() clusterConfigOptions {
@@ -129,6 +132,15 @@ func (o clusterConfigOptions) withDefaults() clusterConfigOptions {
 	if o.inflightTimeoutTicks == 0 {
 		o.inflightTimeoutTicks = defaultClusterInflightTicks
 	}
+	if o.snapshotInterval == 0 {
+		o.snapshotInterval = 60 * time.Second
+	}
+	if o.snapshotBarrierMiB == 0 {
+		o.snapshotBarrierMiB = 256
+	}
+	if o.sessionMaxBytes == 0 {
+		o.sessionMaxBytes = 16384
+	}
 	return o
 }
 
@@ -156,7 +168,16 @@ type clusterConfig struct {
 	peerPort         uint16
 	compensatorName  string
 	compensatorAddrs []string
+	snapshotInterval time.Duration
 	hosts            []clusterHostConfig
+}
+
+// snapshotWaitBound bounds how long a test waits for the periodic snapshot
+// ticker to run one procedure and publish a registry line. The ticker is
+// armed once per process for the configured interval; one wheel ticker period
+// and the shared tolerance margin cover scheduling.
+func (c *clusterConfig) snapshotWaitBound() time.Duration {
+	return c.snapshotInterval + c.compensationTickerPeriod() + c.deadlineMargin()
 }
 
 // compensationTickerPeriod is the fixed production wheel ticker period.
@@ -347,7 +368,11 @@ func clusterPeerListText(names []string) string {
 	return strings.Join(quoted, " ")
 }
 
-func clusterConfigText(host clusterHostConfig, timing clusterTiming, peerPort uint16, compensatorName string, compensatorAddrs []string, inflightTimeoutTicks uint64) string {
+func clusterConfigText(host clusterHostConfig, opts clusterConfigOptions, peerPort uint16) string {
+	timing := opts.timing
+	compensatorName := opts.compensatorName
+	compensatorAddrs := opts.compensatorAddrs
+	inflightTimeoutTicks := opts.inflightTimeoutTicks
 	peerNames := make([]string, clusterHostCount)
 	for i := range peerNames {
 		if i == host.hostIndex {
@@ -383,7 +408,7 @@ inflight_timeout_ticks = %d
 client_handshake_timeout = 1s
 shard_ping_timeout = %s
 shard_pulse_timeout = %dms
-session_max_bytes = 16384
+session_max_bytes = %d
 compensator_delay = %s
 compensator_metrics_stale = 30s
 compensation_max_attempts = 0
@@ -400,7 +425,7 @@ compensators = fixed {
   }
 }
 wal = shmem { dir = %q shm = %q buffers = 32 hosts = %d lba = 4KiB }
-snapshots = { interval = 60s size_barrier = 256MiB slots = 8 registry_keep = 8 }
+snapshots = { interval = %ds size_barrier = %dMiB slots = 8 registry_keep = 8 }
 cluster = { peer_port = %d peers = { %s } pulse_timeout = %s }
 `,
 		host.bind,
@@ -411,12 +436,15 @@ cluster = { peer_port = %d peers = { %s } pulse_timeout = %s }
 		inflightTimeoutTicks,
 		timing.shardPingTimeout.String(),
 		timing.shardPulseTimeout.Milliseconds(),
+		opts.sessionMaxBytes,
 		timing.compensatorDelay.String(),
 		compensatorName,
 		strings.Join(quotedAddrs, " "),
 		clusterSlashPath(host.walDir),
 		clusterSlashPath(host.shmPath),
 		clusterHostCount,
+		int64(opts.snapshotInterval/time.Second),
+		opts.snapshotBarrierMiB,
 		peerPort,
 		clusterPeerListText(peerNames),
 		timing.clusterPulseTimeout.String(),
@@ -447,6 +475,7 @@ func writeClusterConfigs(t *testing.T, opts clusterConfigOptions) *clusterConfig
 		timing:           opts.timing,
 		compensatorName:  opts.compensatorName,
 		compensatorAddrs: append([]string(nil), opts.compensatorAddrs...),
+		snapshotInterval: opts.snapshotInterval,
 		hosts:            make([]clusterHostConfig, 0, clusterHostCount),
 	}
 
@@ -489,14 +518,7 @@ func writeClusterConfigs(t *testing.T, opts clusterConfigOptions) *clusterConfig
 			snapshotDir: snapshotDir,
 			shmPath:     shmPath,
 		}
-		host.configText = clusterConfigText(
-			host,
-			opts.timing,
-			peerPort,
-			opts.compensatorName,
-			opts.compensatorAddrs,
-			opts.inflightTimeoutTicks,
-		)
+		host.configText = clusterConfigText(host, opts, peerPort)
 		if err := os.WriteFile(host.configPath, []byte(host.configText), 0o600); err != nil {
 			t.Fatalf("cluster config: write %s: %v", host.configPath, err)
 		}

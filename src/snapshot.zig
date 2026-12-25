@@ -20,6 +20,7 @@ const state = @import("state.zig");
 const wal = @import("wal.zig");
 const cross_task = @import("cross_task.zig");
 const consensus_driver = @import("consensus_driver.zig");
+const snapshot_transfer = @import("snapshot_transfer.zig");
 
 /// How this thread serves its pairs' write side (designs/SNAPSHOTS.md §4).
 ///
@@ -461,6 +462,17 @@ pub const State = struct {
     pub fn onReply(self: *State, host: Host, task: cross_task.CrossTask) void {
         const log = host.log;
 
+        // Adoption replies belong to the index's received-snapshot context,
+        // not the procedure FSM. They are handled before the drain guard so a
+        // local swap/revert continuation cannot swallow them (Phase 0 note).
+        switch (task) {
+            .SnapshotAdopted, .SnapshotAdoptFailed => {
+                self.adoptionReplyPass(host, task);
+                return;
+            },
+            else => {},
+        }
+
         // A continuation is already running: a second completion of the same
         // wire event must not re-enter a half-finished transition. The pump is
         // the only reader that finishes it, and it clears the continuation
@@ -499,6 +511,376 @@ pub const State = struct {
                 .ring_idx = host.ring_idx,
             }),
         }
+    }
+
+    // ========================================================================
+    // Received-snapshot durable adoption (Phase 4)
+    // ========================================================================
+
+    /// How long a queued adoption waits before retrying after a post-commit
+    /// elephant failure, so a persistent I/O error cannot spin the pump.
+    const adoption_retry_ns: u64 = 10 * std.time.ns_per_ms;
+
+    /// Clears the pair's adoption mark when index step 5 finishes the copy.
+    /// A failed clear leaves the mark set: the same copy replays forward after
+    /// a crash, so the pair never loses its committed marker.
+    fn clearAdoptionMarkFor(host: Host, job: *resources.SnapshotAdoptionJob) void {
+        if (!job.mark_published) return;
+        host.ctrl.clearAdoptionMark(job.host_idx, job.index_idx) catch |err| {
+            host.log.warn("snapshot adoption mark clear failed", .{
+                .ring_idx = host.ring_idx,
+                .host_idx = job.host_idx,
+                .index_idx = job.index_idx,
+                .err = @errorName(err),
+            });
+            return;
+        };
+        job.mark_published = false;
+    }
+
+    /// Result of starting one received-snapshot adoption. `started` keeps the
+    /// job active in the controller's per-pair adoption slot; the deferred
+    /// answers ask the requester to back off and retry later; the rejected
+    /// answers performed no disk write and changed no local state.
+    pub const AdoptionStartResult = enum {
+        started,
+        deferred_busy,
+        deferred_active,
+        deferred_no_slot,
+        invalid_header,
+        /// The header's state/epoch is already stale relative to the local
+        /// target data set; reject before any disk write or adoption dispatch.
+        stale,
+        corrupt_dump,
+        unsupported_version,
+        out_of_memory,
+        setup_failed,
+    };
+
+    /// Validates a received dump and starts its durable adoption through an
+    /// elephant. Every rejection before dispatch is memory-only: header and
+    /// `loadIndexState` validation run first, then the local snapshot
+    /// procedure, per-pair adoption and temp-slot availability checks. The
+    /// index thread performs no disk I/O here.
+    pub fn startAdoption(
+        self: *State,
+        host: Host,
+        host_idx: u8,
+        header: snapshot_transfer.Header,
+        dump_bytes: []const u8,
+    ) AdoptionStartResult {
+        if (host_idx >= host.ctrl.cfg.wal.hosts()) return .invalid_header;
+        if (header.state == 0) return .invalid_header;
+        snapshot_transfer.validateHeader(
+            header,
+            host_idx,
+            host.index_idx,
+            dump_bytes.len,
+        ) catch return .invalid_header;
+        snapshot_transfer.validateCompleteLength(header, dump_bytes.len) catch return .invalid_header;
+
+        var loaded = host.ctrl.loadIndexState(dump_bytes) catch |err| switch (err) {
+            error.OutOfMemory => return .out_of_memory,
+            error.UnsupportedVersion => return .unsupported_version,
+            else => return .corrupt_dump,
+        };
+        const applied_len = loaded.st.applied.len;
+        host.ctrl.deinitLoadedIndex(&loaded);
+
+        // Flag stale headers before any disk write or elephant dispatch.
+        if (host.data_sets.len != 0) {
+            if (host_idx >= host.data_sets.len) return .invalid_header;
+            const hosts = host.ctrl.cfg.wal.hosts();
+            switch (state.snapshotPrecheck(
+                &host.data_sets[host_idx],
+                host_idx,
+                header.state,
+                applied_len,
+                hosts,
+            )) {
+                .ok => {},
+                .stale_state, .older_epoch => return .stale,
+                .applied_len_mismatch => return .corrupt_dump,
+            }
+        }
+
+        if (self.procedure != null or self.window != null or self.pending_push != null) {
+            return .deferred_busy;
+        }
+
+        const slot_ptr = host.ctrl.snapshotAdoptionSlot(host_idx, host.index_idx);
+        if (slot_ptr.*) |old| {
+            switch (old.phase) {
+                .queued, .elephant, .switch_pending => return .deferred_active,
+                .switched, .failed => {},
+            }
+        }
+
+        const k = host.ctrl.snapshot_slots.acquire() catch return .deferred_no_slot;
+        const job = host.ctrl.mintSnapshotAdoptionJob(
+            host_idx,
+            host.index_idx,
+            host.ring_idx,
+            k,
+            header.state,
+            dump_bytes,
+        ) catch |err| {
+            host.ctrl.snapshot_slots.release(k);
+            return if (err == error.OutOfMemory) .out_of_memory else .setup_failed;
+        };
+
+        if (slot_ptr.*) |old| host.ctrl.releaseSnapshotAdoptionJob(old);
+        slot_ptr.* = job;
+        host.ctrl.snapshot_slots.at(k).* = .{ .status = .in_flight, .job = @intFromPtr(job) };
+        job.slot_held = true;
+        job.phase = .queued;
+
+        // Best effort now; a refused ring or cross-task slot leaves the job
+        // queued for the per-pass pump instead of spinning on the index.
+        _ = self.dispatchAdoption(host, job);
+        return .started;
+    }
+
+    /// Posts one queued adoption request to the next elephant ring. Returns
+    /// false when backpressure leaves it queued for a later pass.
+    fn dispatchAdoption(self: *State, host: Host, job: *resources.SnapshotAdoptionJob) bool {
+        _ = self;
+        const slot_idx = host.ctrl.cross_slots.acquire() catch return false;
+        host.ctrl.cross_slots.at(slot_idx).* = .{
+            .SnapshotAdopt = .{ .job = @intFromPtr(job) },
+        };
+        const target_ring_idx = host.ctrl.nextElephantRing();
+        host.ring.ring.pushMsgRingFd(
+            host.ctrl.rings[target_ring_idx].ring.fd,
+            messages.CrossTaskMessageIdx,
+            slot_idx,
+            .{},
+        ) catch |err| switch (err) {
+            error.RingFull => {
+                host.ctrl.cross_slots.release(slot_idx);
+                return false;
+            },
+            error.Unexpected => {},
+        };
+        job.phase = .elephant;
+        host.ring.ring.streamedSQ(&host.ring.sqstream);
+        return true;
+    }
+
+    /// The adoption reply's pass: a success arms step 5's pending-switch
+    /// state (the pump advances it later, never inside a CQ window); a
+    /// failure releases the temp slot and records the mapped reason on the
+    /// job without touching disk or local pair state.
+    fn adoptionReplyPass(self: *State, host: Host, task: cross_task.CrossTask) void {
+        _ = self;
+        const handle: usize = switch (task) {
+            .SnapshotAdopted => |reply| reply.job,
+            .SnapshotAdoptFailed => |reply| reply.job,
+            else => unreachable,
+        };
+        const job = adoptionJobByHandle(host, handle) orelse {
+            host.log.warn("snapshot adoption reply for an unknown job", .{
+                .ring_idx = host.ring_idx,
+            });
+            return;
+        };
+
+        switch (task) {
+            .SnapshotAdopted => {
+                if (job.phase != .elephant) {
+                    host.log.warn("snapshot adoption success for a job not in flight", .{
+                        .ring_idx = host.ring_idx,
+                        .host_idx = job.host_idx,
+                        .index_idx = job.index_idx,
+                        .phase = @tagName(job.phase),
+                    });
+                    return;
+                }
+                job.phase = .switch_pending;
+            },
+            .SnapshotAdoptFailed => {
+                if (job.phase != .elephant) {
+                    host.log.warn("snapshot adoption failure for a job not in flight", .{
+                        .ring_idx = host.ring_idx,
+                        .host_idx = job.host_idx,
+                        .index_idx = job.index_idx,
+                        .phase = @tagName(job.phase),
+                    });
+                    return;
+                }
+                if (job.fd.isHeld()) _ = host.ctrl.closeHeld(&job.fd);
+                // A re-dispatched adoption whose first elephant pass already
+                // committed the registry must stay pending: the mark and temp
+                // ring remain the crash-recovery source and the old writer is
+                // still the pair's only writer until step 5 switches it.
+                if (job.committed) {
+                    job.phase = .queued;
+                    job.retry_at_ns = zigring.monotonicNs() +% adoption_retry_ns;
+                    host.log.warn("post-commit snapshot adoption retry failed; keeping pending", .{
+                        .ring_idx = host.ring_idx,
+                        .host_idx = job.host_idx,
+                        .index_idx = job.index_idx,
+                        .reason = if (job.failure) |reason| @tagName(reason) else "unknown",
+                    });
+                    return;
+                }
+                clearAdoptionMarkFor(host, job);
+                job.phase = .failed;
+                if (job.slot_held) {
+                    host.ctrl.snapshot_slots.at(job.k).status = .idle;
+                    host.ctrl.snapshot_slots.release(job.k);
+                    job.slot_held = false;
+                }
+            },
+            else => unreachable,
+        }
+    }
+
+    /// One per-pass pump for adoption work: dispatches queued jobs and
+    /// advances pending step-5 switches whenever the old writer is quiet and
+    /// the ring resources allow it. Never spins and never pops completions.
+    pub fn pumpAdoptions(self: *State, host: Host) void {
+        const hosts = host.ctrl.cfg.wal.hosts();
+        var host_idx: u32 = 0;
+        while (host_idx < hosts) : (host_idx += 1) {
+            const idx: u8 = @intCast(host_idx);
+            const slot_ptr = host.ctrl.snapshotAdoptionSlot(idx, host.index_idx);
+            const job = slot_ptr.* orelse continue;
+            switch (job.phase) {
+                .queued => {
+                    if (zigring.monotonicNs() >= job.retry_at_ns) {
+                        _ = self.dispatchAdoption(host, job);
+                    }
+                },
+                .switch_pending => self.advanceAdoptionSwitch(host, job),
+                .elephant, .switched, .failed => {},
+            }
+        }
+    }
+
+    /// Step 5 continuation: wait for the old pair writer to become quiet,
+    /// adopt the elephant's empty WAL descriptor over temp ring `k`, copy the
+    /// temp ring into the pair area, retire the old writer and release the
+    /// temp slot. Any failure before the switch keeps the old writer and state
+    /// intact and leaves the job pending for a later pass.
+    fn advanceAdoptionSwitch(self: *State, host: Host, job: *resources.SnapshotAdoptionJob) void {
+        _ = self;
+        const pair = wal.areaIndex(job.host_idx, job.index_idx, host.ctrl.cfg.wal.hosts());
+        const old_writer = host.ctrl.wal_writers[pair] orelse {
+            host.log.warn("snapshot adoption found no old pair writer; retrying later", .{
+                .ring_idx = host.ring_idx,
+                .host_idx = job.host_idx,
+                .index_idx = job.index_idx,
+            });
+            return;
+        };
+
+        // Kick any filled buffer still waiting for its flush, then wait for
+        // both the flush and its completion to drain. A writer with no filled
+        // buffer stays quiet through the pump.
+        if (!old_writer.flush_in_flight) pumpWalFlush(host, old_writer);
+        if (!old_writer.isQuiet()) return;
+
+        if (job.switch_writer == null) {
+            const raw_fd = res_handle.borrow(&job.fd);
+            const new_writer = host.ctrl.walAdoptWrite(
+                job.host_idx,
+                job.index_idx,
+                job.k,
+                job.tag,
+                raw_fd,
+            ) catch |err| {
+                // `walAdoptWrite` owns the descriptor from the call and closes
+                // it on failure; drop our handle so it is never closed twice.
+                host.ctrl.disownFd(&job.fd);
+                host.log.warn("snapshot adoption WAL adopt failed; re-dispatching", .{
+                    .ring_idx = host.ring_idx,
+                    .host_idx = job.host_idx,
+                    .index_idx = job.index_idx,
+                    .err = @errorName(err),
+                });
+                job.phase = .queued;
+                job.retry_at_ns = zigring.monotonicNs() +% adoption_retry_ns;
+                return;
+            };
+            host.ctrl.disownFd(&job.fd);
+            job.switch_writer = new_writer;
+        }
+
+        // The copy and the retirement both require a quiet old writer; a
+        // late write before the copy is drained the same way.
+        if (!old_writer.flush_in_flight) pumpWalFlush(host, old_writer);
+        if (!old_writer.isQuiet()) return;
+
+        if (host.ctrl.test_fail_adoption_pair_copy) {
+            host.ctrl.test_fail_adoption_pair_copy = false;
+            host.log.warn("snapshot adoption pair-area copy failed; retrying", .{
+                .ring_idx = host.ring_idx,
+                .host_idx = job.host_idx,
+                .index_idx = job.index_idx,
+                .err = "InjectedCopyFailure",
+            });
+            return;
+        }
+        const area = host.ctrl.copyTempIntoPair(pair, job.k) catch |err| {
+            host.log.warn("snapshot adoption pair-area copy failed; retrying", .{
+                .ring_idx = host.ring_idx,
+                .host_idx = job.host_idx,
+                .index_idx = job.index_idx,
+                .err = @errorName(err),
+            });
+            return;
+        };
+        const new_writer = job.switch_writer.?;
+        new_writer.data = area.data;
+        new_writer.headers = area.headers;
+
+        if (host.ctrl.wal_writers[pair] != old_writer) return;
+        // The pair area now holds the new empty chain; the marker is over and
+        // the gate opens only after the retirement below.
+        clearAdoptionMarkFor(host, job);
+        const old_fd = host.ctrl.retireWalWrite(pair, old_writer, new_writer);
+        var closing = old_fd;
+        _ = host.ctrl.closeHeld(&closing);
+
+        job.switch_writer = null;
+        job.phase = .switched;
+        if (job.slot_held) {
+            host.ctrl.snapshot_slots.at(job.k).status = .idle;
+            host.ctrl.snapshot_slots.release(job.k);
+            job.slot_held = false;
+        }
+    }
+
+    /// Hard shutdown's queued-adoption rule: work that never reached an
+    /// elephant is discarded atomically, while an in-flight or
+    /// committed-not-switched job is left for process exit/recovery so no
+    /// pre-commit crash rule can be violated.
+    pub fn abandonAdoptions(self: *State, host: Host) void {
+        _ = self;
+        const hosts = host.ctrl.cfg.wal.hosts();
+        var host_idx: u32 = 0;
+        while (host_idx < hosts) : (host_idx += 1) {
+            const idx: u8 = @intCast(host_idx);
+            const slot_ptr = host.ctrl.snapshotAdoptionSlot(idx, host.index_idx);
+            const job = slot_ptr.* orelse continue;
+            if (job.phase == .queued) {
+                slot_ptr.* = null;
+                host.ctrl.releaseSnapshotAdoptionJob(job);
+            }
+        }
+    }
+
+    fn adoptionJobByHandle(host: Host, handle: usize) ?*resources.SnapshotAdoptionJob {
+        const hosts = host.ctrl.cfg.wal.hosts();
+        var host_idx: u32 = 0;
+        while (host_idx < hosts) : (host_idx += 1) {
+            const pair = wal.areaIndex(@intCast(host_idx), host.index_idx, hosts);
+            if (host.ctrl.snapshot_adoptions[pair]) |job| {
+                if (@intFromPtr(job) == handle) return job;
+            }
+        }
+        return null;
     }
 
     /// The `SnapshotFd` reply's pass: mark, clone, adopt, composite, re-dispatch
@@ -621,6 +1003,11 @@ pub const State = struct {
         if (self.serve != .serving) return;
         if (self.procedure != null) return;
         if (self.pending_push != null) return;
+        // A local procedure and received adoption both rewrite this index's
+        // registry. The guard covers the switched-but-not-yet-installed
+        // window too: a local tick there would tag the old data set and could
+        // overwrite the committed snapshot line before the install lands.
+        if (host.ctrl.snapshotAdoptionBlocksLocalProcedure(host.index_idx)) return;
 
         const hosts = host.ctrl.cfg.wal.hosts();
         const barrier = host.ctrl.cfg.snapshots.size_barrier.value();
@@ -1062,7 +1449,8 @@ pub const Elephant = struct {
             .SnapshotDump => |request| self.dumpSnapshot(jobOf(request.job)),
             .SnapshotCleanup => |request| self.cleanupSnapshot(jobOf(request.job)),
             .SnapshotClose => |request| self.closeSnapshot(jobOf(request.job)),
-            .SnapshotFd, .SnapshotCreateFailed, .SnapshotDumped, .SnapshotDumpFailed, .SnapshotAbandon, .SnapshotDone => {
+            .SnapshotAdopt => |request| self.adoptSnapshot(adoptJobOf(request.job)),
+            .SnapshotFd, .SnapshotCreateFailed, .SnapshotDumped, .SnapshotDumpFailed, .SnapshotAbandon, .SnapshotDone, .SnapshotAdopted, .SnapshotAdoptFailed => {
                 self.log.warn("elephant read a snapshot reply it does not handle", .{ .ring_idx = self.ring_idx });
             },
             .ServerSocket, .ClientLink, .PeerLink, .PeerServerSocket => return false,
@@ -1168,6 +1556,151 @@ pub const Elephant = struct {
         self.replyTo(job.ring_idx, .{ .SnapshotDumped = .{} });
     }
 
+    /// Durable adoption of a received snapshot dump through an elephant:
+    /// (1) write the dump to the local snapshot leaf with truncate/write/
+    /// fdatasync; (2) create/truncate the local tagged WAL empty with
+    /// fdatasync and keep its descriptor, then mint temp ring `k` and publish
+    /// the pair adoption mark so a post-commit crash can finish the pair copy
+    /// forward; (3) rewrite the registry line with state `Y` and the new paths
+    /// (pending/fdatasync/rename), the commit point. Ordinary I/O failures
+    /// reply `SnapshotAdoptFailed` with the mapped reason; a corrupt registry
+    /// follows the existing process-stop fatality and gets no reply.
+    pub fn adoptSnapshot(self: *Elephant, job: *resources.SnapshotAdoptionJob) void {
+        const ctrl = self.ctrl;
+        const log = self.log;
+
+        ctrl.ensureIndexDir(job.index_idx) catch |err| {
+            log.err("snapshot adoption failed: index directory unavailable", .{
+                .ring_idx = job.ring_idx,
+                .host_idx = job.host_idx,
+                .index_idx = job.index_idx,
+                .err = @errorName(err),
+            });
+            self.failAdoption(job, .snapshot_write_failed);
+            return;
+        };
+
+        if (ctrl.test_fail_adoption_step == .snapshot_write) {
+            self.failAdoption(job, .snapshot_write_failed);
+            return;
+        }
+        ctrl.writeSnapshotDump(job.snapshot_path, job.dump) catch |err| {
+            log.err("snapshot adoption dump write failed", .{
+                .ring_idx = job.ring_idx,
+                .host_idx = job.host_idx,
+                .index_idx = job.index_idx,
+                .err = @errorName(err),
+            });
+            self.failAdoption(job, .snapshot_write_failed);
+            return;
+        };
+        if (ctrl.test_fail_adoption_step == .after_snapshot_write) {
+            self.failAdoption(job, .wal_create_failed);
+            return;
+        }
+
+        if (ctrl.test_fail_adoption_step == .wal_create) {
+            self.failAdoption(job, .wal_create_failed);
+            return;
+        }
+        job.fd = ctrl.openSnapshotWal(job.wal_path) catch |err| {
+            log.err("snapshot adoption WAL create failed", .{
+                .ring_idx = job.ring_idx,
+                .host_idx = job.host_idx,
+                .index_idx = job.index_idx,
+                .err = @errorName(err),
+            });
+            self.failAdoption(job, .wal_create_failed);
+            return;
+        };
+        // The adoption mark and its minted empty temp ring go down before the
+        // registry commit: a crash after the commit then finishes the pair
+        // copy forward even if the old battery still holds a live tail.
+        ctrl.prepareAdoptionMark(job.host_idx, job.index_idx, job.k, job.tag) catch |err| {
+            _ = ctrl.closeHeld(&job.fd);
+            log.err("snapshot adoption mark preparation failed", .{
+                .ring_idx = job.ring_idx,
+                .host_idx = job.host_idx,
+                .index_idx = job.index_idx,
+                .err = @errorName(err),
+            });
+            self.failAdoption(job, .wal_create_failed);
+            return;
+        };
+        job.mark_published = true;
+
+        if (ctrl.test_fail_adoption_step == .after_wal_create) {
+            _ = ctrl.closeHeld(&job.fd);
+            self.failAdoption(job, .registry_rewrite_failed);
+            return;
+        }
+
+        if (ctrl.test_fail_adoption_step == .registry_rewrite) {
+            _ = ctrl.closeHeld(&job.fd);
+            self.failAdoption(job, .registry_rewrite_failed);
+            return;
+        }
+        ctrl.rewriteRegistry(job.index_idx, .{
+            .host_idx = job.host_idx,
+            .snapshot_path = job.snapshot_path,
+            .wal_path = job.wal_path,
+            .state = job.tag,
+        }) catch |err| switch (err) {
+            error.RegistryCorrupt => {
+                _ = ctrl.closeHeld(&job.fd);
+                self.clearUncommittedAdoptionMark(job);
+                const rendered = ctrl.registryPath(job.index_idx) catch null;
+                defer if (rendered) |path| ctrl.allocator.free(path);
+                const registry_path: []const u8 = rendered orelse "<unavailable>";
+                log.err("snapshot adoption registry is corrupt; requesting a process stop", .{
+                    .ring_idx = self.ring_idx,
+                    .index_idx = job.index_idx,
+                    .registry_path = registry_path,
+                });
+                self.requestProcessStop();
+                return;
+            },
+            else => {
+                _ = ctrl.closeHeld(&job.fd);
+                log.err("snapshot adoption registry rewrite failed", .{
+                    .ring_idx = job.ring_idx,
+                    .host_idx = job.host_idx,
+                    .index_idx = job.index_idx,
+                    .err = @errorName(err),
+                });
+                self.failAdoption(job, .registry_rewrite_failed);
+                return;
+            },
+        };
+
+        job.committed = true;
+        job.failure = null;
+        self.replyTo(job.ring_idx, .{ .SnapshotAdopted = .{ .job = @intFromPtr(job) } });
+    }
+
+    /// Clears an adoption mark that belongs to a never-committed attempt. A
+    /// re-dispatched attempt after the registry commit keeps its mark: the
+    /// committed registry line and the minted temp ring are the crash source.
+    fn clearUncommittedAdoptionMark(self: *Elephant, job: *resources.SnapshotAdoptionJob) void {
+        if (job.committed or !job.mark_published) return;
+        self.ctrl.clearAdoptionMark(job.host_idx, job.index_idx) catch |err| {
+            self.log.warn("snapshot adoption mark clear failed", .{
+                .ring_idx = job.ring_idx,
+                .host_idx = job.host_idx,
+                .index_idx = job.index_idx,
+                .err = @errorName(err),
+            });
+            return;
+        };
+        job.mark_published = false;
+    }
+
+    fn failAdoption(self: *Elephant, job: *resources.SnapshotAdoptionJob, reason: resources.AdoptionFailure) void {
+        self.clearUncommittedAdoptionMark(job);
+        job.failure = reason;
+        self.replyTo(job.ring_idx, .{ .SnapshotAdoptFailed = .{ .job = @intFromPtr(job) } });
+    }
+
     /// F3: the success path's terminal elephant.
     ///
     /// The old descriptor's close is hygiene, not durability: both modes are
@@ -1230,6 +1763,10 @@ pub const Elephant = struct {
     }
 
     fn jobOf(ptr: usize) *resources.SnapshotJob {
+        return @ptrFromInt(ptr);
+    }
+
+    fn adoptJobOf(ptr: usize) *resources.SnapshotAdoptionJob {
         return @ptrFromInt(ptr);
     }
 

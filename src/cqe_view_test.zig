@@ -382,6 +382,19 @@ test "cross-task replies split by payload owner" {
     try expectEqual(std.meta.Tag(cross_task.CrossTask).SnapshotDumped, std.meta.activeTag(dump_view.snapshot.reply.task));
     fx.cross_slots.release(dump);
 
+    for ([_]cross_task.CrossTask{
+        .{ .SnapshotAdopted = .{ .job = 0x1234 } },
+        .{ .SnapshotAdoptFailed = .{ .job = 0x5678 } },
+    }) |payload| {
+        const adoption = try fx.cross_slots.acquire();
+        fx.cross_slots.at(adoption).* = payload;
+        const adoption_view = file.of(fx.context(), cqe(messages.CrossTaskMessageIdx, @intCast(adoption), 0));
+        try expectEqualStrings("reply", innerTag(adoption_view).?);
+        try expectEqual(adoption, adoption_view.snapshot.reply.cross_slot);
+        try expectEqual(std.meta.activeTag(payload), std.meta.activeTag(adoption_view.snapshot.reply.task));
+        fx.cross_slots.release(adoption);
+    }
+
     const failed = try fx.cross_slots.acquire();
     fx.cross_slots.at(failed).* = .{ .CompensationLinkFailed = .{
         .index_idx = 1,

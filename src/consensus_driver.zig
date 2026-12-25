@@ -1540,6 +1540,11 @@ pub const IndexLogic = struct {
     ) CatchUpInstallError!CatchUpInstallResult {
         if (host >= self.logs.len) return error.InvalidBody;
         if (self.wal_fatal) |err| return err;
+        // Phase 4 tail gate: while this pair's received-snapshot adoption is
+        // pending or committed-but-not-switched, no tail record may be
+        // persisted or installed. The refusal is transient so the requester
+        // keeps its buffered bytes and retries after step 5 opens the gate.
+        if (self.ctrl.snapshotAdoptionActiveFor(host, self.index_idx)) return error.Backpressured;
 
         const status: state.OpStatus = switch (terminal_status) {
             1 => .committed,
@@ -4545,6 +4550,115 @@ pub const IndexLogic = struct {
         if (host >= self.logs.len) return error.CorruptInput;
         self.recovery_pending = true;
         try self.ctrl.installLogPersisted(self.logs, host, persisted);
+    }
+
+    /// Phase 5 install: replaces `host`'s consensus sections with the
+    /// snapshot's, resets that log's ring/cursors to the empty seed state,
+    /// bumps its reset generation so catch-up requester/responder sessions
+    /// are cancelled, and reconciles the per-host runtime driver state. The
+    /// resource replace is validated and allocated before its commit point,
+    /// so `error.CorruptInput`/`error.OutOfMemory` leave the logs unchanged.
+    pub fn installSnapshotSections(
+        self: *IndexLogic,
+        host: u8,
+        persisted: *const state.LogPersisted,
+    ) !void {
+        if (host >= self.logs.len) return error.CorruptInput;
+        try self.ctrl.installLogPersistedReplace(self.logs, host, persisted);
+        self.resetLogForEpoch(host);
+        self.reconcileRuntimeAfterSnapshotInstall(host);
+    }
+
+    /// Reconciles the driver's per-host runtime state after `host`'s data set
+    /// or log was replaced by an adopted snapshot. No persisted or on-wire
+    /// field changes; only runtime references that pointed into the old log
+    /// or state are cleared or rebound so the next tick re-derives them.
+    pub fn reconcileRuntimeAfterSnapshotInstall(self: *IndexLogic, host: u8) void {
+        if (host >= self.logs.len) return;
+        const own_install = host == self.ownHost();
+
+        // The carrier, ticker guard and compensated list all belong to this
+        // thread's own log/data set; replacing that log invalidates them.
+        if (own_install) {
+            self.carrier = .{};
+            self.ticker_last = null;
+            self.compensated_len = 0;
+        }
+        if (self.pending_epoch_reset) |pending| {
+            if (pending == host) self.pending_epoch_reset = null;
+        }
+        if (self.restart_probe.planned_isolate_host != null and
+            self.restart_probe.planned_isolate_host.? == host)
+        {
+            self.restart_probe.planned_isolate_host = null;
+            self.restart_probe.planned_isolate_position = null;
+            self.restart_probe.planned_isolate_slice = null;
+            self.restart_probe.planned_isolate_committed = false;
+            self.restart_probe.isolate_reject = .none;
+        }
+
+        // Lifecycle dedup marks are keyed by author host and slice: the
+        // replaced log's old slices can never match a future author commit.
+        var write_idx: usize = 0;
+        var read_idx: usize = 0;
+        while (read_idx < self.lifecycle_committed_len) : (read_idx += 1) {
+            const mark = self.lifecycle_committed[read_idx];
+            if (mark.host == host) continue;
+            self.lifecycle_committed[write_idx] = mark;
+            write_idx += 1;
+        }
+        self.lifecycle_committed_len = write_idx;
+
+        // Runtime chain drives: drop drives whose chain vanished with the old
+        // log and clear planned points that referred to the replaced log or
+        // to a chain now owned by the replaced host's log.
+        var chain_idx: usize = 0;
+        while (chain_idx < self.isolation.chains.items.len) {
+            const drive = &self.isolation.chains.items[chain_idx];
+            const ownership = self.chainOwnership(drive.lost_host, drive.epoch) orelse {
+                _ = self.isolation.chains.swapRemove(chain_idx);
+                continue;
+            };
+            const planned_on_host = if (drive.planned_host) |planned| planned == host else false;
+            if (own_install or planned_on_host or ownership.author == host) {
+                clearChainPlan(drive);
+                drive.retry_last_pass = 0;
+                drive.retry_backoff_ticks = 0;
+                drive.backpressured = false;
+                drive.recovery_command_logged = false;
+            }
+            chain_idx += 1;
+        }
+        if (self.isolation.chains.items.len != 0 and
+            self.isolation.round_robin >= self.isolation.chains.items.len)
+        {
+            self.isolation.round_robin = 0;
+        }
+
+        // Survivor targets: points planned on the reset own log or applied
+        // points into the replaced host/state are stale references.
+        for (self.isolation.targets.items) |*target| {
+            const planned_on_host = if (target.planned_host) |planned| planned == host else false;
+            const state_on_host = own_install or target.lost_host == host;
+            if (own_install or planned_on_host) {
+                target.isolate_position = null;
+                target.isolate_slice = null;
+                target.planned_position = null;
+                target.planned_slice = null;
+                target.planned_kind = null;
+                target.planned_host = null;
+                target.retry_last_pass = 0;
+                target.retry_backoff_ticks = 0;
+                target.backpressured = false;
+            }
+            if (state_on_host or planned_on_host) target.cutoff = null;
+            if (target.applied_host) |applied_host| {
+                if (state_on_host or planned_on_host or applied_host == host) {
+                    target.applied_host = null;
+                    target.applied_slice = null;
+                }
+            }
+        }
     }
 
     /// One WAL record of a log's tail, as the caller read it: the full state

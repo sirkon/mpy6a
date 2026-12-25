@@ -7173,3 +7173,105 @@ test "phase 8 self-authored continuation is intact until finalization resets the
     try testing.expectEqual(@as(u64, 0), log.applied_head);
     try testing.expectEqual(gen_before +% 1, fixture.logic.logResetGeneration(0));
 }
+
+test "phase 5 installSnapshotSections resets the log seed state and reconciles runtime refs" {
+    var fixture: file.ClusterFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const host: u8 = 1;
+    const log = &fixture.logic.logs[host];
+    const free_before = fixture.consensus.free_len;
+
+    // A live buffered record plus pending state, and own-log runtime marks.
+    const pushed = log.pushSlot(0);
+    const buffer = try fixture.ctrl.allocOpBuffer(&fixture.consensus);
+    @memset(buffer[0..32], 0x3c);
+    log.entry(pushed.pos).* = .{ .slice = 0x90, .body = buffer[0..32], .kind = .nop };
+    log.pending = pushed.pos;
+    log.known_high = pushed.pos + 5;
+
+    const own: u8 = 0;
+    try fixture.logic.isolation.chains.append(std.testing.allocator, .{
+        .lost_host = host,
+        .epoch = 0,
+        .planned_host = host,
+        .planned_position = pushed.pos,
+        .planned_slice = 0x90,
+        .planned_kind = .capture,
+    });
+    try fixture.logic.isolation.chains.append(std.testing.allocator, .{
+        .lost_host = 2,
+        .epoch = 5,
+    });
+    try fixture.logic.isolation.targets.append(std.testing.allocator, .{
+        .lost_host = host,
+        .epoch = 0,
+        .planned_host = host,
+        .planned_position = pushed.pos,
+        .planned_slice = 0x90,
+        .applied_host = host,
+        .applied_slice = 0x91,
+    });
+    fixture.logic.ticker_last = .{ .position = 1, .session_id = 7 };
+    fixture.logic.carrier = .{ .position = 1, .count = 1 };
+    fixture.logic.pending_epoch_reset = host;
+    fixture.logic.lifecycle_committed[0] = .{ .host = host, .slice = 0x90 };
+    fixture.logic.lifecycle_committed[1] = .{ .host = 0, .slice = 0x55 };
+    fixture.logic.lifecycle_committed_len = 2;
+
+    const new_members = [_]u128{0x42};
+    const new_chains = [_]state.ChainPersisted{
+        .{
+            .key = .{ .lost_host = host, .epoch = 0 },
+            .terminal = 0x41,
+            .last_host = 0,
+            .last_state = 0x42,
+            .members = &new_members,
+        },
+    };
+    var frontier = [_]u128{ 0x50, 0x50, 0x50 };
+    const bases = [_]state.BaseEntry{
+        .{ .host = 0, .base = .{ .slice = 0x50, .frontier = &frontier } },
+    };
+    const persisted: state.LogPersisted = .{
+        .chains = &new_chains,
+        .bases = &bases,
+    };
+
+    const gen_before = fixture.logic.logResetGeneration(host);
+    try fixture.logic.installSnapshotSections(host, &persisted);
+
+    try std.testing.expectEqual(free_before, fixture.consensus.free_len);
+    try std.testing.expectEqual(@as(u64, 1), log.status.tail);
+    try std.testing.expectEqual(@as(u64, 0), log.applied_head);
+    try std.testing.expectEqual(@as(u64, 0), log.known_high);
+    try std.testing.expectEqual(@as(?u64, null), log.pending);
+    try std.testing.expectEqual(gen_before +% 1, fixture.logic.logResetGeneration(host));
+
+    // Replaced sections and monotonic base on the other log.
+    try std.testing.expectEqual(@as(u128, 0x42), log.chains.getPtr(.{ .lost_host = host, .epoch = 0 }).?.last_state);
+    try std.testing.expectEqual(@as(u128, 0x50), fixture.logic.logs[0].base.?.slice);
+
+    // Runtime refs pointing at the replaced mirror log are cleared/rebound.
+    try std.testing.expectEqual(@as(usize, 1), fixture.logic.isolation.chains.items.len);
+    try std.testing.expectEqual(@as(?u8, null), fixture.logic.isolation.chains.items[0].planned_host);
+    try std.testing.expectEqual(@as(?u8, null), fixture.logic.isolation.targets.items[0].planned_host);
+    try std.testing.expectEqual(@as(?u8, null), fixture.logic.isolation.targets.items[0].applied_host);
+    try std.testing.expectEqual(@as(?u8, null), fixture.logic.pending_epoch_reset);
+    try std.testing.expectEqual(@as(usize, 1), fixture.logic.lifecycle_committed_len);
+    try std.testing.expectEqual(@as(u8, 0), fixture.logic.lifecycle_committed[0].host);
+    // Mirror install leaves the own log's carrier/ticker/compensated marks.
+    try std.testing.expectEqual(@as(u16, 1), fixture.logic.carrier.count);
+    try std.testing.expect(fixture.logic.ticker_last != null);
+    try std.testing.expectEqual(@as(u8, 0), own);
+
+    // Next canonical record seeds at its position without a Gap.
+    var nop_buf: [cluster_transport.FRAME_CAP]u8 = undefined;
+    const nop_body = try encodeCatchUpTestBody(.nop, &nop_buf);
+    const state_y: u128 = 0x100;
+    const installed = try fixture.logic.installCatchUpRecord(host, state_y + 1, 1, nop_body);
+    try std.testing.expectEqual(file.CatchUpInstallOutcome.installed, installed.outcome);
+    try std.testing.expectEqual(@as(u64, state_y + 1), installed.position);
+    try std.testing.expectEqual(@as(u128, state_y + 1), log.ring.retainedAt(@intCast(state_y + 1)).?.slice);
+}

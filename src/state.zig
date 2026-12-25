@@ -267,6 +267,38 @@ pub inline fn atEpochStart(state_id: u128, epoch: u32) u128 {
     return (state_id >> 104 << 104) | (@as(u128, epoch) << 64);
 }
 
+/// Why a received snapshot may not be installed into a local data set before
+/// any mutation. Shared by the adoption pre-dispatch check and the in-memory
+/// install entry point so both reject the same stale/wrong-epoch targets.
+pub const SnapshotPrecheck = enum {
+    ok,
+    stale_state,
+    older_epoch,
+    applied_len_mismatch,
+};
+
+/// Checks the state-side snapshot install preconditions against `st`, the
+/// target pair's local data set: the snapshot's `Y` must be strictly ahead of
+/// the diagonal applied frontier, its epoch must not be older than the local
+/// state or terminal epoch, and the dump's applied vector must have exactly
+/// `hosts` components. Header fields are checked by the caller.
+pub fn snapshotPrecheck(
+    st: *const IndexState,
+    host_idx: u8,
+    state_y: u128,
+    snapshot_applied_len: usize,
+    hosts: usize,
+) SnapshotPrecheck {
+    if (host_idx >= hosts or snapshot_applied_len != hosts) return .applied_len_mismatch;
+    const local_applied: u128 = if (host_idx < st.applied.len) st.applied[host_idx] else 0;
+    if (state_y <= local_applied) return .stale_state;
+    const snap_epoch = epochOf(state_y);
+    if (snap_epoch < epochOf(st.state)) return .older_epoch;
+    if (snap_epoch < epochOf(local_applied)) return .older_epoch;
+    if (st.terminal != 0 and snap_epoch < epochOf(st.terminal)) return .older_epoch;
+    return .ok;
+}
+
 /// The terminal fate of one ring position. `none` means "not decided yet"
 /// and never enters an envelope.
 pub const OpStatus = enum(u2) {

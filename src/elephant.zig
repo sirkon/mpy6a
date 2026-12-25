@@ -6,8 +6,9 @@
 //! `ShutdownDemandIdx`. Its startup broadcast is a no-op: it ignores the
 //! listening socket.
 //!
-//! The snapshot procedure's file work lives in `snapshot.Elephant`; this file
-//! keeps the loop and the four non-snapshot variants.
+//! The snapshot procedure's and received-snapshot adoption's file work lives in
+//! `snapshot.Elephant`; this file keeps the loop and the four non-snapshot
+//! variants.
 //!
 //! Shutdown is two-phase for the same reason the other threads are: a soft
 //! demand drains the snapshot jobs already started (the controller-wide
@@ -90,6 +91,21 @@ pub const Loop = struct {
             else => {},
         }
 
+        return self.pollDrain();
+    }
+
+    /// Reports done once a soft drain has no outstanding snapshot work.
+    ///
+    /// The snapshot pool covers both local procedures and received-snapshot
+    /// adoptions (their temp slot stays held through index step 5), so this
+    /// check is what keeps an elephant from exiting while an adoption can
+    /// still commit. A release performed by the index thread sends no CQE to
+    /// this ring; `run` polls this method while soft-draining so the elephant
+    /// still notices the slot returning.
+    pub fn pollDrain(self: *Loop) bool {
+        const ctrl = self.elephant.ctrl;
+        const log = self.elephant.log;
+        const ring_idx = self.elephant.ring_idx;
         if (self.phase == .soft_draining and !ctrl.snapshotWorkOutstanding()) {
             log.info("elephant stopping", .{ .ring_idx = ring_idx });
             reportDone(&ctrl.rings[ring_idx], ctrl, ring_idx);
@@ -113,6 +129,18 @@ pub fn run(ctrl: *resources.Controller, role: resources.Role, logger: *resources
     while (true) {
         while (ring.ring.popCQE()) |cqe| {
             if (loop.handleCQE(cqe)) return;
+        }
+        if (loop.phase == .soft_draining) {
+            if (loop.pollDrain()) return;
+            // Another thread (the index running step 5) releases the last
+            // snapshot/adoption slot without posting a CQE here. Poll briefly
+            // instead of parking forever, then report done as soon as it lands.
+            const pause = std.os.linux.timespec{
+                .sec = 0,
+                .nsec = std.time.ns_per_ms,
+            };
+            _ = std.os.linux.nanosleep(&pause, null);
+            continue;
         }
         ring.ring.park();
     }
