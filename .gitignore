@@ -16,6 +16,7 @@
 .zig-cache/
 zig-pkg/
 zig-out/
+wal/
 
 mpy6a.wal
 mpy6a.cfg
