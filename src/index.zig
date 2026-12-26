@@ -776,11 +776,27 @@ pub fn softDrainReady(frame: *Frame) bool {
     return ownWalTailSettled(frame);
 }
 
-/// Bounded best-effort tail flush before the shutdown report
+/// Bounded best-effort WAL flush before the shutdown report
 /// (`drainWriterQuiet` logic with a deadline). Faulted, closed and blocked
 /// writers are skipped; writers owned by another index are never touched.
+/// Both the full-buffer phase and, in `shmem`, the partial-tail phase share the
+/// one `100 ms` deadline (designs/wal-treatment.md §1).
 pub fn flushOwnWalTails(frame: *Frame) void {
-    const deadline_ns = zigring.monotonicNs() + wal_tail_flush_budget_ns;
+    flushOwnWalTailsUntil(frame, zigring.monotonicNs() + wal_tail_flush_budget_ns);
+}
+
+/// The same bounded flush against an explicit deadline: the seam that lets a
+/// test control the shared shutdown budget without waiting on the clock.
+///
+/// Two global phases run over every active writer owned by the shutting-down
+/// index (its registered pair writers plus the snapshot window's `new` writer
+/// while the window is open), both under this one deadline
+/// (designs/wal-treatment.md §1):
+/// 1. the full-buffer flushes as before;
+/// 2. only in `shmem`, the partial tail of each writer whose full-buffer
+///    frontier has caught up with its current buffer.
+pub fn flushOwnWalTailsUntil(frame: *Frame, deadline_ns: u64) void {
+    // Phase 1: full-buffer flushes (unchanged).
     for (frame.ctrl.wal_writers) |maybe| {
         const writer = maybe orelse continue;
         if (!writerOwnedBy(frame, writer)) continue;
@@ -789,9 +805,72 @@ pub fn flushOwnWalTails(frame: *Frame) void {
     if (frame.snap.window) |*window| {
         if (writerOwnedBy(frame, window.new)) drainOwnWriterBounded(frame, window.new, deadline_ns);
     }
+
+    // Phase 2: partial tail flush, shmem only. `pmem` never writes a partial
+    // tail and keeps ignoring any file remainder through `flushedLen`.
+    if (frame.ctrl.wal_mode != .shmem) return;
+    for (frame.ctrl.wal_writers) |maybe| {
+        const writer = maybe orelse continue;
+        if (!writerOwnedBy(frame, writer)) continue;
+        flushOwnWriterTailBounded(frame, writer, deadline_ns);
+    }
+    if (frame.snap.window) |*window| {
+        if (writerOwnedBy(frame, window.new)) flushOwnWriterTailBounded(frame, window.new, deadline_ns);
+    }
 }
 
 const wal_tail_flush_budget_ns: u64 = 100 * std.time.ns_per_ms;
+
+/// Best-effort partial tail flush of one writer after the full-buffer phase.
+/// The remaining budget is checked before each writer; a tail write that has
+/// started runs to completion because it is synchronous. Every refusal and
+/// every I/O error is logged and leaves writer state untouched.
+fn flushOwnWriterTailBounded(frame: *Frame, writer: *wal.WalWriteFile, deadline_ns: u64) void {
+    if (zigring.monotonicNs() >= deadline_ns) {
+        logWalTailSkipped(frame, writer, "budget_expired");
+        return;
+    }
+    if (writer.faulted) {
+        logWalTailSkipped(frame, writer, "writer_faulted");
+        return;
+    }
+    if (writer.closed) {
+        logWalTailSkipped(frame, writer, "writer_closed");
+        return;
+    }
+    if (writer.cursor == 0) {
+        logWalTailSkipped(frame, writer, "empty_tail");
+        return;
+    }
+    if (writer.flushed_upto != writer.current) {
+        // Writing the tail without its preceding full buffers would leave a
+        // gap in the file.
+        logWalTailSkipped(frame, writer, "flush_gap");
+        return;
+    }
+    frame.ctrl.writeWalTail(writer) catch |err| {
+        frame.logger.logger.err("wal tail flush failed", .{
+            .ring_idx = frame.ring_idx,
+            .host_idx = writer.host_idx,
+            .index_idx = writer.index_idx,
+            .current = writer.current,
+            .cursor = writer.cursor,
+            .err = @errorName(err),
+        });
+    };
+}
+
+fn logWalTailSkipped(frame: *Frame, writer: *const wal.WalWriteFile, reason: []const u8) void {
+    frame.logger.logger.warn("wal tail flush skipped", .{
+        .ring_idx = frame.ring_idx,
+        .host_idx = writer.host_idx,
+        .index_idx = writer.index_idx,
+        .current = writer.current,
+        .cursor = writer.cursor,
+        .flushed_upto = writer.flushed_upto,
+        .reason = reason,
+    });
+}
 
 fn drainOwnWriterBounded(frame: *Frame, writer: *wal.WalWriteFile, deadline_ns: u64) void {
     while (true) {

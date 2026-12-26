@@ -821,6 +821,41 @@ pub const BatteryMeta = extern struct {
 const battery_meta_magic = [8]u8{ 'M', 'P', 'Y', '6', 'B', 'A', 'T', 0 };
 const battery_meta_version: u32 = 1;
 
+/// Structured failures of the temporary non-direct WAL tail helpers
+/// (designs/wal-treatment.md §2). Callers log them best-effort and never turn
+/// them into startup or shutdown fatalities.
+pub const TailIoError = error{
+    /// The writer has no owned path to open.
+    TailNoPath,
+    /// The writer has no partial tail to write (`cursor == 0`).
+    TailEmpty,
+    /// Opening the temporary descriptor failed.
+    TailOpen,
+    /// Reading the temporary descriptor failed, including a short read.
+    TailRead,
+    /// Writing the tail bytes failed.
+    TailWrite,
+    /// Shortening the file to `base + cursor` failed.
+    TailTruncate,
+    /// `fdatasync` of the tail bytes and length failed.
+    TailSync,
+};
+
+/// The stages the temporary non-direct tail I/O test seam can fail.
+pub const TailIoStage = enum { none, open, read, write, truncate, sync };
+
+/// Logs a best-effort startup WAL file recovery failure: the `shmem` tail
+/// overlay or the `T == 0` frontier parse of designs/wal-treatment.md §§3, 5.
+/// The open/read path has no per-thread logger, so the diagnostic goes straight
+/// to stderr in the same low-level style as the controller's other cold-path
+/// messages.
+fn walLogStartupRecoveryFailure(what: []const u8, path: []const u8, tag: u128, err: anyerror) void {
+    std.debug.print(
+        "wal startup file recovery skipped ({s}): path={s} tag={x:0>32} err={s}\n",
+        .{ what, path, tag, @errorName(err) },
+    );
+}
+
 /// The controller that owns all shared process resources.
 pub const Controller = struct {
     const Self = @This();
@@ -979,6 +1014,10 @@ pub const Controller = struct {
     /// the old writer and the pending adoption retry state in place.
     test_fail_adoption_pair_copy: bool = false,
 
+    /// Test seam: fail a temporary non-direct WAL tail operation at a chosen
+    /// stage. Production never sets it.
+    test_fail_tail_io: TailIoStage = .none,
+
     /// Test observation: file-work counters and the tid of the last blocking
     /// snapshot write/sync, so tests can prove the index thread performed no
     /// durable file I/O. Production reads none of them.
@@ -1118,6 +1157,7 @@ pub const Controller = struct {
         for (self.wal_writers, 0..) |maybe_writer, pair| {
             const writer = maybe_writer orelse continue;
             _ = self.closeHeld(&writer.fd);
+            self.freeWriterPath(writer);
             self.allocator.destroy(writer);
             self.wal_writers[pair] = null;
         }
@@ -1436,10 +1476,12 @@ pub const Controller = struct {
     /// rings, one ring per `snapshots.slots` (designs/SNAPSHOTS.md §2.2).
     ///
     /// The tmpfs battery is what makes the un-flushed tail survive the process:
-    /// its bytes are the storage, not a cache in front of it. Everything that
-    /// can refuse it happens here, before the first byte: another process's
-    /// `flock`, a filesystem that is not tmpfs, a size that disagrees with the
-    /// sidecar, a battery the tmpfs cannot hold.
+    /// its bytes are the storage, not a cache in front of it. It does not
+    /// survive a system reboot; `shmem` shutdown flushes the live tail to the
+    /// WAL file and startup restores it (designs/wal-treatment.md §§1–3).
+    /// Everything that can refuse the battery happens here, before the first
+    /// byte: another process's `flock`, a filesystem that is not tmpfs, a size
+    /// that disagrees with the sidecar, a battery the tmpfs cannot hold.
     pub fn acquireWalBattery(self: *Self) !void {
         while (!self.wal_battery_lock.tryLock()) std.Thread.yield() catch {};
         defer self.wal_battery_lock.unlock();
@@ -1767,8 +1809,11 @@ pub const Controller = struct {
     /// Recovery and the walk are §C/§E: here the file is opened, the pair's
     /// battery view is wired into the writer and the chain the battery survived
     /// is walked, so `head`, the write position and the flush frontier resume
-    /// where the crash left them (§3.4). A second open of a triple that already
-    /// has a live writer is `WalOpen`.
+    /// where the crash left them (§3.4). In `shmem` the active leaf first
+    /// restores its sub-LBA file tail into the battery and receives the verified
+    /// file frontier before the walk (designs/wal-treatment.md §§3, 5); `pmem`
+    /// skips both. A second open of a triple that already has a live writer is
+    /// `WalOpen`.
     pub fn walOpenWrite(self: *Self, host_idx: u8, index_idx: u16, tag: u128) !*wal.WalWriteFile {
         const pair = self.walPairOf(host_idx, index_idx);
         if (self.wal_writers[pair] != null) return error.WalOpen;
@@ -1778,7 +1823,8 @@ pub const Controller = struct {
         defer self.allocator.free(dir);
 
         const path = try wal.walPath(self.allocator, dir, host_idx, index_idx, tag);
-        defer self.allocator.free(path);
+        var unowned_path: ?[:0]u8 = path;
+        defer if (unowned_path) |owned| self.allocator.free(owned);
 
         const fd = try self.walOpenLeaf(path, true);
         var opened = res_handle.adopt(fd);
@@ -1803,9 +1849,31 @@ pub const Controller = struct {
             index_idx,
             tag,
         );
+        // The writer owns the exact leaf path for later tail operations.
+        writer.path = unowned_path;
+        unowned_path = null;
         // The writer owns the descriptor from here on.
         self.disownFd(&opened);
-        errdefer _ = self.closeHeld(&writer.fd);
+        errdefer {
+            _ = self.closeHeld(&writer.fd);
+            self.freeWriterPath(writer);
+        }
+        // Startup tail overlay and file-backed frontier recovery
+        // (designs/wal-treatment.md §§3, 5): only the active pair writer
+        // restores a shmem file tail and/or consumes its parsed chain, after
+        // the mint above and before the walk reads the chain. `pmem` skips
+        // parsing and file fallback entirely.
+        if (self.wal_mode == .shmem) {
+            if (self.walOverlayStartupTail(
+                wal.Area.init(area, self.cfg.wal.buffers(), self.cfg.wal.lba()),
+                writer.path.?,
+                size,
+                tag,
+                true,
+            )) |parsed| {
+                writer.recovery = wal.frontierRecovery(&parsed);
+            }
+        }
         try writer.walk(size);
         self.wal_writers[pair] = writer;
         return writer;
@@ -1825,6 +1893,11 @@ pub const Controller = struct {
     /// anchor, never the name tag (§2.3): the ordinal-0 terminator carries it
     /// and the writer chains from it.
     ///
+    /// The exact WAL leaf path is stored on the writer as an owned copy for
+    /// the temporary non-direct tail operations; it is never reconstructed
+    /// from `tag` or `head_state`, which carry chain state rather than the
+    /// file name.
+    ///
     /// Two adopts on the same `slot_k` while the first writer is alive is a
     /// caller bug; the caller (the composite) owns the writer and the slot
     /// exclusively from acquire to release, which is what makes the ring safe.
@@ -1834,6 +1907,7 @@ pub const Controller = struct {
         index_idx: u16,
         slot_k: u32,
         head_state: u128,
+        path: [:0]const u8,
         fd: posix.fd_t,
     ) !*wal.WalWriteFile {
         _ = self.walPairOf(host_idx, index_idx);
@@ -1842,6 +1916,9 @@ pub const Controller = struct {
 
         const area = try self.walArea(wal.tempAreaIdx(slot_k, self.wal_pairs));
         wal.mintArea(area, self.cfg.wal.buffers(), self.cfg.wal.lba(), head_state, self.wal_mode);
+
+        var owned_path: ?[:0]u8 = try self.allocator.dupeSentinel(u8, path, 0);
+        errdefer if (owned_path) |owned| self.allocator.free(owned);
 
         const writer = try self.allocator.create(wal.WalWriteFile);
         errdefer self.allocator.destroy(writer);
@@ -1854,12 +1931,24 @@ pub const Controller = struct {
             index_idx,
             head_state,
         );
+        // The writer owns its own duplicate of the borrowed path.
+        writer.path = owned_path;
+        owned_path = null;
         // The writer owns the descriptor from here on.
         self.disownFd(&opened);
+        errdefer self.freeWriterPath(writer);
         writer.head = head_state;
 
         // `wal_writers[pair]` keeps the old writer: the caller owns this one.
         return writer;
+    }
+
+    /// Releases the writer's owned WAL path, when it has one.
+    fn freeWriterPath(self: *Self, writer: *wal.WalWriteFile) void {
+        if (writer.path) |path| {
+            self.allocator.free(path);
+            writer.path = null;
+        }
     }
 
     /// Retires a quiet writer: releases the descriptor and destroys the
@@ -1875,6 +1964,7 @@ pub const Controller = struct {
         if (pair) |idx| {
             if (self.wal_writers[idx] == writer) self.wal_writers[idx] = null;
         }
+        self.freeWriterPath(writer);
         self.allocator.destroy(writer);
     }
 
@@ -1893,6 +1983,7 @@ pub const Controller = struct {
         std.debug.assert(writer.isQuiet());
         const held = writer.fd;
         self.wal_writers[pair] = replacement;
+        self.freeWriterPath(writer);
         self.allocator.destroy(writer);
         return held;
     }
@@ -1900,6 +1991,7 @@ pub const Controller = struct {
     /// Destroys a writer object that never held a descriptor and never served:
     /// the pre-composite unwind's half-built writer.
     pub fn releaseWalWrite(self: *Self, writer: *wal.WalWriteFile) void {
+        self.freeWriterPath(writer);
         self.allocator.destroy(writer);
     }
 
@@ -2182,7 +2274,9 @@ pub const Controller = struct {
 
     /// Opens the WAL of one data set for reading: the fd wrapper plus the
     /// pair's geometry, so a read operation walks the merged stream itself —
-    /// the file's flushed bytes and the battery's chain behind them (§5).
+    /// the file's flushed bytes and the battery's chain behind them (§5). This
+    /// runtime open never mints the battery or overlays a tail; startup uses
+    /// `walOpenReadStartup` for the active leaf (designs/wal-treatment.md §3).
     pub fn walOpenRead(self: *Self, host_idx: u8, index_idx: u16, tag: u128) !*wal.WalReadFile {
         const pair = self.walPairOf(host_idx, index_idx);
         const dir = try self.indexDirPath(index_idx);
@@ -2203,10 +2297,179 @@ pub const Controller = struct {
         return reader;
     }
 
+    /// Opens the active/winning WAL leaf for reading during startup, restoring
+    /// a `shmem` file tail into the pair battery before any `beginRead`
+    /// (designs/wal-treatment.md §3).
+    ///
+    /// `path` is the exact leaf path selected by the startup procedure (the
+    /// winning registry line's `wal_path`, or the fresh pair's generated
+    /// path) and `tag` is the active leaf's tag. The overlay runs only when
+    /// the leaf name carries `tag`; runtime `walOpenRead` of old/inactive
+    /// leaves neither mints the battery nor overlays their tail.
+    pub fn walOpenReadStartup(
+        self: *Self,
+        host_idx: u8,
+        index_idx: u16,
+        tag: u128,
+        path: []const u8,
+    ) !*wal.WalReadFile {
+        const pair = self.walPairOf(host_idx, index_idx);
+        const path_z = try self.allocator.dupeSentinel(u8, path, 0);
+        defer self.allocator.free(path_z);
+
+        const area = wal.Area.init(try self.walArea(pair), self.cfg.wal.buffers(), self.cfg.wal.lba());
+
+        const fd = try self.walOpenLeaf(path_z, false);
+        errdefer _ = std.os.linux.close(fd);
+
+        // Only the active leaf restores its tail; a path naming another tag is
+        // opened with the runtime merged-stream behavior and changed nothing.
+        if (wal.walTagFromPath(path)) |path_tag| {
+            if (path_tag == tag) {
+                if (res_handle.fileSize(fd)) |size| {
+                    _ = self.walOverlayStartupTail(area, path_z, size, tag, false);
+                } else |err| {
+                    walLogStartupRecoveryFailure("stat", path, tag, err);
+                }
+            }
+        }
+
+        const reader = try self.allocator.create(wal.WalReadFile);
+        errdefer self.allocator.destroy(reader);
+
+        reader.* = wal.WalReadFile.init(fd, self.cfg.wal, area, host_idx, index_idx, tag);
+        return reader;
+    }
+
     /// Releases a reader acquired by `walOpenRead`.
     pub fn walCloseRead(self: *Self, reader: *wal.WalReadFile) void {
         _ = std.os.linux.close(reader.fd);
         self.allocator.destroy(reader);
+    }
+
+    /// Writes `writer`'s live tail to its WAL file through a temporary
+    /// buffered (non-direct) descriptor (designs/wal-treatment.md §2).
+    ///
+    /// Exactly `cursor` bytes are written from the current battery slot at
+    /// `current * lba`; `ftruncate(fd, base + cursor)` then shortens or
+    /// extends the file before `fdatasync` and close. No `BufferHeader` is
+    /// written and the writer's frontier, `current` and `cursor` are never
+    /// mutated. Every success and failure branch closes the temporary
+    /// descriptor. Errors are returned structured for the caller to log
+    /// best-effort.
+    pub fn writeWalTail(self: *Self, writer: *const wal.WalWriteFile) TailIoError!void {
+        const path = writer.path orelse return error.TailNoPath;
+        if (writer.cursor == 0) return error.TailEmpty;
+        if (self.test_fail_tail_io == .open) return error.TailOpen;
+
+        const raw = self.walOpenFile(path, true, false) catch return error.TailOpen;
+        var temp = res_handle.adopt(raw);
+        defer _ = res_handle.close(&temp);
+        const fd = res_handle.borrow(&temp);
+
+        const lba: usize = writer.lba;
+        const slot = wal.bufferIdx(writer.current, writer.buffers);
+        const bytes: []const u8 = writer.data[slot * lba ..][0..@as(usize, writer.cursor)];
+        const base: u64 = writer.current * @as(u64, writer.lba);
+        const end: u64 = base + @as(u64, writer.cursor);
+
+        if (self.test_fail_tail_io == .write) return error.TailWrite;
+        res_handle.pwriteAll(fd, bytes, base) catch return error.TailWrite;
+
+        if (self.test_fail_tail_io == .truncate) return error.TailTruncate;
+        res_handle.truncateFile(fd, end) catch return error.TailTruncate;
+
+        if (self.test_fail_tail_io == .sync) return error.TailSync;
+        res_handle.syncAll(fd) catch return error.TailSync;
+    }
+
+    /// Restores a `shmem` WAL file's sub-LBA tail into the pair battery before
+    /// the startup walk or read (designs/wal-treatment.md §3), and returns the
+    /// verified parse that a writer also uses for batteryless frontier recovery
+    /// (§5).
+    ///
+    /// `file_size` is the leaf's actual size. In `pmem`, on an empty file, or
+    /// on `T == 0` when `parse_aligned` is false (the reader has nothing to
+    /// overlay) this does nothing. Otherwise the final block (and, for a
+    /// nonzero final block, its preceding closed block) is read through the
+    /// temporary non-direct descriptor and parsed; `T > 0` applies the overlay
+    /// with battery priority, while `T == 0` only returns the aligned-end
+    /// chain. Read, allocation and parse failures are logged best-effort and
+    /// leave the battery untouched: no overlay or frontier is ever fabricated
+    /// from unverified data. The file is never truncated here.
+    fn walOverlayStartupTail(
+        self: *Self,
+        area: wal.Area,
+        path: [:0]const u8,
+        file_size: u64,
+        tag: u128,
+        parse_aligned: bool,
+    ) ?wal.TailParse {
+        if (self.wal_mode != .shmem) return null;
+        if (file_size == 0) return null;
+        const lba = self.cfg.wal.lba();
+        const remainder: u32 = @intCast(file_size % lba);
+        if (remainder == 0 and !parse_aligned) return null;
+
+        const base = file_size - remainder;
+        // The final block the parse covers: the tail block for T > 0 (which
+        // may open at a block boundary), or the block holding the last byte of
+        // an aligned file for T == 0.
+        const anchor = if (remainder == 0) file_size - 1 else base;
+        const last_block = wal.blockOf(anchor);
+        const read_start: u64 = if (last_block == 0)
+            0
+        else
+            (last_block - 1) * @as(u64, wal.BLOCK);
+        const window_len: usize = std.math.cast(usize, file_size - read_start) orelse {
+            walLogStartupRecoveryFailure("window", path, tag, error.Overflow);
+            return null;
+        };
+        const window = self.allocator.alloc(u8, window_len) catch |err| {
+            walLogStartupRecoveryFailure("alloc", path, tag, err);
+            return null;
+        };
+        defer self.allocator.free(window);
+
+        self.readWalTail(path, read_start, window) catch |err| {
+            walLogStartupRecoveryFailure("read", path, tag, err);
+            return null;
+        };
+        const parsed = wal.parseTail(window, read_start, lba, tag) catch |err| {
+            walLogStartupRecoveryFailure("parse", path, tag, err);
+            return null;
+        };
+        if (parsed.remainder > 0) {
+            const tail_rel: usize = std.math.cast(usize, base - read_start) orelse {
+                walLogStartupRecoveryFailure("tail offset", path, tag, error.Overflow);
+                return null;
+            };
+            _ = wal.applyTailOverlay(area, lba, &parsed, window[tail_rel..]);
+        }
+        return parsed;
+    }
+
+    /// Reads `dst.len` bytes at `offset` from `path` through a temporary
+    /// buffered (non-direct) descriptor (designs/wal-treatment.md §2).
+    ///
+    /// The range may be unaligned and shorter than an LBA. A short read or
+    /// OS error is `TailRead`; every success and failure branch closes the
+    /// temporary descriptor.
+    pub fn readWalTail(
+        self: *Self,
+        path: [:0]const u8,
+        offset: u64,
+        dst: []u8,
+    ) TailIoError!void {
+        if (self.test_fail_tail_io == .open) return error.TailOpen;
+
+        const raw = self.walOpenFile(path, false, false) catch return error.TailOpen;
+        var temp = res_handle.adopt(raw);
+        defer _ = res_handle.close(&temp);
+        const fd = res_handle.borrow(&temp);
+
+        if (self.test_fail_tail_io == .read) return error.TailRead;
+        res_handle.readFully(fd, dst, offset) catch return error.TailRead;
     }
 
     /// Removes one WAL file. Idempotent by construction: a missing file is

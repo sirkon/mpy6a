@@ -95,7 +95,7 @@ pub fn adoptWindowWriter(
     const path = try wal.walPath(ctrl.allocator, dir, host, index, tag);
     defer ctrl.allocator.free(path);
     const fd = try createWalFile(path);
-    return ctrl.walAdoptWrite(host, index, k, clone_state, fd);
+    return ctrl.walAdoptWrite(host, index, k, clone_state, path, fd);
 }
 
 /// The bytes of one file, read back whole.
@@ -1621,7 +1621,7 @@ test "startup recovers a snapshotted pair: snapshot, walked head and replay" {
     defer allocator.free(wal_path);
     const created = try createWalFile(wal_path);
     _ = std.os.linux.close(created);
-    const writer = try f.ctrl.walAdoptWrite(host, index, 0, y, try createWalFile(wal_path));
+    const writer = try f.ctrl.walAdoptWrite(host, index, 0, y, wal_path, try createWalFile(wal_path));
     var op_a = file.postOp(0x41);
     var op_b = file.postOp(0x42);
     try writer.write(y + 1, y, &op_a);
@@ -3116,6 +3116,99 @@ test "untagged legacy WAL replays through the old startup path and returns no co
     try std.testing.expectEqual(tag + 2, st.state);
     try std.testing.expect(st.sessions.get(tag + 1) != null);
     try std.testing.expect(st.sessions.get(tag + 2) != null);
+}
+
+test "startup replay opens the winning leaf by its exact registry WAL path" {
+    const allocator = std.testing.allocator;
+    var f: file.StartupPlain = undefined;
+    try f.init();
+    defer f.deinit();
+
+    const ring_idx: u16 = 1;
+    try f.ctrl.initRing(ring_idx, 1);
+    defer f.ctrl.rings[ring_idx].deinit();
+    const logger = try f.ctrl.getLogger(ring_idx);
+    defer f.ctrl.releaseLogger(logger);
+
+    const host: u8 = 0;
+    const index: u16 = 0;
+    const tag: u128 = 0x280;
+
+    var empty: state.IndexState = undefined;
+    try f.ctrl.initIndexState(&empty);
+    defer f.ctrl.deinitIndexState(&empty);
+    var dump: std.ArrayList(u8) = .empty;
+    defer dump.deinit(allocator);
+    try f.ctrl.dumpIndexState(&empty, &.{}, &dump);
+
+    try f.ctrl.ensureIndexDir(index);
+    const dir = try f.ctrl.indexDirPath(index);
+    defer allocator.free(dir);
+    const snapshot_path = try wal.snapshotPath(allocator, dir, host, index, tag);
+    defer allocator.free(snapshot_path);
+    try writeFileBytes(snapshot_path, dump.items);
+
+    // The canonical tag path exists for the writer, but the registry's
+    // winning leaf is an alternate spelling carrying the same trailing tag.
+    const canonical_path = try wal.walPath(allocator, dir, host, index, tag);
+    defer allocator.free(canonical_path);
+    const canonical_fd = try createWalFile(canonical_path);
+    _ = std.os.linux.close(canonical_fd);
+
+    const winning_path = try std.fmt.allocPrintSentinel(
+        allocator,
+        "{s}/wal.alt.{d}.{d}.{x:0>32}",
+        .{ dir, host, index, tag },
+        0,
+    );
+    defer allocator.free(winning_path);
+    const op_a = file.postOp(0x61);
+    const op_b = file.postOp(0x62);
+    const rec_a = try wal.encodeRecord(allocator, tag + 1, &op_a);
+    defer allocator.free(rec_a);
+    const rec_b = try wal.encodeRecord(allocator, tag + 2, &op_b);
+    defer allocator.free(rec_b);
+    var wal_bytes: std.ArrayList(u8) = .empty;
+    defer wal_bytes.deinit(allocator);
+    try wal_bytes.appendSlice(allocator, rec_a);
+    try wal_bytes.appendSlice(allocator, rec_b);
+    try writeFileBytes(winning_path, wal_bytes.items);
+
+    try f.ctrl.rewriteRegistry(index, .{
+        .host_idx = host,
+        .snapshot_path = snapshot_path,
+        .wal_path = winning_path,
+        .state = tag,
+    });
+
+    var st: state.IndexState = undefined;
+    try f.ctrl.initIndexState(&st);
+    defer f.ctrl.deinitIndexState(&st);
+
+    const tail = try file.recoverPairIntoWithOutcomeAndTails(
+        &f.ctrl,
+        &f.ctrl.rings[ring_idx],
+        &logger.logger,
+        index,
+        host,
+        &st,
+        &.{},
+        null,
+        allocator,
+    );
+    try std.testing.expect(tail == null);
+
+    // If the startup reader reconstructed the canonical path from the tag it
+    // would see the empty file and replay nothing. Opening the exact registry
+    // path restores and replays both tail records.
+    try std.testing.expectEqual(tag + 2, st.state);
+    try std.testing.expect(st.sessions.get(tag + 1) != null);
+    try std.testing.expect(st.sessions.get(tag + 2) != null);
+    const pair = wal.areaIndex(host, index, f.cfg.wal.hosts());
+    const area = wal.Area.init(try f.ctrl.walArea(pair), f.cfg.wal.buffers(), f.cfg.wal.lba());
+    try std.testing.expectEqual(@as(u32, @intCast(wal_bytes.items.len)), area.headers[0].data_len);
+    try std.testing.expectEqual(@as(u64, 0), area.headers[0].buffer_seq);
+    try std.testing.expectEqual(@as(u128, tag + 2), area.headers[0].last_state);
 }
 
 // ============================================================================

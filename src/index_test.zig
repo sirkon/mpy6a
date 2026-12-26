@@ -94,6 +94,34 @@ fn driveReplaySync(reader: *wal.WalReadFile, process: *wal.FileReadProcess, repl
     }
 }
 
+/// Collects only the outer state indices of one read: enough to prove a
+/// recovered chain replays in order without allocating record bodies.
+fn collectWalStates(allocator: std.mem.Allocator, reader: *wal.WalReadFile) !std.ArrayList(u128) {
+    var list: std.ArrayList(u128) = .empty;
+    errdefer list.deinit(allocator);
+
+    const process = try reader.beginRead(allocator, .read_all);
+    defer reader.endRead(allocator, process);
+
+    var pending = try process.advance();
+    while (!process.done) {
+        if (pending) |request| {
+            const at: posix.off_t = @intCast(request.offset);
+            const res = std.os.linux.pread(reader.fd, request.dst.ptr, request.dst.len, at);
+            const errno = std.os.linux.errno(res);
+            if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
+            process.consume(res);
+            pending = null;
+        }
+        while (try process.nextRecord()) |record| {
+            try list.append(allocator, record.state_idx);
+        }
+        if (process.done) break;
+        pending = try process.advance();
+    }
+    return list;
+}
+
 /// Finds the slot carrying `writer`'s flush, if one is live.
 fn walFlushTask(ring_slots: *slots.RingSlots, writer: *wal.WalWriteFile) ?u64 {
     var i: u64 = 0;
@@ -359,7 +387,7 @@ pub fn adoptWindowWriter(
     const path = try wal.walPath(ctrl.allocator, dir, host, index, tag);
     defer ctrl.allocator.free(path);
     const fd = try createWalFile(path);
-    return ctrl.walAdoptWrite(host, index, k, clone_state, fd);
+    return ctrl.walAdoptWrite(host, index, k, clone_state, path, fd);
 }
 
 /// The bytes of one file, read back whole.
@@ -408,6 +436,69 @@ fn writeFileBytes(path: []const u8, bytes: []const u8) !void {
         done += res;
     }
 }
+
+/// Writes `bytes` at `offset` in `path` without truncating the rest of it.
+fn writeFileBytesAt(path: [:0]const u8, offset: u64, bytes: []const u8) !void {
+    const fd_raw = std.os.linux.open(path, .{ .ACCMODE = .RDWR, .CREAT = true }, 0o644);
+    const errno = std.os.linux.errno(fd_raw);
+    if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
+    const fd: posix.fd_t = @intCast(fd_raw);
+    defer _ = std.os.linux.close(fd);
+    try res_handle.pwriteAll(fd, bytes, offset);
+}
+
+/// Asserts `path` contains exactly `expected`.
+fn expectFileBytes(path: [:0]const u8, expected: []const u8) !void {
+    const bytes = try readFileBytes(std.testing.allocator, path);
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expectEqualSlices(u8, expected, bytes);
+}
+
+/// The writer fields a best-effort tail operation must never move.
+const TailFlushWriterState = struct {
+    current: u64,
+    cursor: u32,
+    flushed_upto: u64,
+    flushed_state: u128,
+    flushed_crc: u32,
+    head: u128,
+    faulted: bool,
+    closed: bool,
+    flush_in_flight: bool,
+    flush_pending: bool,
+    path_ptr: usize,
+
+    fn capture(writer: *const wal.WalWriteFile) TailFlushWriterState {
+        return .{
+            .current = writer.current,
+            .cursor = writer.cursor,
+            .flushed_upto = writer.flushed_upto,
+            .flushed_state = writer.flushed_state,
+            .flushed_crc = writer.flushed_crc,
+            .head = writer.head,
+            .faulted = writer.faulted,
+            .closed = writer.closed,
+            .flush_in_flight = writer.flush_in_flight,
+            .flush_pending = writer.flush_pending,
+            .path_ptr = if (writer.path) |path| @intFromPtr(path.ptr) else 0,
+        };
+    }
+
+    fn expectUnchanged(self: TailFlushWriterState, writer: *const wal.WalWriteFile) !void {
+        try std.testing.expectEqual(self.current, writer.current);
+        try std.testing.expectEqual(self.cursor, writer.cursor);
+        try std.testing.expectEqual(self.flushed_upto, writer.flushed_upto);
+        try std.testing.expectEqual(self.flushed_state, writer.flushed_state);
+        try std.testing.expectEqual(self.flushed_crc, writer.flushed_crc);
+        try std.testing.expectEqual(self.head, writer.head);
+        try std.testing.expectEqual(self.faulted, writer.faulted);
+        try std.testing.expectEqual(self.closed, writer.closed);
+        try std.testing.expectEqual(self.flush_in_flight, writer.flush_in_flight);
+        try std.testing.expectEqual(self.flush_pending, writer.flush_pending);
+        const path_ptr = if (writer.path) |path| @intFromPtr(path.ptr) else 0;
+        try std.testing.expectEqual(self.path_ptr, path_ptr);
+    }
+};
 
 /// A controller over a throwaway WAL root and a plain file standing in for the
 /// NVDIMM, for the PMEM-shape startup tests.
@@ -10230,6 +10321,19 @@ fn freeStartupLogRecords(records: []StartupLogRecord) void {
     std.testing.allocator.free(records);
 }
 
+/// Typed logger byte slices land in the JSON sink as base64 strings. Compare
+/// the expected readable text after decoding, while still accepting plain
+/// strings for fields already emitted as `ValueKind.string`.
+fn expectLogTextEquals(record: *const StartupLogRecord, name: []const u8, expected: []const u8) !void {
+    const raw = record.text(name) orelse return error.MissingField;
+    if (std.mem.eql(u8, raw, expected)) return;
+    var buf: [128]u8 = undefined;
+    const size = std.base64.standard.Decoder.calcSizeForSlice(raw) catch return error.TestExpectedEqual;
+    if (size > buf.len) return error.TestUnexpectedResult;
+    try std.base64.standard.Decoder.decode(buf[0..size], raw);
+    try std.testing.expectEqualStrings(expected, buf[0..size]);
+}
+
 fn expectStartupRecoveryRecord(
     record: *const StartupLogRecord,
     ring_idx: u64,
@@ -17595,6 +17699,800 @@ test "the shutdown tail flush skips other indices, blocked and faulted writers" 
     try testing.expect(writer.flush_pending);
     writer.flush_pending = false;
     writer.faulted = false;
+}
+
+test "shutdown partial tail flush writes the current tail in shmem" {
+    const testing = std.testing;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+
+    const tag: u128 = 0x6200;
+    const writer = try openPairWriter(&fx.ctrl, 0, 0, tag);
+    var op: [130]u8 = undefined;
+    for (&op, 0..) |*byte, i| byte.* = @truncate(i *% 19 +% 7);
+    try writer.write(tag + 1, tag, &op);
+
+    try testing.expectEqual(@as(u64, 0), writer.current);
+    try testing.expectEqual(@as(u64, 0), writer.flushed_upto);
+    try testing.expect(writer.cursor > 0 and writer.cursor < writer.lba);
+    const expected = try testing.allocator.dupe(u8, writer.bufferData(0)[0..@as(usize, writer.cursor)]);
+    defer testing.allocator.free(expected);
+    const writer_state = TailFlushWriterState.capture(writer);
+
+    file.flushOwnWalTails(&fx.frame);
+    try writer_state.expectUnchanged(writer);
+    try expectFileBytes(writer.path.?, expected);
+}
+
+test "shutdown partial tail flush truncates a shorter new tail at the current offset" {
+    const testing = std.testing;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+
+    const tag: u128 = 0x6300;
+    const writer = try openPairWriter(&fx.ctrl, 0, 0, tag);
+    var full: [494]u8 = @splat(0x63);
+    try writer.write(tag + 1, tag, &full);
+    try writer.write(tag + 2, tag + 1, &full);
+    try testing.expectEqual(@as(u64, 1), writer.current);
+    try testing.expectEqual(@as(u32, 0), writer.cursor);
+
+    file.pumpWalFlush(&fx.frame, writer);
+    try testing.expect(writer.flush_in_flight);
+    file.drainWriterQuiet(&fx.frame, writer);
+    try testing.expect(writer.isQuiet());
+    try testing.expectEqual(@as(u64, 1), writer.flushed_upto);
+
+    const prefix = try readFileBytes(testing.allocator, writer.path.?);
+    defer testing.allocator.free(prefix);
+    const base: u64 = writer.current * @as(u64, writer.lba);
+    try testing.expectEqual(@as(usize, @intCast(base)), prefix.len);
+
+    var tail_op: [51]u8 = @splat(0x64);
+    try writer.write(tag + 3, tag + 2, &tail_op);
+    try testing.expectEqual(@as(u64, 1), writer.current);
+    try testing.expect(writer.cursor > 0 and writer.cursor < writer.lba);
+    const expected = try testing.allocator.dupe(u8, writer.bufferData(writer.current)[0..@as(usize, writer.cursor)]);
+    defer testing.allocator.free(expected);
+
+    // An older, longer suffix the shutdown tail write must shorten.
+    const old_suffix: [512]u8 = @splat(0xCC);
+    try writeFileBytesAt(writer.path.?, base, &old_suffix);
+    const before = try readFileBytes(testing.allocator, writer.path.?);
+    defer testing.allocator.free(before);
+    try testing.expectEqual(@as(usize, @intCast(base + old_suffix.len)), before.len);
+
+    const writer_state = TailFlushWriterState.capture(writer);
+    file.flushOwnWalTailsUntil(&fx.frame, zigring.monotonicNs() + 5 * std.time.ns_per_s);
+    try writer_state.expectUnchanged(writer);
+
+    const bytes = try readFileBytes(testing.allocator, writer.path.?);
+    defer testing.allocator.free(bytes);
+    try testing.expectEqual(@as(usize, @intCast(base + writer.cursor)), bytes.len);
+    try testing.expectEqualSlices(u8, prefix, bytes[0..@intCast(base)]);
+    try testing.expectEqualSlices(u8, expected, bytes[@intCast(base)..]);
+}
+
+test "shutdown partial tail flush skips faulted, closed, gapped and budget-expired writers" {
+    const testing = std.testing;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+
+    const tag: u128 = 0x6400;
+    const writer = try openPairWriter(&fx.ctrl, 0, 0, tag);
+    var op: [90]u8 = @splat(0x64);
+    try writer.write(tag + 1, tag, &op);
+    try testing.expect(writer.cursor > 0);
+    try testing.expectEqual(writer.current, writer.flushed_upto);
+    const path = writer.path.?;
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    // A faulted writer is not written.
+    writer.faulted = true;
+    var writer_state = TailFlushWriterState.capture(writer);
+    file.flushOwnWalTailsUntil(&fx.frame, deadline);
+    try writer_state.expectUnchanged(writer);
+    try expectFileBytes(path, &.{});
+    writer.faulted = false;
+
+    // A closed writer is not written.
+    writer.closed = true;
+    writer_state = TailFlushWriterState.capture(writer);
+    file.flushOwnWalTailsUntil(&fx.frame, deadline);
+    try writer_state.expectUnchanged(writer);
+    try expectFileBytes(path, &.{});
+    writer.closed = false;
+
+    // A writer whose full-buffer frontier is behind the current buffer is not
+    // written: the tail would leave a gap in the file.
+    writer.flushed_upto = writer.current + 1;
+    writer_state = TailFlushWriterState.capture(writer);
+    file.flushOwnWalTailsUntil(&fx.frame, deadline);
+    try writer_state.expectUnchanged(writer);
+    try expectFileBytes(path, &.{});
+    writer.flushed_upto = writer.current;
+
+    // An expired shared budget skips the writer too.
+    writer_state = TailFlushWriterState.capture(writer);
+    file.flushOwnWalTailsUntil(&fx.frame, 0);
+    try writer_state.expectUnchanged(writer);
+    try expectFileBytes(path, &.{});
+
+    // With the budget restored the same tail lands unchanged.
+    writer_state = TailFlushWriterState.capture(writer);
+    file.flushOwnWalTailsUntil(&fx.frame, deadline);
+    try writer_state.expectUnchanged(writer);
+    const expected = try testing.allocator.dupe(u8, writer.bufferData(0)[0..@as(usize, writer.cursor)]);
+    defer testing.allocator.free(expected);
+    try expectFileBytes(path, expected);
+}
+
+test "shutdown partial tail flush is skipped entirely in pmem" {
+    const testing = std.testing;
+
+    var f: StartupPmem = undefined;
+    try f.init(1);
+    defer f.deinit();
+    try f.ctrl.initRing(1, 1);
+    defer f.ctrl.rings[1].deinit();
+
+    const logger = try f.ctrl.getLogger(1);
+    defer file.dropTestLogger(&f.ctrl, logger);
+
+    var sets = [_]state.IndexState{undefined};
+    try f.ctrl.initIndexState(&sets[0]);
+    defer f.ctrl.deinitIndexState(&sets[0]);
+
+    var frame = file.testFrame(&f.ctrl, 1, logger, &sets);
+    try testing.expectEqual(wal.Mode.pmem, f.ctrl.wal_mode);
+
+    const tag: u128 = 0x6500;
+    const writer = try openPairWriter(&f.ctrl, 0, 0, tag);
+    var op: [96]u8 = @splat(0x65);
+    try writer.write(tag + 1, tag, &op);
+    try testing.expect(writer.cursor > 0);
+    try testing.expectEqual(writer.current, writer.flushed_upto);
+
+    const writer_state = TailFlushWriterState.capture(writer);
+    file.flushOwnWalTailsUntil(&frame, zigring.monotonicNs() + 5 * std.time.ns_per_s);
+    try writer_state.expectUnchanged(writer);
+    try expectFileBytes(writer.path.?, &.{});
+}
+
+test "shutdown tail flush includes an active window's new writer in both phases" {
+    const testing = std.testing;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+
+    const old_tag: u128 = 0x6600;
+    const old = try openPairWriter(&fx.ctrl, 0, 0, old_tag);
+    const k = try fx.ctrl.snapshot_slots.acquire();
+    const new_tag: u128 = 0x6610;
+    const new = try adoptWindowWriter(&fx.ctrl, 0, 0, k, new_tag, new_tag);
+    fx.frame.snap.window = .{ .new = new, .old = old, .allocator = fx.ctrl.allocator };
+    defer {
+        file.dropWindow(&fx.frame);
+        fx.ctrl.snapshot_slots.release(k);
+    }
+
+    var old_op: [80]u8 = @splat(0x66);
+    try old.write(old_tag + 1, old_tag, &old_op);
+    try testing.expect(old.cursor > 0);
+    try testing.expectEqual(old.current, old.flushed_upto);
+
+    // The new writer has a full buffer in flight and a partial tail behind it:
+    // phase 1 must complete the full-buffer flush and phase 2 the tail.
+    var full: [494]u8 = @splat(0x67);
+    try new.write(new_tag + 1, new_tag, &full);
+    try new.write(new_tag + 2, new_tag + 1, &full);
+    var new_tail: [61]u8 = @splat(0x68);
+    try new.write(new_tag + 3, new_tag + 2, &new_tail);
+    try testing.expectEqual(@as(u64, 1), new.current);
+    try testing.expect(new.cursor > 0 and new.cursor < new.lba);
+    file.pumpWalFlush(&fx.frame, new);
+    try testing.expect(new.flush_in_flight);
+    try testing.expectEqual(@as(u64, 0), new.flushed_upto);
+
+    const old_expected = try testing.allocator.dupe(u8, old.bufferData(0)[0..@as(usize, old.cursor)]);
+    defer testing.allocator.free(old_expected);
+    const full_expected = try testing.allocator.dupe(u8, new.bufferData(0));
+    defer testing.allocator.free(full_expected);
+    const new_expected = try testing.allocator.dupe(u8, new.bufferData(new.current)[0..@as(usize, new.cursor)]);
+    defer testing.allocator.free(new_expected);
+
+    file.flushOwnWalTailsUntil(&fx.frame, zigring.monotonicNs() + 5 * std.time.ns_per_s);
+
+    // Phase 1 drained the new writer's full buffer; phase 2 wrote both tails.
+    try testing.expect(new.isQuiet());
+    try testing.expectEqual(@as(u64, 1), new.flushed_upto);
+    try testing.expectEqual(@as(u64, 1), new.current);
+    try expectFileBytes(old.path.?, old_expected);
+
+    const new_bytes = try readFileBytes(testing.allocator, new.path.?);
+    defer testing.allocator.free(new_bytes);
+    const base: usize = @intCast(new.lba);
+    try testing.expectEqual(base + new_expected.len, new_bytes.len);
+    try testing.expectEqualSlices(u8, full_expected, new_bytes[0..base]);
+    try testing.expectEqualSlices(u8, new_expected, new_bytes[base..]);
+}
+
+test "shutdown tail I/O errors are logged and do not abort shutdown or advance writer state" {
+    const testing = std.testing;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+
+    const tag: u128 = 0x6700;
+    const writer = try openPairWriter(&fx.ctrl, 0, 0, tag);
+    var op: [73]u8 = @splat(0x69);
+    try writer.write(tag + 1, tag, &op);
+    try testing.expect(writer.cursor > 0);
+    try testing.expectEqual(writer.current, writer.flushed_upto);
+    const writer_state = TailFlushWriterState.capture(writer);
+
+    const stages = [_]resources.TailIoStage{ .open, .write, .truncate, .sync };
+    for (stages) |stage| {
+        fx.ctrl.test_fail_tail_io = stage;
+        var capture = try StartupLogCapture.begin();
+        defer capture.cancel();
+
+        file.flushOwnWalTailsUntil(&fx.frame, zigring.monotonicNs() + 5 * std.time.ns_per_s);
+        fx.ctrl.test_fail_tail_io = .none;
+        const text = try capture.finish();
+        defer testing.allocator.free(text);
+
+        try writer_state.expectUnchanged(writer);
+
+        const records = try parseStartupLogRecords(text);
+        defer freeStartupLogRecords(records);
+        var failures: usize = 0;
+        for (records) |*record| {
+            const message = record.text("message") orelse continue;
+            if (!std.mem.eql(u8, message, "wal tail flush failed")) continue;
+            failures += 1;
+            try testing.expect(record.text("err") != null);
+            try testing.expectEqual(@as(?u64, 0), record.number("index_idx"));
+        }
+        try testing.expectEqual(@as(usize, 1), failures);
+    }
+
+    // An error during shutdown still lets the hard stop tear down and report.
+    fx.ctrl.test_fail_tail_io = .write;
+    file.finishHardStop(&fx.frame);
+    fx.ctrl.test_fail_tail_io = .none;
+    try writer_state.expectUnchanged(writer);
+
+    const done = file.cqeBefore(&fx.ctrl.init_ring.ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
+        return error.ShutdownDoneCqeTimeout;
+    try testing.expectEqual(messages.ShutdownDoneIdx, done.taskIdx());
+    try testing.expectEqual(@as(i32, 1), done.res);
+}
+
+test "shutdown full-buffer phase still drains under an expired tail budget" {
+    const testing = std.testing;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var fx: ClientFixture = undefined;
+    try fx.init(dir);
+    defer fx.deinit();
+
+    const tag: u128 = 0x6800;
+    const writer = try openPairWriter(&fx.ctrl, 0, 0, tag);
+    var full: [494]u8 = @splat(0x6A);
+    try writer.write(tag + 1, tag, &full);
+    try writer.write(tag + 2, tag + 1, &full);
+    var tail_op: [47]u8 = @splat(0x6B);
+    try writer.write(tag + 3, tag + 2, &tail_op);
+    try testing.expectEqual(@as(u64, 1), writer.current);
+    try testing.expect(writer.flushed_upto == 0 and writer.cursor > 0);
+
+    file.pumpWalFlush(&fx.frame, writer);
+    try testing.expect(writer.flush_in_flight);
+    const wait_deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+    while (!fx.frame.ring.ring.checkCQNotEmpty()) {
+        if (zigring.monotonicNs() >= wait_deadline) return error.FlushCqeTimeout;
+        std.atomic.spinLoopHint();
+    }
+
+    // The full-buffer completion is ready, so the unchanged first phase drains
+    // it even though the shared tail budget is already expired; the tail phase
+    // then skips without moving writer state.
+    const writer_state = TailFlushWriterState.capture(writer);
+    file.flushOwnWalTailsUntil(&fx.frame, 0);
+    try testing.expect(writer.isQuiet());
+    try testing.expectEqual(@as(u64, 1), writer.flushed_upto);
+    try testing.expectEqual(writer_state.current, writer.current);
+    try testing.expectEqual(writer_state.cursor, writer.cursor);
+    // The full-buffer phase advances the frontier to the state its buffer
+    // closed at; the skipped tail phase moves no writer field beyond that.
+    try testing.expectEqual(@as(u128, tag + 2), writer.flushed_state);
+    try testing.expectEqual(writer_state.head, writer.head);
+
+    const full_expected = try testing.allocator.dupe(u8, writer.bufferData(0));
+    defer testing.allocator.free(full_expected);
+    try expectFileBytes(writer.path.?, full_expected);
+
+    // With a live budget the same writer's tail follows.
+    const tail_expected = try testing.allocator.dupe(u8, writer.bufferData(1)[0..@as(usize, writer.cursor)]);
+    defer testing.allocator.free(tail_expected);
+    file.flushOwnWalTailsUntil(&fx.frame, zigring.monotonicNs() + 5 * std.time.ns_per_s);
+    const bytes = try readFileBytes(testing.allocator, writer.path.?);
+    defer testing.allocator.free(bytes);
+    try testing.expectEqual(full_expected.len + tail_expected.len, bytes.len);
+    try testing.expectEqualSlices(u8, full_expected, bytes[0..full_expected.len]);
+    try testing.expectEqualSlices(u8, tail_expected, bytes[full_expected.len..]);
+}
+
+test "shmem tail lifecycle: shutdown, battery loss, aligned overwrite, truncation and idempotent restarts" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer allocator.free(dir);
+
+    const host: u8 = 0;
+    const index: u16 = 0;
+    const tag: u128 = 0x10000;
+    const lba: usize = 1024;
+    const lba_u32: u32 = @intCast(lba);
+    const pair = wal.areaIndex(host, index, 1);
+
+    var first_tail: ?[]u8 = null;
+    defer if (first_tail) |bytes| allocator.free(bytes);
+    var saved_header: wal.BufferHeader = undefined;
+    var saved_slot_data: ?[]u8 = null;
+    defer if (saved_slot_data) |bytes| allocator.free(bytes);
+    var saved_file: ?[]u8 = null;
+    defer if (saved_file) |bytes| allocator.free(bytes);
+
+    // Run 1: write a partial tail and shut down through the tail flush. The
+    // tmpfs battery is discarded with the fixture's controller teardown.
+    {
+        var fx: file.DemandFixture = .{};
+        try fx.init(dir);
+        defer fx.deinit();
+
+        const writer = try openPairWriter(&fx.ctrl, host, index, tag);
+        var op: [110]u8 = undefined;
+        for (&op, 0..) |*byte, i| byte.* = @truncate(i *% 13 +% 5);
+        try writer.write(tag + 1, tag, &op);
+        try testing.expectEqual(@as(u64, 0), writer.current);
+        try testing.expect(writer.cursor > 0 and writer.cursor < lba);
+        first_tail = try allocator.dupe(u8, writer.bufferData(0)[0..@as(usize, writer.cursor)]);
+
+        const writer_state = TailFlushWriterState.capture(writer);
+        file.flushOwnWalTailsUntil(&fx.frame, zigring.monotonicNs() + 5 * std.time.ns_per_s);
+        try writer_state.expectUnchanged(writer);
+        const bytes = try readFileBytes(allocator, writer.path.?);
+        defer allocator.free(bytes);
+        try testing.expectEqual(first_tail.?.len, bytes.len);
+        try testing.expectEqualSlices(u8, first_tail.?, bytes);
+        fx.ctrl.closeWalWrite(pair, writer);
+    }
+
+    // Run 2: a fresh battery restores the file tail, the writer fills the
+    // buffer and the normal aligned flush overwrites the tail with the whole
+    // buffer. A later shorter tail truncates the stale longer suffix.
+    {
+        var fx: file.DemandFixture = .{};
+        try fx.init(dir);
+        defer fx.deinit();
+
+        const writer = try fx.ctrl.walOpenWrite(host, index, tag);
+        try testing.expectEqual(@as(u64, 0), writer.current);
+        try testing.expectEqual(@as(u32, @intCast(first_tail.?.len)), writer.cursor);
+        try testing.expectEqual(@as(u128, tag + 1), writer.head);
+
+        const remaining = lba - first_tail.?.len;
+        var fill_len = remaining;
+        while (wal.framedLen(fill_len) > remaining) fill_len -= 1;
+        try testing.expectEqual(remaining, wal.framedLen(fill_len));
+        const fill_op = try allocator.alloc(u8, fill_len);
+        defer allocator.free(fill_op);
+        for (fill_op, 0..) |*byte, i| byte.* = @truncate(i *% 7 +% 11);
+        try writer.write(tag + 2, tag + 1, fill_op);
+        try testing.expectEqual(@as(u64, 1), writer.current);
+        try testing.expectEqual(@as(u32, 0), writer.cursor);
+
+        const full_expected = try allocator.dupe(u8, writer.bufferData(0));
+        defer allocator.free(full_expected);
+
+        file.pumpWalFlush(&fx.frame, writer);
+        try testing.expect(writer.flush_in_flight);
+        file.drainWriterQuiet(&fx.frame, writer);
+        try testing.expect(writer.isQuiet());
+        try testing.expectEqual(@as(u64, 1), writer.flushed_upto);
+        const after_flush = try readFileBytes(allocator, writer.path.?);
+        defer allocator.free(after_flush);
+        try testing.expectEqual(lba, after_flush.len);
+        try testing.expectEqualSlices(u8, full_expected, after_flush);
+
+        var short_op: [50]u8 = undefined;
+        for (&short_op, 0..) |*byte, i| byte.* = @truncate(i *% 19 +% 3);
+        try writer.write(tag + 3, tag + 2, &short_op);
+        try testing.expectEqual(@as(u64, 1), writer.current);
+        try testing.expect(writer.cursor > 0 and writer.cursor < lba);
+        const short_expected = try allocator.dupe(
+            u8,
+            writer.bufferData(1)[0..@as(usize, writer.cursor)],
+        );
+        defer allocator.free(short_expected);
+
+        // Seed a longer stale suffix the shutdown writes must shorten.
+        var stale_suffix: [400]u8 = @splat(0xCC);
+        try writeFileBytesAt(writer.path.?, @as(u64, lba), &stale_suffix);
+
+        file.flushOwnWalTailsUntil(&fx.frame, zigring.monotonicNs() + 5 * std.time.ns_per_s);
+        const after_tail = try readFileBytes(allocator, writer.path.?);
+        saved_file = try allocator.dupe(u8, after_tail);
+        defer allocator.free(after_tail);
+        try testing.expectEqual(lba + short_expected.len, after_tail.len);
+        try testing.expectEqualSlices(u8, full_expected, after_tail[0..lba]);
+        try testing.expectEqualSlices(u8, short_expected, after_tail[lba..]);
+
+        const area = wal.Area.init(try fx.ctrl.walArea(pair), fx.cfg.wal.buffers(), lba_u32);
+        const slot = wal.bufferIdx(1, fx.cfg.wal.buffers());
+        saved_header = area.headers[slot];
+        saved_slot_data = try allocator.dupe(u8, area.data[slot * lba ..][0..lba]);
+        fx.ctrl.closeWalWrite(pair, writer);
+    }
+
+    // Run 3: with the battery discarded again, the file tail is recovered and
+    // the battery/file are exactly what run 2 left; the records still replay.
+    {
+        var fx: file.DemandFixture = .{};
+        try fx.init(dir);
+        defer fx.deinit();
+
+        const writer = try fx.ctrl.walOpenWrite(host, index, tag);
+        try testing.expectEqual(@as(u64, 1), writer.current);
+        try testing.expectEqual(@as(u64, 1), writer.flushed_upto);
+        try testing.expectEqual(@as(u128, tag + 3), writer.head);
+        const area = wal.Area.init(try fx.ctrl.walArea(pair), fx.cfg.wal.buffers(), lba_u32);
+        const slot = wal.bufferIdx(1, fx.cfg.wal.buffers());
+        try testing.expectEqual(saved_header, area.headers[slot]);
+        try testing.expectEqualSlices(u8, saved_slot_data.?, area.data[slot * lba ..][0..lba]);
+        const bytes = try readFileBytes(allocator, writer.path.?);
+        defer allocator.free(bytes);
+        try testing.expectEqualSlices(u8, saved_file.?, bytes);
+        fx.ctrl.closeWalWrite(pair, writer);
+
+        const dir_path = try fx.ctrl.indexDirPath(index);
+        defer allocator.free(dir_path);
+        const path = try wal.walPath(allocator, dir_path, host, index, tag);
+        defer allocator.free(path);
+        const reader = try fx.ctrl.walOpenReadStartup(host, index, tag, path);
+        defer fx.ctrl.walCloseRead(reader);
+        var states = try collectWalStates(allocator, reader);
+        defer states.deinit(allocator);
+        try testing.expectEqual(@as(usize, 3), states.items.len);
+        try testing.expectEqual(@as(u128, tag + 1), states.items[0]);
+        try testing.expectEqual(@as(u128, tag + 2), states.items[1]);
+        try testing.expectEqual(@as(u128, tag + 3), states.items[2]);
+        try testing.expectEqual(saved_header, area.headers[slot]);
+        try testing.expectEqualSlices(u8, saved_slot_data.?, area.data[slot * lba ..][0..lba]);
+        const after_reader = try readFileBytes(allocator, path);
+        defer allocator.free(after_reader);
+        try testing.expectEqualSlices(u8, saved_file.?, after_reader);
+    }
+
+    // Run 4: a second restart with no writes changes nothing.
+    {
+        var fx: file.DemandFixture = .{};
+        try fx.init(dir);
+        defer fx.deinit();
+
+        const writer = try fx.ctrl.walOpenWrite(host, index, tag);
+        try testing.expectEqual(@as(u64, 1), writer.current);
+        try testing.expectEqual(@as(u128, tag + 3), writer.head);
+        const area = wal.Area.init(try fx.ctrl.walArea(pair), fx.cfg.wal.buffers(), lba_u32);
+        const slot = wal.bufferIdx(1, fx.cfg.wal.buffers());
+        try testing.expectEqual(saved_header, area.headers[slot]);
+        try testing.expectEqualSlices(u8, saved_slot_data.?, area.data[slot * lba ..][0..lba]);
+        const bytes = try readFileBytes(allocator, writer.path.?);
+        defer allocator.free(bytes);
+        try testing.expectEqualSlices(u8, saved_file.?, bytes);
+        fx.ctrl.closeWalWrite(pair, writer);
+    }
+}
+
+test "soft drain flushes the shmem partial tail and reports done" {
+    const testing = std.testing;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var fx: file.DemandFixture = .{};
+    try fx.init(dir);
+    defer fx.deinit();
+
+    const tag: u128 = 0x11000;
+    const writer = try openPairWriter(&fx.ctrl, 0, 0, tag);
+    var op: [80]u8 = undefined;
+    for (&op, 0..) |*byte, i| byte.* = @truncate(i *% 11 +% 9);
+    try writer.write(tag + 1, tag, &op);
+    try testing.expect(writer.cursor > 0 and writer.cursor < writer.lba);
+    const expected = try testing.allocator.dupe(u8, writer.bufferData(0)[0..@as(usize, writer.cursor)]);
+    defer testing.allocator.free(expected);
+    const writer_state = TailFlushWriterState.capture(writer);
+
+    fx.frame.soft_draining = true;
+    try testing.expect(file.softDrainReady(&fx.frame));
+    try testing.expect(file.finishSoftDrain(&fx.frame));
+
+    try writer_state.expectUnchanged(writer);
+    try expectFileBytes(writer.path.?, expected);
+    const done = file.cqeBefore(&fx.ctrl.init_ring.ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
+        return error.ShutdownDoneCqeTimeout;
+    try testing.expectEqual(messages.ShutdownDoneIdx, done.taskIdx());
+    try testing.expectEqual(@as(i32, 1), done.res);
+
+    fx.ctrl.closeWalWrite(0, writer);
+}
+
+test "hard stop with an open snapshot window flushes pair and adopted window.new tails" {
+    const testing = std.testing;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var fx: file.DemandFixture = .{};
+    try fx.init(dir);
+    defer fx.deinit();
+
+    const old_tag: u128 = 0x12000;
+    const new_tag: u128 = 0x12010;
+    const k = try fx.ctrl.snapshot_slots.acquire();
+    const old = try openPairWriter(&fx.ctrl, 0, 0, old_tag);
+    const new = try adoptWindowWriter(&fx.ctrl, 0, 0, k, new_tag, new_tag);
+    fx.frame.snap.window = .{ .new = new, .old = old, .allocator = fx.ctrl.allocator };
+    defer {
+        file.dropWindow(&fx.frame);
+        fx.ctrl.snapshot_slots.release(k);
+    }
+
+    var old_op: [60]u8 = @splat(0x31);
+    try old.write(old_tag + 1, old_tag, &old_op);
+    var new_op: [70]u8 = @splat(0x32);
+    try new.write(new_tag + 1, new_tag, &new_op);
+    const old_expected = try testing.allocator.dupe(u8, old.bufferData(0)[0..@as(usize, old.cursor)]);
+    defer testing.allocator.free(old_expected);
+    const new_expected = try testing.allocator.dupe(u8, new.bufferData(0)[0..@as(usize, new.cursor)]);
+    defer testing.allocator.free(new_expected);
+    const old_state = TailFlushWriterState.capture(old);
+    const new_state = TailFlushWriterState.capture(new);
+
+    // The open snapshot window forbids a soft drain report, so the soft path
+    // returns false and writes neither tail.
+    fx.frame.soft_draining = true;
+    try testing.expect(!file.softDrainReady(&fx.frame));
+    try testing.expect(!file.finishSoftDrain(&fx.frame));
+    try expectFileBytes(old.path.?, &.{});
+    try expectFileBytes(new.path.?, &.{});
+
+    // Hard stop reaches the same flush over the pair writer and the window's
+    // adopted new writer, then reports done.
+    file.finishHardStop(&fx.frame);
+    try old_state.expectUnchanged(old);
+    try new_state.expectUnchanged(new);
+    try expectFileBytes(old.path.?, old_expected);
+    try expectFileBytes(new.path.?, new_expected);
+    const done = file.cqeBefore(&fx.ctrl.init_ring.ring, zigring.monotonicNs() + 5 * std.time.ns_per_s) orelse
+        return error.ShutdownDoneCqeTimeout;
+    try testing.expectEqual(messages.ShutdownDoneIdx, done.taskIdx());
+    try testing.expectEqual(@as(i32, 1), done.res);
+}
+
+test "shutdown tail failures log each stage and leave writer and battery unchanged" {
+    const testing = std.testing;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer testing.allocator.free(dir);
+
+    var fx: file.DemandFixture = .{};
+    try fx.init(dir);
+    defer fx.deinit();
+
+    const tag: u128 = 0x13000;
+    const writer = try openPairWriter(&fx.ctrl, 0, 0, tag);
+    var op: [73]u8 = undefined;
+    for (&op, 0..) |*byte, i| byte.* = @truncate(i *% 5 +% 17);
+    try writer.write(tag + 1, tag, &op);
+    try testing.expect(writer.cursor > 0);
+
+    const pair = wal.areaIndex(0, 0, 1);
+    const area_before = try testing.allocator.dupe(u8, try fx.ctrl.walArea(pair));
+    defer testing.allocator.free(area_before);
+    const writer_state = TailFlushWriterState.capture(writer);
+    const deadline = zigring.monotonicNs() + 5 * std.time.ns_per_s;
+
+    const stages = [_]resources.TailIoStage{ .open, .write, .truncate, .sync };
+    for (stages) |stage| {
+        fx.ctrl.test_fail_tail_io = stage;
+        var capture = try StartupLogCapture.begin();
+        defer capture.cancel();
+        file.flushOwnWalTailsUntil(&fx.frame, deadline);
+        fx.ctrl.test_fail_tail_io = .none;
+        const text = try capture.finish();
+        defer testing.allocator.free(text);
+
+        try writer_state.expectUnchanged(writer);
+        try testing.expectEqualSlices(u8, area_before, try fx.ctrl.walArea(pair));
+
+        const records = try parseStartupLogRecords(text);
+        defer freeStartupLogRecords(records);
+        const expected_err = switch (stage) {
+            .open => "TailOpen",
+            .write => "TailWrite",
+            .truncate => "TailTruncate",
+            .sync => "TailSync",
+            else => unreachable,
+        };
+        var failures: usize = 0;
+        for (records) |*record| {
+            const message = record.text("message") orelse continue;
+            if (!std.mem.eql(u8, message, "wal tail flush failed")) continue;
+            failures += 1;
+            try expectLogTextEquals(record, "err", expected_err);
+            try testing.expectEqual(@as(?u64, 0), record.number("index_idx"));
+        }
+        try testing.expectEqual(@as(usize, 1), failures);
+    }
+
+    // Expired shared budget: skipped and logged, still no state or battery
+    // change.
+    {
+        var capture = try StartupLogCapture.begin();
+        defer capture.cancel();
+        file.flushOwnWalTailsUntil(&fx.frame, 0);
+        const text = try capture.finish();
+        defer testing.allocator.free(text);
+
+        try writer_state.expectUnchanged(writer);
+        try testing.expectEqualSlices(u8, area_before, try fx.ctrl.walArea(pair));
+
+        const records = try parseStartupLogRecords(text);
+        defer freeStartupLogRecords(records);
+        var skips: usize = 0;
+        for (records) |*record| {
+            const message = record.text("message") orelse continue;
+            if (!std.mem.eql(u8, message, "wal tail flush skipped")) continue;
+            skips += 1;
+            try expectLogTextEquals(record, "reason", "budget_expired");
+        }
+        try testing.expectEqual(@as(usize, 1), skips);
+    }
+
+    // Unavailable path: remove the WAL file behind the writer; the non-direct
+    // open failure is logged, and nothing else moves.
+    const unlinked = std.os.linux.errno(std.os.linux.unlink(writer.path.?));
+    try testing.expectEqual(std.os.linux.E.SUCCESS, unlinked);
+    {
+        var capture = try StartupLogCapture.begin();
+        defer capture.cancel();
+        file.flushOwnWalTailsUntil(&fx.frame, deadline);
+        const text = try capture.finish();
+        defer testing.allocator.free(text);
+
+        try writer_state.expectUnchanged(writer);
+        try testing.expectEqualSlices(u8, area_before, try fx.ctrl.walArea(pair));
+
+        const records = try parseStartupLogRecords(text);
+        defer freeStartupLogRecords(records);
+        var failures: usize = 0;
+        for (records) |*record| {
+            const message = record.text("message") orelse continue;
+            if (!std.mem.eql(u8, message, "wal tail flush failed")) continue;
+            failures += 1;
+            try expectLogTextEquals(record, "err", "TailOpen");
+        }
+        try testing.expectEqual(@as(usize, 1), failures);
+    }
+
+    fx.ctrl.closeWalWrite(pair, writer);
+}
+
+test "pmem startup and shutdown never produce a partial tail" {
+    const testing = std.testing;
+
+    var f: StartupPmem = undefined;
+    try f.init(1);
+    defer f.deinit();
+    try f.ctrl.initRing(1, 1);
+    defer f.ctrl.rings[1].deinit();
+
+    const logger = try f.ctrl.getLogger(1);
+    defer file.dropTestLogger(&f.ctrl, logger);
+
+    var sets = [_]state.IndexState{undefined};
+    try f.ctrl.initIndexState(&sets[0]);
+    defer f.ctrl.deinitIndexState(&sets[0]);
+
+    var frame = file.testFrame(&f.ctrl, 1, logger, &sets);
+    try testing.expectEqual(wal.Mode.pmem, f.ctrl.wal_mode);
+
+    const tag: u128 = 0x14000;
+    try f.ctrl.ensureIndexDir(0);
+    const dir_path = try f.ctrl.indexDirPath(0);
+    defer testing.allocator.free(dir_path);
+    const path = try wal.walPath(testing.allocator, dir_path, 0, 0, tag);
+    defer testing.allocator.free(path);
+    const created_raw = std.os.linux.open(path, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .DIRECT = true }, 0o644);
+    const created_errno = std.os.linux.errno(created_raw);
+    if (created_errno != .SUCCESS) return std.posix.unexpectedErrno(created_errno);
+    _ = std.os.linux.close(@intCast(created_raw));
+
+    // A shmem-style file remainder from an earlier mode run: pmem must neither
+    // overlay it nor treat it as data.
+    var seed_op: [40]u8 = @splat(0x44);
+    const seed_record = try wal.encodeRecord(testing.allocator, tag + 1, &seed_op);
+    defer testing.allocator.free(seed_record);
+    try writeFileBytes(path, seed_record);
+
+    const writer = try f.ctrl.walOpenWrite(0, 0, tag);
+    try testing.expectEqual(@as(u64, 0), writer.current);
+    try testing.expectEqual(@as(u32, 0), writer.cursor);
+    try testing.expectEqual(tag, writer.head);
+    try expectFileBytes(path, seed_record);
+
+    // Its own partial tail stays in the battery; no partial file tail appears
+    // on the write or on the shutdown flush.
+    var op: [60]u8 = @splat(0x45);
+    try writer.write(tag + 1, tag, &op);
+    try testing.expect(writer.cursor > 0 and writer.cursor < writer.lba);
+    try expectFileBytes(path, seed_record);
+    const writer_state = TailFlushWriterState.capture(writer);
+    file.flushOwnWalTailsUntil(&frame, zigring.monotonicNs() + 5 * std.time.ns_per_s);
+    try writer_state.expectUnchanged(writer);
+    try expectFileBytes(path, seed_record);
+
+    f.ctrl.closeWalWrite(0, writer);
 }
 
 test "soft draining suppresses snapshot procedures while chain and catch-up continue" {

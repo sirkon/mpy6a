@@ -1257,6 +1257,114 @@ test "cloneLogPersisted and installLogPersisted roundtrip the live logs" {
     try std.testing.expectEqualSlices(u128, &frontier, base.frontier);
 }
 
+fn testControllerWalPath(
+    ctrl: *file.Controller,
+    host_idx: u8,
+    index_idx: u16,
+    tag: u128,
+) ![:0]u8 {
+    try ctrl.ensureIndexDir(index_idx);
+    const dir = try ctrl.indexDirPath(index_idx);
+    defer ctrl.allocator.free(dir);
+    return wal.walPath(ctrl.allocator, dir, host_idx, index_idx, tag);
+}
+
+fn testCountOpenFds() !usize {
+    const raw = std.os.linux.open("/proc/self/fd", .{ .ACCMODE = .RDONLY, .DIRECTORY = true }, 0);
+    const errno = std.os.linux.errno(raw);
+    if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
+    const fd: posix.fd_t = @intCast(raw);
+    defer _ = std.os.linux.close(fd);
+
+    var count: usize = 0;
+    var buf: [4096]u8 align(8) = undefined;
+    while (true) {
+        const res = std.os.linux.getdents64(fd, buf[0..].ptr, buf.len);
+        const e = std.os.linux.errno(res);
+        if (e != .SUCCESS) return std.posix.unexpectedErrno(e);
+        if (res == 0) break;
+        var offset: usize = 0;
+        while (offset < res) {
+            const entry: *std.os.linux.dirent64 = @ptrCast(@alignCast(&buf[offset]));
+            count += 1;
+            offset += entry.reclen;
+        }
+    }
+    return count;
+}
+
+fn testWriteBytesAt(path: [:0]const u8, bytes: []const u8, offset: u64) !void {
+    const fd_raw = std.os.linux.open(path, .{ .ACCMODE = .RDWR, .CREAT = true }, 0o644);
+    const errno = std.os.linux.errno(fd_raw);
+    if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
+    var held = res_handle.adopt(@intCast(fd_raw));
+    defer _ = res_handle.close(&held);
+    try res_handle.pwriteAll(res_handle.borrow(&held), bytes, offset);
+}
+
+fn testExpectedTailIoError(stage: file.TailIoStage) anyerror {
+    return switch (stage) {
+        .none => unreachable,
+        .open => error.TailOpen,
+        .read => error.TailRead,
+        .write => error.TailWrite,
+        .truncate => error.TailTruncate,
+        .sync => error.TailSync,
+    };
+}
+
+const TestWriterState = struct {
+    current: u64,
+    cursor: u32,
+    flushed_upto: u64,
+    flushed_state: u128,
+    flushed_crc: u32,
+    head: u128,
+    path_ptr: usize,
+};
+
+fn testCaptureWriterState(writer: *const wal.WalWriteFile) TestWriterState {
+    return .{
+        .current = writer.current,
+        .cursor = writer.cursor,
+        .flushed_upto = writer.flushed_upto,
+        .flushed_state = writer.flushed_state,
+        .flushed_crc = writer.flushed_crc,
+        .head = writer.head,
+        .path_ptr = if (writer.path) |path| @intFromPtr(path.ptr) else 0,
+    };
+}
+
+fn testExpectWriterState(writer: *const wal.WalWriteFile, want: TestWriterState) !void {
+    try std.testing.expectEqual(want.current, writer.current);
+    try std.testing.expectEqual(want.cursor, writer.cursor);
+    try std.testing.expectEqual(want.flushed_upto, writer.flushed_upto);
+    try std.testing.expectEqual(want.flushed_state, writer.flushed_state);
+    try std.testing.expectEqual(want.flushed_crc, writer.flushed_crc);
+    try std.testing.expectEqual(want.head, writer.head);
+    const path_ptr = if (writer.path) |path| @intFromPtr(path.ptr) else 0;
+    try std.testing.expectEqual(want.path_ptr, path_ptr);
+}
+
+/// Restarts a shmem fixture's controller over the same WAL directory. With
+/// `keep_battery` false the fixture battery is removed by `deinit`, which is
+/// the tmpfs loss a reboot causes; with true the battery file is left in place
+/// so its live tail survives the controller restart like an abnormal exit.
+fn testRestartShmemFixture(fixture: *file.WalFixture, keep_battery: bool) !void {
+    const shm_ptr = &fixture.cfg.wal.shmem.shm;
+    if (keep_battery) {
+        const saved = shm_ptr.*;
+        // Hide the fixture prefix from `releaseWalBattery`, which otherwise
+        // unlinks the tmpfs file with its sidecar.
+        shm_ptr.* = "";
+        fixture.ctrl.deinit();
+        shm_ptr.* = saved;
+    } else {
+        fixture.ctrl.deinit();
+    }
+    try fixture.ctrl.init(std.testing.allocator, &fixture.cfg);
+}
+
 test "delete removes a wal file and treats a missing one as success" {
     var fixture: file.WalFixture = undefined;
     try fixture.init();
@@ -1325,7 +1433,9 @@ test "adoption leaves the old writer open on the pair and writes on its temp rin
     // over, and the window's writer runs on temp ring 0. The old writer is not
     // closed — the final-close elephant owns that — and the pair keeps it as
     // its registered writer for the window.
-    const writer = try fixture.ctrl.walAdoptWrite(0, 0, 0, 0x61, try fixture.create(0, 0, 0x61));
+    const path = try testControllerWalPath(&fixture.ctrl, 0, 0, 0x61);
+    defer std.testing.allocator.free(path);
+    const writer = try fixture.ctrl.walAdoptWrite(0, 0, 0, 0x61, path, try fixture.create(0, 0, 0x61));
     try std.testing.expect(writer != old);
     try std.testing.expectEqual(@as(u128, 0x61), writer.head);
 
@@ -1359,7 +1469,9 @@ test "adoption publishes the temp ring's ordinal-0 terminator from the clone sta
 
     // A rotated file: the clone state Y is the anchor its first record chains
     // from, never the name tag.
-    const writer = try fixture.ctrl.walAdoptWrite(0, 1, 0, 0x40, try fixture.create(0, 1, 0x40));
+    const path = try testControllerWalPath(&fixture.ctrl, 0, 1, 0x40);
+    defer std.testing.allocator.free(path);
+    const writer = try fixture.ctrl.walAdoptWrite(0, 1, 0, 0x40, path, try fixture.create(0, 1, 0x40));
     try std.testing.expectEqual(@as(u128, 0x40), writer.head);
 
     const header = writer.headers[0];
@@ -1371,7 +1483,9 @@ test "adoption publishes the temp ring's ordinal-0 terminator from the clone sta
     try std.testing.expectEqual(@as(u128, 0x40), header.last_state);
 
     // A brand-new data set: the empty state, on its own temp ring.
-    const fresh = try fixture.ctrl.walAdoptWrite(0, 0, 1, 0, try fixture.create(0, 0, 0));
+    const fresh_path = try testControllerWalPath(&fixture.ctrl, 0, 0, 0);
+    defer std.testing.allocator.free(fresh_path);
+    const fresh = try fixture.ctrl.walAdoptWrite(0, 0, 1, 0, fresh_path, try fixture.create(0, 0, 0));
     try std.testing.expectEqual(@as(u128, 0), fresh.head);
     try std.testing.expectEqual(@as(u128, 0), fresh.headers[0].last_state);
     try std.testing.expectEqual(@as(u32, 0), fresh.headers[0].crc_running);
@@ -1571,6 +1685,435 @@ test "the writer and the reader hold the leaf direct" {
     defer fixture.ctrl.walCloseRead(reader);
     const read_flags = try res_handle.openFlags(reader.fd);
     try std.testing.expect(read_flags & res_handle.O_DIRECT != 0);
+}
+
+test "temporary tail write writes exact current-slot bytes and truncates the old suffix" {
+    const allocator = std.testing.allocator;
+    var fixture: file.WalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    // Base zero: a fresh writer's first partial buffer, with a longer stale
+    // suffix already in the file that the tail write must shorten.
+    const tag0: u128 = 0x80;
+    const created0 = try fixture.create(0, 0, tag0);
+    _ = std.os.linux.close(created0);
+    const path0 = try testControllerWalPath(&fixture.ctrl, 0, 0, tag0);
+    defer allocator.free(path0);
+    const writer0 = try fixture.ctrl.walOpenWrite(0, 0, tag0);
+    defer fixture.ctrl.closeWalWrite(0, writer0);
+
+    var op0: [48]u8 = @splat(0x31);
+    try writer0.write(tag0 + 1, tag0, &op0);
+    const cursor0 = writer0.cursor;
+    try std.testing.expect(cursor0 > 0 and cursor0 < fixture.cfg.wal.lba());
+    const tail0 = try allocator.dupe(u8, writer0.bufferData(0)[0..cursor0]);
+    defer allocator.free(tail0);
+
+    const stale: [300]u8 = @splat(0xEE);
+    try testWriteBytesAt(path0, &stale, 0);
+    const state0 = testCaptureWriterState(writer0);
+    try fixture.ctrl.writeWalTail(writer0);
+    try testExpectWriterState(writer0, state0);
+
+    const bytes0 = try fixture.ctrl.readWholeFile(path0);
+    defer allocator.free(bytes0);
+    try std.testing.expectEqual(@as(usize, cursor0), bytes0.len);
+    try std.testing.expectEqualSlices(u8, tail0, bytes0);
+
+    // Nonzero base: a full first buffer flushed aligned, then a tail in the
+    // second buffer. The file receives exactly the tail bytes, no header.
+    const tag1: u128 = 0x81;
+    const created1 = try fixture.create(0, 1, tag1);
+    _ = std.os.linux.close(created1);
+    const path1 = try testControllerWalPath(&fixture.ctrl, 0, 1, tag1);
+    defer allocator.free(path1);
+    const writer = try fixture.ctrl.walOpenWrite(0, 1, tag1);
+    defer fixture.ctrl.closeWalWrite(
+        wal.areaIndex(0, 1, fixture.cfg.wal.hosts()),
+        writer,
+    );
+
+    const lba: usize = fixture.cfg.wal.lba();
+    var fill_len: usize = lba;
+    while (wal.framedLen(fill_len) > lba) fill_len -= 1;
+    try std.testing.expectEqual(lba, wal.framedLen(fill_len));
+    const fill_data = try allocator.alloc(u8, fill_len);
+    defer allocator.free(fill_data);
+    for (fill_data, 0..) |*byte, i| byte.* = @truncate(i *% 7 +% 3);
+    try writer.write(tag1 + 1, tag1, fill_data);
+    try std.testing.expectEqual(@as(u64, 1), writer.current);
+    try std.testing.expectEqual(@as(u32, 0), writer.cursor);
+
+    flushSyncToFile(writer);
+
+    var tail_op: [50]u8 = @splat(0x41);
+    try writer.write(tag1 + 2, tag1 + 1, &tail_op);
+    const base: u64 = writer.current * @as(u64, writer.lba);
+    try std.testing.expectEqual(@as(u64, lba), base);
+    const cursor = writer.cursor;
+    try std.testing.expect(cursor > 0 and cursor < lba);
+    const tail = try allocator.dupe(u8, writer.bufferData(writer.current)[0..cursor]);
+    defer allocator.free(tail);
+
+    // Extend the file past the new end so the ftruncate is observable.
+    const old_suffix: [512]u8 = @splat(0xCC);
+    try testWriteBytesAt(path1, &old_suffix, base);
+    try std.testing.expectEqual(base + old_suffix.len, try res_handle.fileSize(res_handle.borrow(&writer.fd)));
+
+    const writer_state = testCaptureWriterState(writer);
+    try fixture.ctrl.writeWalTail(writer);
+    try testExpectWriterState(writer, writer_state);
+
+    const bytes = try fixture.ctrl.readWholeFile(path1);
+    defer allocator.free(bytes);
+    try std.testing.expectEqual(@as(usize, @intCast(base + cursor)), bytes.len);
+    try std.testing.expectEqualSlices(u8, tail, bytes[@intCast(base)..]);
+}
+
+fn testFillWalOp(op: []u8, state_idx: u128) void {
+    const seed: u8 = @truncate(state_idx);
+    for (op, 0..) |*byte, i| byte.* = @truncate(i *% 13 +% seed +% 1);
+}
+
+fn testAppendWalRecord(
+    allocator: std.mem.Allocator,
+    bytes: *std.ArrayList(u8),
+    state_idx: u128,
+    op_len: usize,
+) !void {
+    const op = try allocator.alloc(u8, op_len);
+    defer allocator.free(op);
+    testFillWalOp(op, state_idx);
+    const record = try wal.encodeRecord(allocator, state_idx, op);
+    defer allocator.free(record);
+    try bytes.appendSlice(allocator, record);
+}
+
+const TestCollectedWalRecord = struct {
+    state_idx: u128,
+    op: []u8,
+};
+
+fn testCollectWalRecords(
+    allocator: std.mem.Allocator,
+    reader: *wal.WalReadFile,
+) !std.ArrayList(TestCollectedWalRecord) {
+    var list: std.ArrayList(TestCollectedWalRecord) = .empty;
+    errdefer {
+        for (list.items) |record| allocator.free(record.op);
+        list.deinit(allocator);
+    }
+
+    const process = try reader.beginRead(allocator, .read_all);
+    defer reader.endRead(allocator, process);
+
+    var pending = try process.advance();
+    while (!process.done) {
+        if (pending) |request| {
+            const at: posix.off_t = @intCast(request.offset);
+            const res = std.os.linux.pread(reader.fd, request.dst.ptr, request.dst.len, at);
+            const errno = std.os.linux.errno(res);
+            if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
+            process.consume(res);
+            pending = null;
+        }
+        while (try process.nextRecord()) |record| {
+            const op = try allocator.dupe(u8, record.op);
+            errdefer allocator.free(op);
+            try list.append(allocator, .{ .state_idx = record.state_idx, .op = op });
+        }
+        if (process.done) break;
+        pending = try process.advance();
+    }
+    return list;
+}
+
+fn testFreeCollectedWalRecords(
+    allocator: std.mem.Allocator,
+    list: *std.ArrayList(TestCollectedWalRecord),
+) void {
+    for (list.items) |record| allocator.free(record.op);
+    list.deinit(allocator);
+}
+
+fn testTailHeader(data_len: u32, seq: u64, crc: u32, last_state: u128) wal.BufferHeader {
+    return .{
+        .data_len = data_len,
+        .flags = 0,
+        .buffer_seq = seq,
+        .crc_running = crc,
+        .snapshot_in_progress = 0,
+        .new_wal_buffer_idx = 0,
+        .last_state = last_state,
+        .target_state = 0,
+        ._pad_tail = @splat(0),
+    };
+}
+
+fn testClearSlot(area: wal.Area, lba: u32, ordinal: u64, header: wal.BufferHeader, data_byte: u8) void {
+    const slot = wal.bufferIdx(ordinal, @intCast(area.headers.len));
+    area.headers[slot] = header;
+    @memset(area.data[slot * @as(usize, lba) ..][0..lba], data_byte);
+}
+
+test "temporary tail read returns an unaligned range shorter than an lba" {
+    const allocator = std.testing.allocator;
+    var fixture: file.WalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const tag: u128 = 0x90;
+    const created = try fixture.create(0, 0, tag);
+    _ = std.os.linux.close(created);
+    const path = try testControllerWalPath(&fixture.ctrl, 0, 0, tag);
+    defer allocator.free(path);
+
+    var payload: [2000]u8 = undefined;
+    for (&payload, 0..) |*byte, i| byte.* = @truncate(i *% 29 +% 5);
+    try testWriteBytesAt(path, &payload, 0);
+
+    const lba: usize = fixture.cfg.wal.lba();
+    const offset: usize = lba + 7;
+    var dst: [333]u8 = @splat(0);
+    try fixture.ctrl.readWalTail(path, @intCast(offset), &dst);
+    try std.testing.expect(dst.len < lba);
+    try std.testing.expectEqualSlices(u8, payload[offset..][0..dst.len], &dst);
+
+    // The last bytes of the file, also unaligned and shorter than an LBA.
+    var last: [37]u8 = @splat(0);
+    try fixture.ctrl.readWalTail(path, payload.len - last.len, &last);
+    try std.testing.expectEqualSlices(u8, payload[payload.len - last.len ..], &last);
+}
+
+test "temporary tail I/O failures close the descriptor and leave writer state untouched" {
+    const allocator = std.testing.allocator;
+    var fixture: file.WalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const tag: u128 = 0x91;
+    const created = try fixture.create(0, 0, tag);
+    _ = std.os.linux.close(created);
+    const path = try testControllerWalPath(&fixture.ctrl, 0, 0, tag);
+    defer allocator.free(path);
+    const writer = try fixture.ctrl.walOpenWrite(0, 0, tag);
+    defer fixture.ctrl.closeWalWrite(0, writer);
+
+    var op: [80]u8 = @splat(0x51);
+    try writer.write(tag + 1, tag, &op);
+    const base: u64 = writer.current * @as(u64, writer.lba);
+    const stale: [300]u8 = @splat(0xAA);
+    try testWriteBytesAt(path, &stale, base);
+    const size_before = try res_handle.fileSize(res_handle.borrow(&writer.fd));
+
+    const write_stages = [_]file.TailIoStage{ .open, .write, .truncate, .sync };
+    for (write_stages) |stage| {
+        const writer_state = testCaptureWriterState(writer);
+        const fds_before = try testCountOpenFds();
+        fixture.ctrl.test_fail_tail_io = stage;
+        try std.testing.expectError(testExpectedTailIoError(stage), fixture.ctrl.writeWalTail(writer));
+        fixture.ctrl.test_fail_tail_io = .none;
+        try std.testing.expectEqual(fds_before, try testCountOpenFds());
+        try testExpectWriterState(writer, writer_state);
+        if (stage == .open or stage == .write) {
+            try std.testing.expectEqual(size_before, try res_handle.fileSize(res_handle.borrow(&writer.fd)));
+        }
+    }
+
+    const read_stages = [_]file.TailIoStage{ .open, .read };
+    for (read_stages) |stage| {
+        var dst: [64]u8 = @splat(0x5A);
+        const dst_before = dst;
+        const fds_before = try testCountOpenFds();
+        fixture.ctrl.test_fail_tail_io = stage;
+        try std.testing.expectError(testExpectedTailIoError(stage), fixture.ctrl.readWalTail(path, 0, &dst));
+        fixture.ctrl.test_fail_tail_io = .none;
+        try std.testing.expectEqual(fds_before, try testCountOpenFds());
+        try std.testing.expectEqualSlices(u8, &dst_before, &dst);
+    }
+
+    // A real open failure on both helpers maps to TailOpen, opens no
+    // descriptor, and leaves the writer untouched.
+    const missing = try std.fmt.allocPrintSentinel(allocator, "{s}/missing-tail.wal", .{fixture.dir}, 0);
+    defer allocator.free(missing);
+    const writer_state = testCaptureWriterState(writer);
+    const fds_before = try testCountOpenFds();
+    var ghost = writer.*;
+    ghost.path = missing;
+    try std.testing.expectError(error.TailOpen, fixture.ctrl.writeWalTail(&ghost));
+    var dst: [16]u8 = @splat(0);
+    try std.testing.expectError(error.TailOpen, fixture.ctrl.readWalTail(missing, 0, &dst));
+    try std.testing.expectEqual(fds_before, try testCountOpenFds());
+    try testExpectWriterState(writer, writer_state);
+
+    // A path-less writer and an empty cursor are structured refusals too.
+    var null_path = writer.*;
+    null_path.path = null;
+    try std.testing.expectError(error.TailNoPath, fixture.ctrl.writeWalTail(&null_path));
+    var empty = writer.*;
+    empty.cursor = 0;
+    try std.testing.expectError(error.TailEmpty, fixture.ctrl.writeWalTail(&empty));
+}
+
+test "owned writer paths survive creation, adoption and retirement and are freed on every close" {
+    const allocator = std.testing.allocator;
+    var fixture: file.WalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    // Creation: the writer owns a copy of the exact path.
+    const tag: u128 = 0xA0;
+    const created = try fixture.create(0, 0, tag);
+    _ = std.os.linux.close(created);
+    const expected = try testControllerWalPath(&fixture.ctrl, 0, 0, tag);
+    defer allocator.free(expected);
+    const writer = try fixture.ctrl.walOpenWrite(0, 0, tag);
+    try std.testing.expect(writer.path != null);
+    try std.testing.expectEqualStrings(expected, writer.path.?);
+    try std.testing.expect(@intFromPtr(writer.path.?.ptr) != @intFromPtr(expected.ptr));
+    fixture.ctrl.closeWalWrite(0, writer);
+
+    // Missing-file creation failure frees its temporary path before returning.
+    try std.testing.expectError(error.FileNotFound, fixture.ctrl.walOpenWrite(0, 0, 0xBEEF));
+
+    // Adoption: the writer duplicates the borrowed path and keeps its own
+    // copy after the caller releases the original.
+    const adopt_tag: u128 = 0xA1;
+    const adopt_path = try testControllerWalPath(&fixture.ctrl, 0, 0, adopt_tag);
+    const adopt_copy = try allocator.dupe(u8, adopt_path);
+    defer allocator.free(adopt_copy);
+    const adopted = try fixture.ctrl.walAdoptWrite(
+        0,
+        0,
+        0,
+        adopt_tag,
+        adopt_path,
+        try fixture.create(0, 0, adopt_tag),
+    );
+    try std.testing.expect(adopted.path != null);
+    try std.testing.expectEqualStrings(adopt_path, adopted.path.?);
+    try std.testing.expect(@intFromPtr(adopted.path.?.ptr) != @intFromPtr(adopt_path.ptr));
+    allocator.free(adopt_path);
+    try std.testing.expectEqualStrings(adopt_copy, adopted.path.?);
+    fixture.ctrl.closeWalWrite(null, adopted);
+
+    // Retirement frees the old writer's path while the replacement takes the
+    // pair's registry slot.
+    const old_tag: u128 = 0xA2;
+    const old_created = try fixture.create(0, 0, old_tag);
+    _ = std.os.linux.close(old_created);
+    const old = try fixture.ctrl.walOpenWrite(0, 0, old_tag);
+    const new_tag: u128 = 0xA3;
+    const new_path = try testControllerWalPath(&fixture.ctrl, 0, 0, new_tag);
+    defer allocator.free(new_path);
+    const replacement = try fixture.ctrl.walAdoptWrite(
+        0,
+        0,
+        0,
+        new_tag,
+        new_path,
+        try fixture.create(0, 0, new_tag),
+    );
+    const old_fd = fixture.ctrl.retireWalWrite(0, old, replacement);
+    var closing = old_fd;
+    _ = fixture.ctrl.closeHeld(&closing);
+    try std.testing.expectEqual(replacement, fixture.ctrl.wal_writers[0].?);
+    fixture.ctrl.closeWalWrite(0, replacement);
+
+    // Release frees the half-built writer's owned path too.
+    const orphan = try allocator.create(wal.WalWriteFile);
+    orphan.* = wal.WalWriteFile.init(
+        .{},
+        wal.Area.init(try fixture.ctrl.walArea(0), fixture.cfg.wal.buffers(), fixture.cfg.wal.lba()),
+        fixture.cfg.wal,
+        0,
+        0,
+        0,
+    );
+    orphan.path = try allocator.dupeSentinel(u8, "/tmp/released-wal", 0);
+    fixture.ctrl.releaseWalWrite(orphan);
+
+    // A live writer left registered is freed by controller deinit.
+    const live_tag: u128 = 0xA4;
+    const live_created = try fixture.create(0, 1, live_tag);
+    _ = std.os.linux.close(live_created);
+    _ = try fixture.ctrl.walOpenWrite(0, 1, live_tag);
+}
+
+test "writer ownership transfer frees paths and descriptors on allocation failure" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    defer allocator.free(dir);
+    const shm = file.testShmFor(dir) orelse return error.SkipZigTest;
+
+    var cfg: config.Config = .{
+        .indexes = 1,
+        .elephants = 1,
+        .queue_depth = 64,
+        .cross_task_slots = 8,
+        .sqpoll_threads = 1,
+        .ring_slots_capacity = 4096,
+        .wal = .{ .shmem = .{ .shm = shm, .dir = dir, .buffers = 4, .lba = config.kib(1) } },
+        .logging = .{
+            .method = .{ .json = {} },
+            .pool_capacity = 64,
+            .pool_frame_size = config.bytes(1024),
+        },
+    };
+
+    var failing = std.testing.FailingAllocator.init(allocator, .{});
+    var ctrl: file.Controller = undefined;
+    try ctrl.init(failing.allocator(), &cfg);
+    defer ctrl.deinit();
+    defer failing.fail_index = std.math.maxInt(usize);
+
+    // Warm the battery mapping and the direct-alignment probe so the only
+    // allocations below are the path and the writer object itself.
+    const warm_tag: u128 = 0xB0;
+    const warm_path = try testControllerWalPath(&ctrl, 0, 0, warm_tag);
+    defer allocator.free(warm_path);
+    const warm_raw = std.os.linux.open(warm_path, .{ .ACCMODE = .RDWR, .CREAT = true, .DIRECT = true }, 0o644);
+    const warm_errno = std.os.linux.errno(warm_raw);
+    if (warm_errno != .SUCCESS) return std.posix.unexpectedErrno(warm_errno);
+    _ = std.os.linux.close(@intCast(warm_raw));
+    const warm_writer = try ctrl.walOpenWrite(0, 0, warm_tag);
+    ctrl.closeWalWrite(0, warm_writer);
+
+    // walOpenWrite: indexDirPath and walPath succeed, writer creation fails.
+    const fail_tag: u128 = 0xB1;
+    const fail_path = try testControllerWalPath(&ctrl, 0, 0, fail_tag);
+    defer allocator.free(fail_path);
+    const fail_raw = std.os.linux.open(fail_path, .{ .ACCMODE = .RDWR, .CREAT = true, .DIRECT = true }, 0o644);
+    const fail_errno = std.os.linux.errno(fail_raw);
+    if (fail_errno != .SUCCESS) return std.posix.unexpectedErrno(fail_errno);
+    _ = std.os.linux.close(@intCast(fail_raw));
+
+    const write_fds_before = try testCountOpenFds();
+    failing.fail_index = failing.alloc_index + 2;
+    try std.testing.expectError(error.OutOfMemory, ctrl.walOpenWrite(0, 0, fail_tag));
+    failing.fail_index = std.math.maxInt(usize);
+    try std.testing.expectEqual(write_fds_before, try testCountOpenFds());
+
+    // walAdoptWrite: the borrowed path duplicate succeeds, writer creation
+    // fails; the duplicate is freed and the adopted fd is closed.
+    const adopt_tag: u128 = 0xB2;
+    const adopt_path = try testControllerWalPath(&ctrl, 0, 0, adopt_tag);
+    defer allocator.free(adopt_path);
+    const adopt_fds_before = try testCountOpenFds();
+    const adopt_raw = std.os.linux.open(adopt_path, .{ .ACCMODE = .RDWR, .CREAT = true, .DIRECT = true }, 0o644);
+    const adopt_errno = std.os.linux.errno(adopt_raw);
+    if (adopt_errno != .SUCCESS) return std.posix.unexpectedErrno(adopt_errno);
+
+    failing.fail_index = failing.alloc_index + 1;
+    try std.testing.expectError(
+        error.OutOfMemory,
+        ctrl.walAdoptWrite(0, 0, 0, adopt_tag, adopt_path, @intCast(adopt_raw)),
+    );
+    failing.fail_index = std.math.maxInt(usize);
+    try std.testing.expectEqual(adopt_fds_before, try testCountOpenFds());
 }
 
 test "a shmem battery is a sized tmpfs file locked for the controller's life" {
@@ -2534,7 +3077,9 @@ test "the bring-tail recovers the inter-write cut's surplus record" {
 
     // The window: the new writer runs on temp ring 0, its file named `X` and
     // its chain anchored at the clone state `Y`.
-    const new = try f.ctrl.walAdoptWrite(0, 0, k, y, try file.pmemCreateFile(&f, 0, 0, x));
+    const new_path = try testControllerWalPath(&f.ctrl, 0, 0, x);
+    defer f.ctrl.allocator.free(new_path);
+    const new = try f.ctrl.walAdoptWrite(0, 0, k, y, new_path, try file.pmemCreateFile(&f, 0, 0, x));
     try f.ctrl.publishAdoptionMark(0, 0, k, x);
 
     try writeSyncToFile(new, 11, new.head, &op11);
@@ -2628,7 +3173,9 @@ test "the bring-tail's empty delivery is a no-op" {
     try writeSyncToFile(old, 10, 9, &op10);
 
     // The window opened (mark, mint) but the composite never served.
-    const new = try f.ctrl.walAdoptWrite(0, 0, 0, y, try file.pmemCreateFile(&f, 0, 0, x));
+    const new_path = try testControllerWalPath(&f.ctrl, 0, 0, x);
+    defer f.ctrl.allocator.free(new_path);
+    const new = try f.ctrl.walAdoptWrite(0, 0, 0, y, new_path, try file.pmemCreateFile(&f, 0, 0, x));
     try f.ctrl.publishAdoptionMark(0, 0, 0, x);
     f.ctrl.closeWalWrite(null, new);
     try f.reopen();
@@ -2651,6 +3198,1378 @@ test "the bring-tail's empty delivery is a no-op" {
     // And the writer still serves.
     var op11 = file.tailOp(11);
     try writeSyncToFile(reopened, 11, reopened.head, &op11);
+}
+
+test "startup writer and reader recover a P > 0 tail and replay it" {
+    const allocator = std.testing.allocator;
+    var fixture: file.WalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const host: u8 = 0;
+    const index: u16 = 0;
+    const tag: u128 = 0x500;
+    const created = try fixture.create(host, index, tag);
+    _ = std.os.linux.close(created);
+    const path = try testControllerWalPath(&fixture.ctrl, host, index, tag);
+    defer allocator.free(path);
+
+    var records: std.ArrayList(u8) = .empty;
+    defer records.deinit(allocator);
+    try testAppendWalRecord(allocator, &records, tag + 1, 30);
+    try testAppendWalRecord(allocator, &records, tag + 2, 44);
+    const file_bytes = records.items;
+    const p: u32 = @intCast(file_bytes.len);
+    try testWriteBytesAt(path, file_bytes, 0);
+
+    const lba = fixture.cfg.wal.lba();
+    const pair = wal.areaIndex(host, index, fixture.cfg.wal.hosts());
+    const area = wal.Area.init(try fixture.ctrl.walArea(pair), fixture.cfg.wal.buffers(), lba);
+    const slot = wal.bufferIdx(0, fixture.cfg.wal.buffers());
+    const expected = testTailHeader(p, 0, blog.crc32c.hardwareCrc32C(file_bytes), tag + 2);
+
+    // Writer startup: the zero battery is minted first, then the file tail
+    // overwrites the freshly minted terminator.
+    const writer = try fixture.ctrl.walOpenWrite(host, index, tag);
+    try std.testing.expectEqual(expected, area.headers[slot]);
+    try std.testing.expectEqualSlices(u8, file_bytes, area.data[slot * @as(usize, lba) ..][0..file_bytes.len]);
+    try std.testing.expectEqual(@as(u64, 0), writer.current);
+    try std.testing.expectEqual(p, writer.cursor);
+    try std.testing.expectEqual(@as(u128, tag + 2), writer.head);
+    const after_open = try fixture.ctrl.readWholeFile(path);
+    defer allocator.free(after_open);
+    try std.testing.expectEqualSlices(u8, file_bytes, after_open);
+
+    var next_op: [8]u8 = @splat(0x6b);
+    try writer.write(tag + 3, writer.head, &next_op);
+    try std.testing.expectEqual(@as(u128, tag + 3), writer.head);
+    fixture.ctrl.closeWalWrite(pair, writer);
+
+    // Independent startup reader: reset the battery to a stale slot so the
+    // reader itself restores the tail from the file.
+    testClearSlot(area, lba, 0, testTailHeader(20, 99, 0xDEAD, tag + 99), 0xCC);
+    const reader = try fixture.ctrl.walOpenReadStartup(host, index, tag, path);
+    defer fixture.ctrl.walCloseRead(reader);
+    try std.testing.expectEqual(expected, area.headers[slot]);
+    try std.testing.expectEqualSlices(u8, file_bytes, area.data[slot * @as(usize, lba) ..][0..file_bytes.len]);
+
+    var collected = try testCollectWalRecords(allocator, reader);
+    defer testFreeCollectedWalRecords(allocator, &collected);
+    try std.testing.expectEqual(@as(usize, 2), collected.items.len);
+    for (collected.items, 0..) |record, i| {
+        const want_state = tag + 1 + @as(u128, @intCast(i));
+        try std.testing.expectEqual(want_state, record.state_idx);
+        var want_op: [64]u8 = undefined;
+        testFillWalOp(want_op[0..record.op.len], want_state);
+        try std.testing.expectEqualSlices(u8, want_op[0..record.op.len], record.op);
+    }
+}
+
+test "startup writer and reader recover a P == 0 tail" {
+    const allocator = std.testing.allocator;
+    var fixture: file.WalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const host: u8 = 0;
+    const index: u16 = 0;
+    const tag: u128 = 0x600;
+    const lba = fixture.cfg.wal.lba();
+    const created = try fixture.create(host, index, tag);
+    _ = std.os.linux.close(created);
+    const path = try testControllerWalPath(&fixture.ctrl, host, index, tag);
+    defer allocator.free(path);
+
+    var fill_len: usize = lba;
+    while (wal.framedLen(fill_len) > lba) fill_len -= 1;
+    try std.testing.expectEqual(@as(usize, lba), wal.framedLen(fill_len));
+
+    var records: std.ArrayList(u8) = .empty;
+    defer records.deinit(allocator);
+    try testAppendWalRecord(allocator, &records, tag + 1, fill_len);
+    const torn: [10]u8 = @splat(0xAB);
+    try records.appendSlice(allocator, &torn);
+    try testWriteBytesAt(path, records.items, 0);
+
+    const pair = wal.areaIndex(host, index, fixture.cfg.wal.hosts());
+    const area = wal.Area.init(try fixture.ctrl.walArea(pair), fixture.cfg.wal.buffers(), lba);
+    const slot = wal.bufferIdx(1, fixture.cfg.wal.buffers());
+    const zero_header = std.mem.zeroes(wal.BufferHeader);
+    testClearSlot(area, lba, 1, zero_header, 0x5A);
+
+    const expected = testTailHeader(0, 1, blog.crc32c.hardwareCrc32C(records.items[0..lba]), tag + 1);
+
+    const writer = try fixture.ctrl.walOpenWrite(host, index, tag);
+    try std.testing.expectEqual(expected, area.headers[slot]);
+    for (area.data[slot * @as(usize, lba) ..][0..lba]) |byte| {
+        try std.testing.expectEqual(@as(u8, 0x5A), byte);
+    }
+    try std.testing.expectEqual(@as(u64, 1), writer.current);
+    try std.testing.expectEqual(@as(u32, 0), writer.cursor);
+    try std.testing.expectEqual(@as(u128, tag + 1), writer.head);
+    const after_open = try fixture.ctrl.readWholeFile(path);
+    defer allocator.free(after_open);
+    try std.testing.expectEqualSlices(u8, records.items, after_open);
+
+    var next_op: [8]u8 = @splat(0x7c);
+    try writer.write(tag + 2, writer.head, &next_op);
+    fixture.ctrl.closeWalWrite(pair, writer);
+
+    // Independent startup reader restores the same terminator; replay reads
+    // the full record from the file and ignores the torn suffix.
+    testClearSlot(area, lba, 1, zero_header, 0x5A);
+    const reader = try fixture.ctrl.walOpenReadStartup(host, index, tag, path);
+    defer fixture.ctrl.walCloseRead(reader);
+    try std.testing.expectEqual(expected, area.headers[slot]);
+    for (area.data[slot * @as(usize, lba) ..][0..lba]) |byte| {
+        try std.testing.expectEqual(@as(u8, 0x5A), byte);
+    }
+    var collected = try testCollectWalRecords(allocator, reader);
+    defer testFreeCollectedWalRecords(allocator, &collected);
+    try std.testing.expectEqual(@as(usize, 1), collected.items.len);
+    try std.testing.expectEqual(@as(u128, tag + 1), collected.items[0].state_idx);
+    try std.testing.expectEqual(@as(usize, fill_len), collected.items[0].op.len);
+}
+
+test "startup tail overlay follows battery priority" {
+    const allocator = std.testing.allocator;
+    var fixture: file.WalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const host: u8 = 0;
+    const index: u16 = 0;
+    const tag: u128 = 0x680;
+    const lba = fixture.cfg.wal.lba();
+    const created = try fixture.create(host, index, tag);
+    _ = std.os.linux.close(created);
+    const path = try testControllerWalPath(&fixture.ctrl, host, index, tag);
+    defer allocator.free(path);
+
+    var fill_len: usize = lba;
+    while (wal.framedLen(fill_len) > lba) fill_len -= 1;
+    var records: std.ArrayList(u8) = .empty;
+    defer records.deinit(allocator);
+    try testAppendWalRecord(allocator, &records, tag + 1, fill_len);
+    try testAppendWalRecord(allocator, &records, tag + 2, 20);
+    try testWriteBytesAt(path, records.items, 0);
+    const file_bytes = records.items;
+    const ordinal: u64 = 1;
+    const p: u32 = @intCast(file_bytes.len - lba);
+
+    const pair = wal.areaIndex(host, index, fixture.cfg.wal.hosts());
+    const area = wal.Area.init(try fixture.ctrl.walArea(pair), fixture.cfg.wal.buffers(), lba);
+    const slot = wal.bufferIdx(ordinal, fixture.cfg.wal.buffers());
+    const expected = testTailHeader(p, ordinal, blog.crc32c.hardwareCrc32C(file_bytes), tag + 2);
+    const file_tail = file_bytes[@intCast(ordinal * lba)..];
+
+    const cases = [_]struct {
+        header: wal.BufferHeader,
+        wins: bool,
+        kept_state: u128 = 0,
+        kept_full: bool = false,
+    }{
+        .{ .header = testTailHeader(p, ordinal + 1, 1, 2), .wins = false },
+        .{ .header = .{ .data_len = lba, .flags = 0, .buffer_seq = ordinal, .crc_running = 1, .snapshot_in_progress = 0, .new_wal_buffer_idx = 0, .last_state = 2, .target_state = 0, ._pad_tail = @splat(0) }, .wins = false },
+        .{ .header = .{ .data_len = lba, .flags = wal.FLAG_FILLED, .buffer_seq = ordinal + fixture.cfg.wal.buffers(), .crc_running = 1, .snapshot_in_progress = 0, .new_wal_buffer_idx = 0, .last_state = 2, .target_state = 0, ._pad_tail = @splat(0) }, .wins = false },
+        .{ .header = std.mem.zeroes(wal.BufferHeader), .wins = false },
+        .{ .header = testTailHeader(p - 1, ordinal, 1, 2), .wins = false },
+        .{ .header = testTailHeader(0, ordinal, 1, 2), .wins = false },
+        .{ .header = testTailHeader(p, ordinal, 0x12345678, tag + 0x77), .wins = true, .kept_state = tag + 0x77 },
+        .{ .header = .{ .data_len = lba, .flags = wal.FLAG_FILLED, .buffer_seq = ordinal, .crc_running = 0x87654321, .snapshot_in_progress = 0, .new_wal_buffer_idx = 0, .last_state = tag + 0x88, .target_state = 0, ._pad_tail = @splat(0) }, .wins = true, .kept_state = tag + 0x88, .kept_full = true },
+    };
+
+    for (cases) |case| {
+        testClearSlot(area, lba, ordinal, case.header, 0xCC);
+        const before = try fixture.ctrl.readWholeFile(path);
+        defer allocator.free(before);
+        try std.testing.expectEqualSlices(u8, file_bytes, before);
+
+        const writer = try fixture.ctrl.walOpenWrite(host, index, tag);
+        defer fixture.ctrl.closeWalWrite(pair, writer);
+
+        if (case.wins) {
+            try std.testing.expectEqual(case.header, area.headers[slot]);
+            for (area.data[slot * @as(usize, lba) ..][0..lba]) |byte| {
+                try std.testing.expectEqual(@as(u8, 0xCC), byte);
+            }
+            if (case.kept_full) {
+                try std.testing.expectEqual(@as(u64, ordinal + 1), writer.current);
+                try std.testing.expectEqual(@as(u32, 0), writer.cursor);
+            } else {
+                try std.testing.expectEqual(ordinal, writer.current);
+                try std.testing.expectEqual(p, writer.cursor);
+            }
+            try std.testing.expectEqual(case.kept_state, writer.head);
+        } else {
+            try std.testing.expectEqual(expected, area.headers[slot]);
+            try std.testing.expectEqualSlices(u8, file_tail, area.data[slot * @as(usize, lba) ..][0..p]);
+            try std.testing.expectEqual(ordinal, writer.current);
+            try std.testing.expectEqual(p, writer.cursor);
+            try std.testing.expectEqual(@as(u128, tag + 2), writer.head);
+        }
+        const after = try fixture.ctrl.readWholeFile(path);
+        defer allocator.free(after);
+        try std.testing.expectEqualSlices(u8, file_bytes, after);
+    }
+}
+
+test "repeated startup with no new writes is idempotent" {
+    const allocator = std.testing.allocator;
+    var fixture: file.WalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const host: u8 = 0;
+    const index: u16 = 0;
+    const tag: u128 = 0x6A0;
+    const lba = fixture.cfg.wal.lba();
+    const created = try fixture.create(host, index, tag);
+    _ = std.os.linux.close(created);
+    const path = try testControllerWalPath(&fixture.ctrl, host, index, tag);
+    defer allocator.free(path);
+
+    var records: std.ArrayList(u8) = .empty;
+    defer records.deinit(allocator);
+    try testAppendWalRecord(allocator, &records, tag + 1, 25);
+    try testAppendWalRecord(allocator, &records, tag + 2, 15);
+    try testWriteBytesAt(path, records.items, 0);
+    const file_bytes = records.items;
+
+    const pair = wal.areaIndex(host, index, fixture.cfg.wal.hosts());
+    const area = wal.Area.init(try fixture.ctrl.walArea(pair), fixture.cfg.wal.buffers(), lba);
+    const slot = wal.bufferIdx(0, fixture.cfg.wal.buffers());
+
+    const first = try fixture.ctrl.walOpenWrite(host, index, tag);
+    const first_header = area.headers[slot];
+    const first_data = try allocator.dupe(u8, area.data[slot * @as(usize, lba) ..][0..lba]);
+    defer allocator.free(first_data);
+    fixture.ctrl.closeWalWrite(pair, first);
+
+    const second = try fixture.ctrl.walOpenWrite(host, index, tag);
+    try std.testing.expectEqual(first_header, area.headers[slot]);
+    try std.testing.expectEqualSlices(u8, first_data, area.data[slot * @as(usize, lba) ..][0..lba]);
+    try std.testing.expectEqual(@as(u32, @intCast(file_bytes.len)), second.cursor);
+    fixture.ctrl.closeWalWrite(pair, second);
+
+    const reader = try fixture.ctrl.walOpenReadStartup(host, index, tag, path);
+    try std.testing.expectEqual(first_header, area.headers[slot]);
+    try std.testing.expectEqualSlices(u8, first_data, area.data[slot * @as(usize, lba) ..][0..lba]);
+    var collected = try testCollectWalRecords(allocator, reader);
+    defer testFreeCollectedWalRecords(allocator, &collected);
+    fixture.ctrl.walCloseRead(reader);
+    try std.testing.expectEqual(@as(usize, 2), collected.items.len);
+
+    const after = try fixture.ctrl.readWholeFile(path);
+    defer allocator.free(after);
+    try std.testing.expectEqualSlices(u8, file_bytes, after);
+}
+
+test "T == 0 and pmem startup opens perform no overlay" {
+    const allocator = std.testing.allocator;
+    var fixture: file.WalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const host: u8 = 0;
+    const index: u16 = 0;
+    const tag: u128 = 0x6C0;
+    const lba = fixture.cfg.wal.lba();
+    const created = try fixture.create(host, index, tag);
+    _ = std.os.linux.close(created);
+    const path = try testControllerWalPath(&fixture.ctrl, host, index, tag);
+    defer allocator.free(path);
+
+    var fill_len: usize = lba;
+    while (wal.framedLen(fill_len) > lba) fill_len -= 1;
+    var records: std.ArrayList(u8) = .empty;
+    defer records.deinit(allocator);
+    try testAppendWalRecord(allocator, &records, tag + 1, fill_len);
+    try testWriteBytesAt(path, records.items, 0);
+
+    const pair = wal.areaIndex(host, index, fixture.cfg.wal.hosts());
+    const area = wal.Area.init(try fixture.ctrl.walArea(pair), fixture.cfg.wal.buffers(), lba);
+    const kept = testTailHeader(0, 1, 0x1234, tag + 0x55);
+    // T == 0: the battery terminator is used as-is, with no file overlay.
+    testClearSlot(area, lba, 1, kept, 0x3C);
+    const writer = try fixture.ctrl.walOpenWrite(host, index, tag);
+    try std.testing.expectEqual(kept, area.headers[1]);
+    for (area.data[1 * @as(usize, lba) ..][0..lba]) |byte| {
+        try std.testing.expectEqual(@as(u8, 0x3C), byte);
+    }
+    try std.testing.expectEqual(@as(u64, 1), writer.current);
+    try std.testing.expectEqual(@as(u32, 0), writer.cursor);
+    try std.testing.expectEqual(@as(u128, tag + 0x55), writer.head);
+    fixture.ctrl.closeWalWrite(pair, writer);
+
+    testClearSlot(area, lba, 1, kept, 0x3C);
+    const reader = try fixture.ctrl.walOpenReadStartup(host, index, tag, path);
+    try std.testing.expectEqual(kept, area.headers[1]);
+    for (area.data[1 * @as(usize, lba) ..][0..lba]) |byte| {
+        try std.testing.expectEqual(@as(u8, 0x3C), byte);
+    }
+    var collected = try testCollectWalRecords(allocator, reader);
+    defer testFreeCollectedWalRecords(allocator, &collected);
+    fixture.ctrl.walCloseRead(reader);
+    try std.testing.expectEqual(@as(usize, 1), collected.items.len);
+    try std.testing.expectEqual(@as(u128, tag + 1), collected.items[0].state_idx);
+
+    // PMEM: a shmem file tail is never overlaid; the minted ordinal-0
+    // terminator remains and the writer starts at the tag.
+    var pmem: file.PmemFixture = undefined;
+    try pmem.init(1);
+    defer pmem.deinit();
+
+    const pmem_tag: u128 = 0x720;
+    try pmem.ctrl.ensureIndexDir(0);
+    const pmem_path = try testControllerWalPath(&pmem.ctrl, 0, 0, pmem_tag);
+    defer allocator.free(pmem_path);
+    var tail_records: std.ArrayList(u8) = .empty;
+    defer tail_records.deinit(allocator);
+    try testAppendWalRecord(allocator, &tail_records, pmem_tag + 1, 30);
+    try testWriteBytesAt(pmem_path, tail_records.items, 0);
+    const pmem_area = file.pmemPair(&pmem, 0, 0);
+
+    const pmem_writer = try pmem.ctrl.walOpenWrite(0, 0, pmem_tag);
+    const minted = testTailHeader(0, 0, 0, pmem_tag);
+    try std.testing.expectEqual(minted, pmem_area.headers[0]);
+    try std.testing.expectEqual(@as(u64, 0), pmem_writer.current);
+    try std.testing.expectEqual(@as(u32, 0), pmem_writer.cursor);
+    try std.testing.expectEqual(pmem_tag, pmem_writer.head);
+    pmem.ctrl.closeWalWrite(0, pmem_writer);
+
+    const pmem_read_tag: u128 = 0x721;
+    const pmem_read_path = try testControllerWalPath(&pmem.ctrl, 0, 0, pmem_read_tag);
+    defer allocator.free(pmem_read_path);
+    var read_records: std.ArrayList(u8) = .empty;
+    defer read_records.deinit(allocator);
+    try testAppendWalRecord(allocator, &read_records, pmem_read_tag + 1, 30);
+    try testWriteBytesAt(pmem_read_path, read_records.items, 0);
+    const stale = testTailHeader(20, 7, 0xBEEF, pmem_read_tag + 9);
+    testClearSlot(pmem_area, lba, 0, stale, 0x4D);
+    const pmem_reader = try pmem.ctrl.walOpenReadStartup(0, 0, pmem_read_tag, pmem_read_path);
+    try std.testing.expectEqual(stale, pmem_area.headers[0]);
+    for (pmem_area.data[0..lba]) |byte| {
+        try std.testing.expectEqual(@as(u8, 0x4D), byte);
+    }
+    var pmem_collected = try testCollectWalRecords(allocator, pmem_reader);
+    defer testFreeCollectedWalRecords(allocator, &pmem_collected);
+    pmem.ctrl.walCloseRead(pmem_reader);
+    try std.testing.expectEqual(@as(usize, 0), pmem_collected.items.len);
+}
+
+test "runtime opens of old and inactive leaves neither mint nor overlay" {
+    const allocator = std.testing.allocator;
+    var fixture: file.WalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const host: u8 = 0;
+    const index: u16 = 0;
+    const tag: u128 = 0x800;
+    const lba = fixture.cfg.wal.lba();
+    const created = try fixture.create(host, index, tag);
+    _ = std.os.linux.close(created);
+    const path = try testControllerWalPath(&fixture.ctrl, host, index, tag);
+    defer allocator.free(path);
+
+    var records: std.ArrayList(u8) = .empty;
+    defer records.deinit(allocator);
+    try testAppendWalRecord(allocator, &records, tag + 1, 30);
+    try testWriteBytesAt(path, records.items, 0);
+
+    const pair = wal.areaIndex(host, index, fixture.cfg.wal.hosts());
+    const area = wal.Area.init(try fixture.ctrl.walArea(pair), fixture.cfg.wal.buffers(), lba);
+    const zero_header = std.mem.zeroes(wal.BufferHeader);
+    testClearSlot(area, lba, 0, zero_header, 0x7D);
+
+    // Runtime reader of the old/inactive leaf: no mint, no overlay.
+    {
+        const reader = try fixture.ctrl.walOpenRead(host, index, tag);
+        defer fixture.ctrl.walCloseRead(reader);
+        try std.testing.expectEqual(zero_header, area.headers[0]);
+        for (area.data[0..lba]) |byte| try std.testing.expectEqual(@as(u8, 0x7D), byte);
+        var collected = try testCollectWalRecords(allocator, reader);
+        defer testFreeCollectedWalRecords(allocator, &collected);
+        try std.testing.expectEqual(@as(usize, 0), collected.items.len);
+    }
+
+    // Startup open whose supplied active tag disagrees with the leaf name:
+    // the overlay guard leaves the battery and tail alone too.
+    testClearSlot(area, lba, 0, zero_header, 0x7D);
+    {
+        const reader = try fixture.ctrl.walOpenReadStartup(host, index, tag + 1, path);
+        defer fixture.ctrl.walCloseRead(reader);
+        try std.testing.expectEqual(zero_header, area.headers[0]);
+        for (area.data[0..lba]) |byte| try std.testing.expectEqual(@as(u8, 0x7D), byte);
+        var collected = try testCollectWalRecords(allocator, reader);
+        defer testFreeCollectedWalRecords(allocator, &collected);
+        try std.testing.expectEqual(@as(usize, 0), collected.items.len);
+    }
+}
+
+test "startup overlay failures leave the battery untouched and leak no descriptor" {
+    const allocator = std.testing.allocator;
+    var fixture: file.WalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const host: u8 = 0;
+    const index: u16 = 0;
+    const tag: u128 = 0x900;
+    const lba = fixture.cfg.wal.lba();
+    const created = try fixture.create(host, index, tag);
+    _ = std.os.linux.close(created);
+    const path = try testControllerWalPath(&fixture.ctrl, host, index, tag);
+    defer allocator.free(path);
+
+    var records: std.ArrayList(u8) = .empty;
+    defer records.deinit(allocator);
+    try testAppendWalRecord(allocator, &records, tag + 1, 30);
+    try testWriteBytesAt(path, records.items, 0);
+
+    const pair = wal.areaIndex(host, index, fixture.cfg.wal.hosts());
+    const area = wal.Area.init(try fixture.ctrl.walArea(pair), fixture.cfg.wal.buffers(), lba);
+    const stale = testTailHeader(12, 55, 0xCAFE, tag + 12);
+    const fds_before = try testCountOpenFds();
+
+    // Read failure at open: reader opens, battery stays stale, one direct fd
+    // stays open (the temporary non-direct fd is closed on failure).
+    testClearSlot(area, lba, 0, stale, 0x66);
+    fixture.ctrl.test_fail_tail_io = .open;
+    {
+        const reader = try fixture.ctrl.walOpenReadStartup(host, index, tag, path);
+        try std.testing.expectEqual(fds_before + 1, try testCountOpenFds());
+        try std.testing.expectEqual(stale, area.headers[0]);
+        fixture.ctrl.walCloseRead(reader);
+    }
+    fixture.ctrl.test_fail_tail_io = .none;
+    try std.testing.expectEqual(fds_before, try testCountOpenFds());
+
+    // Read failure in the data phase: same result.
+    fixture.ctrl.test_fail_tail_io = .read;
+    {
+        const reader = try fixture.ctrl.walOpenReadStartup(host, index, tag, path);
+        try std.testing.expectEqual(fds_before + 1, try testCountOpenFds());
+        try std.testing.expectEqual(stale, area.headers[0]);
+        for (area.data[0..lba]) |byte| try std.testing.expectEqual(@as(u8, 0x66), byte);
+        fixture.ctrl.walCloseRead(reader);
+    }
+    fixture.ctrl.test_fail_tail_io = .none;
+    try std.testing.expectEqual(fds_before, try testCountOpenFds());
+
+    // Parse failure: a decreasing state chain is unverified data and must not
+    // fabricate an overlay.
+    const bad_created = try fixture.create(0, 1, 0x901);
+    _ = std.os.linux.close(bad_created);
+    const bad_path = try testControllerWalPath(&fixture.ctrl, 0, 1, 0x901);
+    defer allocator.free(bad_path);
+    var bad_records: std.ArrayList(u8) = .empty;
+    defer bad_records.deinit(allocator);
+    try testAppendWalRecord(allocator, &bad_records, 0x912, 10);
+    try testAppendWalRecord(allocator, &bad_records, 0x910, 10);
+    try testWriteBytesAt(bad_path, bad_records.items, 0);
+    const bad_pair = wal.areaIndex(0, 1, fixture.cfg.wal.hosts());
+    const bad_area = wal.Area.init(try fixture.ctrl.walArea(bad_pair), fixture.cfg.wal.buffers(), lba);
+    testClearSlot(bad_area, lba, 0, stale, 0x66);
+    {
+        const reader = try fixture.ctrl.walOpenReadStartup(0, 1, 0x901, bad_path);
+        try std.testing.expectEqual(fds_before + 1, try testCountOpenFds());
+        try std.testing.expectEqual(stale, bad_area.headers[0]);
+        for (bad_area.data[0..lba]) |byte| try std.testing.expectEqual(@as(u8, 0x66), byte);
+        fixture.ctrl.walCloseRead(reader);
+    }
+    try std.testing.expectEqual(fds_before, try testCountOpenFds());
+
+    // Writer startup on a failed read: only the ordinal-0 mint runs; no tail
+    // overlay is fabricated and the writer starts empty at the tag.
+    testClearSlot(area, lba, 0, std.mem.zeroes(wal.BufferHeader), 0);
+    fixture.ctrl.test_fail_tail_io = .open;
+    {
+        const writer = try fixture.ctrl.walOpenWrite(host, index, tag);
+        defer fixture.ctrl.closeWalWrite(pair, writer);
+        try std.testing.expectEqual(testTailHeader(0, 0, 0, tag), area.headers[0]);
+        try std.testing.expectEqual(@as(u64, 0), writer.current);
+        try std.testing.expectEqual(@as(u32, 0), writer.cursor);
+        try std.testing.expectEqual(tag, writer.head);
+    }
+    fixture.ctrl.test_fail_tail_io = .none;
+    try std.testing.expectEqual(fds_before, try testCountOpenFds());
+}
+
+test "mint interaction: ordinal-0 mint loses to P > 0 and ordinal > 0 fresh slot is stale" {
+    const allocator = std.testing.allocator;
+    var fixture: file.WalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const host: u8 = 0;
+    const lba = fixture.cfg.wal.lba();
+
+    // Ordinal 0: the all-zero battery is foreign and minted, then the file's
+    // P > 0 tail overwrites the freshly minted terminator.
+    {
+        const tag: u128 = 0xA00;
+        const created = try fixture.create(host, 0, tag);
+        _ = std.os.linux.close(created);
+        const path = try testControllerWalPath(&fixture.ctrl, host, 0, tag);
+        defer allocator.free(path);
+        var records: std.ArrayList(u8) = .empty;
+        defer records.deinit(allocator);
+        try testAppendWalRecord(allocator, &records, tag + 1, 30);
+        try testWriteBytesAt(path, records.items, 0);
+
+        const pair = wal.areaIndex(host, 0, fixture.cfg.wal.hosts());
+        const area = wal.Area.init(try fixture.ctrl.walArea(pair), fixture.cfg.wal.buffers(), lba);
+        @memset(std.mem.asBytes(&area.headers[0]), 0);
+        @memset(area.data[0..lba], 0);
+        try std.testing.expect(wal.batteryBaseIsForeign(&area.headers[0], tag));
+
+        const writer = try fixture.ctrl.walOpenWrite(host, 0, tag);
+        defer fixture.ctrl.closeWalWrite(pair, writer);
+        const expected = testTailHeader(
+            @intCast(records.items.len),
+            0,
+            blog.crc32c.hardwareCrc32C(records.items),
+            tag + 1,
+        );
+        try std.testing.expectEqual(expected, area.headers[0]);
+        try std.testing.expectEqual(@as(u32, @intCast(records.items.len)), writer.cursor);
+    }
+
+    // Ordinal > 0: flushedLen > 0 means no mint, and the all-zero slot at
+    // ordinal 1 is stale (not a terminator), so it must not block the overlay.
+    {
+        const tag: u128 = 0xA10;
+        const created = try fixture.create(host, 1, tag);
+        _ = std.os.linux.close(created);
+        const path = try testControllerWalPath(&fixture.ctrl, host, 1, tag);
+        defer allocator.free(path);
+        var fill_len: usize = lba;
+        while (wal.framedLen(fill_len) > lba) fill_len -= 1;
+        var records: std.ArrayList(u8) = .empty;
+        defer records.deinit(allocator);
+        try testAppendWalRecord(allocator, &records, tag + 1, fill_len);
+        try testAppendWalRecord(allocator, &records, tag + 2, 20);
+        try testWriteBytesAt(path, records.items, 0);
+
+        const pair = wal.areaIndex(host, 1, fixture.cfg.wal.hosts());
+        const area = wal.Area.init(try fixture.ctrl.walArea(pair), fixture.cfg.wal.buffers(), lba);
+        @memset(std.mem.asBytes(&area.headers[1]), 0);
+        @memset(std.mem.asBytes(&area.headers[0]), 0);
+        @memset(area.data[1 * @as(usize, lba) ..][0..lba], 0x5E);
+        try std.testing.expectEqual(
+            wal.WalkVerdict.stale,
+            wal.walkVerdict(&area.headers[1], 1, lba),
+        );
+
+        const writer = try fixture.ctrl.walOpenWrite(host, 1, tag);
+        defer fixture.ctrl.closeWalWrite(pair, writer);
+        const p: u32 = @intCast(records.items.len - lba);
+        const expected = testTailHeader(p, 1, blog.crc32c.hardwareCrc32C(records.items), tag + 2);
+        try std.testing.expectEqual(expected, area.headers[1]);
+        try std.testing.expectEqualSlices(u8, records.items[lba..], area.data[1 * @as(usize, lba) ..][0..p]);
+        try std.testing.expectEqual(@as(u64, 1), writer.current);
+        try std.testing.expectEqual(p, writer.cursor);
+        try std.testing.expectEqual(@as(u128, tag + 2), writer.head);
+        // The mint did not touch slot 0 on a nonzero-ordinal file.
+        try std.testing.expectEqual(@as(u64, 0), area.headers[0].buffer_seq);
+        try std.testing.expectEqual(@as(u32, 0), area.headers[0].data_len);
+        try std.testing.expectEqual(@as(u128, 0), area.headers[0].last_state);
+    }
+}
+
+test "shmem recovery without a battery resumes a T == 0 file end and chains writes" {
+    const allocator = std.testing.allocator;
+    var fixture: file.WalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const host: u8 = 0;
+    const index: u16 = 0;
+    const tag: u128 = 0xB00;
+    const lba = fixture.cfg.wal.lba();
+    const lba_usize: usize = lba;
+    const created = try fixture.create(host, index, tag);
+    _ = std.os.linux.close(created);
+    const path = try testControllerWalPath(&fixture.ctrl, host, index, tag);
+    defer allocator.free(path);
+
+    // Two 494-byte ops frame to 512 bytes each: exactly one full 1 KiB buffer,
+    // so the file ends aligned (T == 0) at ordinal 1.
+    var records: std.ArrayList(u8) = .empty;
+    defer records.deinit(allocator);
+    try testAppendWalRecord(allocator, &records, tag + 1, 494);
+    try testAppendWalRecord(allocator, &records, tag + 2, 494);
+    try std.testing.expectEqual(lba_usize, records.items.len);
+    try testWriteBytesAt(path, records.items, 0);
+    const frontier_crc = blog.crc32c.hardwareCrc32C(records.items);
+
+    const pair = wal.areaIndex(host, index, fixture.cfg.wal.hosts());
+    const area = wal.Area.init(try fixture.ctrl.walArea(pair), fixture.cfg.wal.buffers(), lba);
+    @memset(area.data, 0);
+    @memset(std.mem.sliceAsBytes(area.headers), 0);
+
+    const writer = try fixture.ctrl.walOpenWrite(host, index, tag);
+    try std.testing.expectEqual(@as(u64, 1), writer.current);
+    try std.testing.expectEqual(@as(u32, 0), writer.cursor);
+    try std.testing.expectEqual(@as(u128, tag + 2), writer.head);
+    try std.testing.expectEqual(@as(u64, 1), writer.flushed_upto);
+    try std.testing.expectEqual(frontier_crc, writer.flushed_crc);
+    try std.testing.expectEqual(@as(u128, tag + 2), writer.flushed_state);
+    const slot = wal.bufferIdx(1, fixture.cfg.wal.buffers());
+    try std.testing.expectEqual(
+        testTailHeader(0, 1, frontier_crc, tag + 2),
+        area.headers[slot],
+    );
+
+    // Append one record that fills the next buffer, flush it, and verify both
+    // the on-disk bytes and the replay chain.
+    const op_len: usize = lba_usize - 16 - 2; // two-byte uvarint for 1006
+    const op = try allocator.alloc(u8, op_len);
+    defer allocator.free(op);
+    testFillWalOp(op, tag + 3);
+    const framed = try wal.encodeRecord(allocator, tag + 3, op);
+    defer allocator.free(framed);
+    try std.testing.expectEqual(lba_usize, framed.len);
+
+    try writer.write(tag + 3, tag + 2, op);
+    try std.testing.expectEqual(@as(u128, tag + 3), writer.head);
+    try std.testing.expectEqual(@as(u64, 2), writer.current);
+    try std.testing.expectEqual(@as(u32, 0), writer.cursor);
+    flushSyncToFile(writer);
+    fixture.ctrl.closeWalWrite(pair, writer);
+
+    const bytes = try fixture.ctrl.readWholeFile(path);
+    defer allocator.free(bytes);
+    try std.testing.expectEqual(2 * lba_usize, bytes.len);
+    try std.testing.expectEqualSlices(u8, records.items, bytes[0..lba_usize]);
+    try std.testing.expectEqualSlices(u8, framed, bytes[lba_usize..]);
+
+    const reader = try fixture.ctrl.walOpenReadStartup(host, index, tag, path);
+    defer fixture.ctrl.walCloseRead(reader);
+    var collected = try testCollectWalRecords(allocator, reader);
+    defer testFreeCollectedWalRecords(allocator, &collected);
+    try std.testing.expectEqual(@as(usize, 3), collected.items.len);
+    try std.testing.expectEqual(@as(u128, tag + 1), collected.items[0].state_idx);
+    try std.testing.expectEqual(@as(usize, 494), collected.items[0].op.len);
+    try std.testing.expectEqual(@as(u128, tag + 2), collected.items[1].state_idx);
+    try std.testing.expectEqual(@as(usize, 494), collected.items[1].op.len);
+    try std.testing.expectEqual(@as(u128, tag + 3), collected.items[2].state_idx);
+    try std.testing.expectEqual(op_len, collected.items[2].op.len);
+}
+
+test "shmem recovery without a battery restores a T > 0 tail frontier and cursor" {
+    const allocator = std.testing.allocator;
+    var fixture: file.WalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const host: u8 = 0;
+    const index: u16 = 0;
+    const tag: u128 = 0xB10;
+    const lba = fixture.cfg.wal.lba();
+    const lba_usize: usize = lba;
+    const created = try fixture.create(host, index, tag);
+    _ = std.os.linux.close(created);
+    const path = try testControllerWalPath(&fixture.ctrl, host, index, tag);
+    defer allocator.free(path);
+
+    // A full buffer followed by a live tail record in the next buffer.
+    var records: std.ArrayList(u8) = .empty;
+    defer records.deinit(allocator);
+    try testAppendWalRecord(allocator, &records, tag + 1, 494);
+    try testAppendWalRecord(allocator, &records, tag + 2, 494);
+    try testAppendWalRecord(allocator, &records, tag + 3, 20);
+    const p: u32 = @intCast(records.items.len - lba_usize);
+    try std.testing.expectEqual(@as(u32, 37), p);
+    try testWriteBytesAt(path, records.items, 0);
+    const frontier_crc = blog.crc32c.hardwareCrc32C(records.items[0..lba_usize]);
+    const tail_crc = blog.crc32c.hardwareCrc32C(records.items);
+
+    const pair = wal.areaIndex(host, index, fixture.cfg.wal.hosts());
+    const area = wal.Area.init(try fixture.ctrl.walArea(pair), fixture.cfg.wal.buffers(), lba);
+    @memset(area.data, 0);
+    @memset(std.mem.sliceAsBytes(area.headers), 0);
+
+    const writer = try fixture.ctrl.walOpenWrite(host, index, tag);
+    try std.testing.expectEqual(@as(u64, 1), writer.current);
+    try std.testing.expectEqual(p, writer.cursor);
+    try std.testing.expectEqual(@as(u128, tag + 3), writer.head);
+    try std.testing.expectEqual(@as(u64, 1), writer.flushed_upto);
+    try std.testing.expectEqual(frontier_crc, writer.flushed_crc);
+    try std.testing.expectEqual(@as(u128, tag + 2), writer.flushed_state);
+    const slot = wal.bufferIdx(1, fixture.cfg.wal.buffers());
+    try std.testing.expectEqual(testTailHeader(p, 1, tail_crc, tag + 3), area.headers[slot]);
+    try std.testing.expectEqualSlices(
+        u8,
+        records.items[lba_usize..],
+        area.data[slot * lba_usize ..][0..p],
+    );
+
+    // A write appended after recovery continues the tail's fold and state.
+    var next_op: [10]u8 = @splat(0x77);
+    const framed_next = try wal.encodeRecord(allocator, tag + 4, &next_op);
+    defer allocator.free(framed_next);
+    try writer.write(tag + 4, tag + 3, &next_op);
+    try std.testing.expectEqual(@as(u128, tag + 4), writer.head);
+    const cursor = writer.cursor;
+    try std.testing.expectEqual(p + framed_next.len, cursor);
+    try std.testing.expectEqual(
+        blog.crc32c.composedCrc32C(tail_crc, framed_next),
+        area.headers[slot].crc_running,
+    );
+    try std.testing.expectEqualSlices(
+        u8,
+        framed_next,
+        area.data[slot * lba_usize + p ..][0..framed_next.len],
+    );
+
+    // Flush the tail to the file and replay all four records through an
+    // independent startup reader.
+    try fixture.ctrl.writeWalTail(writer);
+    fixture.ctrl.closeWalWrite(pair, writer);
+
+    const bytes = try fixture.ctrl.readWholeFile(path);
+    defer allocator.free(bytes);
+    try std.testing.expectEqual(lba_usize + cursor, bytes.len);
+    try std.testing.expectEqualSlices(u8, records.items[0..lba_usize], bytes[0..lba_usize]);
+    try std.testing.expectEqualSlices(
+        u8,
+        area.data[slot * lba_usize ..][0..cursor],
+        bytes[lba_usize..],
+    );
+
+    const reader = try fixture.ctrl.walOpenReadStartup(host, index, tag, path);
+    defer fixture.ctrl.walCloseRead(reader);
+    var collected = try testCollectWalRecords(allocator, reader);
+    defer testFreeCollectedWalRecords(allocator, &collected);
+    try std.testing.expectEqual(@as(usize, 4), collected.items.len);
+    try std.testing.expectEqual(@as(u128, tag + 1), collected.items[0].state_idx);
+    try std.testing.expectEqual(@as(u128, tag + 2), collected.items[1].state_idx);
+    try std.testing.expectEqual(@as(u128, tag + 3), collected.items[2].state_idx);
+    try std.testing.expectEqual(@as(usize, 20), collected.items[2].op.len);
+    try std.testing.expectEqual(@as(u128, tag + 4), collected.items[3].state_idx);
+    try std.testing.expectEqual(@as(usize, next_op.len), collected.items[3].op.len);
+}
+
+test "shmem recovery verifies the closed block at a block boundary" {
+    const allocator = std.testing.allocator;
+    var fixture: file.WalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const host: u8 = 0;
+    const lba = fixture.cfg.wal.lba();
+    const lba_usize: usize = lba;
+    const buffers = fixture.cfg.wal.buffers();
+    const tag: u128 = 0xB20;
+    const created = try fixture.create(host, 0, tag);
+    _ = std.os.linux.close(created);
+    const path = try testControllerWalPath(&fixture.ctrl, host, 0, tag);
+    defer allocator.free(path);
+
+    const block = try allocator.alloc(u8, wal.BLOCK);
+    defer allocator.free(block);
+    @memset(block, 0);
+    var record: std.ArrayList(u8) = .empty;
+    defer record.deinit(allocator);
+    try testAppendWalRecord(allocator, &record, tag + 1, 30);
+    @memcpy(block[0..record.items.len], record.items);
+    const block_crc = blog.crc32c.hardwareCrc32C(block[0..wal.BLOCK_CONTENT]);
+    std.mem.writeInt(u32, block[wal.BLOCK_CONTENT..][0..wal.CRC_LEN], block_crc, .little);
+    try testWriteBytesAt(path, block, 0);
+
+    const ordinal: u64 = wal.BLOCK / lba_usize;
+    const pair = wal.areaIndex(host, 0, fixture.cfg.wal.hosts());
+    const area = wal.Area.init(try fixture.ctrl.walArea(pair), buffers, lba);
+    @memset(area.data, 0);
+    @memset(std.mem.sliceAsBytes(area.headers), 0);
+
+    const writer = try fixture.ctrl.walOpenWrite(host, 0, tag);
+    try std.testing.expectEqual(ordinal, writer.current);
+    try std.testing.expectEqual(@as(u32, 0), writer.cursor);
+    try std.testing.expectEqual(@as(u128, tag + 1), writer.head);
+    try std.testing.expectEqual(ordinal, writer.flushed_upto);
+    try std.testing.expectEqual(@as(u32, 0), writer.flushed_crc);
+    try std.testing.expectEqual(@as(u128, tag + 1), writer.flushed_state);
+    const slot = wal.bufferIdx(ordinal, buffers);
+    try std.testing.expectEqual(
+        testTailHeader(0, ordinal, 0, tag + 1),
+        area.headers[slot],
+    );
+    fixture.ctrl.closeWalWrite(pair, writer);
+
+    // A closed-block CRC mismatch refuses recovery and leaves the tag
+    // fallback instead of synthesizing the file's chain.
+    block[wal.BLOCK_CONTENT - 1] ^= 0xFF;
+    const bad_tag: u128 = 0xB21;
+    const bad_created = try fixture.create(host, 1, bad_tag);
+    _ = std.os.linux.close(bad_created);
+    const bad_path = try testControllerWalPath(&fixture.ctrl, host, 1, bad_tag);
+    defer allocator.free(bad_path);
+    try testWriteBytesAt(bad_path, block, 0);
+
+    const bad_pair = wal.areaIndex(host, 1, fixture.cfg.wal.hosts());
+    const bad_area = wal.Area.init(try fixture.ctrl.walArea(bad_pair), buffers, lba);
+    @memset(bad_area.data, 0);
+    @memset(std.mem.sliceAsBytes(bad_area.headers), 0);
+
+    const bad_writer = try fixture.ctrl.walOpenWrite(host, 1, bad_tag);
+    defer fixture.ctrl.closeWalWrite(bad_pair, bad_writer);
+    try std.testing.expectEqual(ordinal, bad_writer.current);
+    try std.testing.expectEqual(@as(u32, 0), bad_writer.cursor);
+    try std.testing.expectEqual(bad_tag, bad_writer.head);
+    try std.testing.expectEqual(@as(u32, 0), bad_writer.flushed_crc);
+    try std.testing.expectEqual(bad_tag, bad_writer.flushed_state);
+    try std.testing.expectEqual(
+        testTailHeader(0, ordinal, 0, bad_tag),
+        bad_area.headers[wal.bufferIdx(ordinal, buffers)],
+    );
+}
+
+test "shmem recovery at a nonzero block requires the previous closed block" {
+    const allocator = std.testing.allocator;
+    var fixture: file.WalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const host: u8 = 0;
+    const lba = fixture.cfg.wal.lba();
+    const lba_usize: usize = lba;
+    const buffers = fixture.cfg.wal.buffers();
+    const tag: u128 = 0xB22;
+
+    var record0: std.ArrayList(u8) = .empty;
+    defer record0.deinit(allocator);
+    try testAppendWalRecord(allocator, &record0, tag + 1, 30);
+    var tail_record: std.ArrayList(u8) = .empty;
+    defer tail_record.deinit(allocator);
+    try testAppendWalRecord(allocator, &tail_record, tag + 2, 20);
+    const p: u32 = @intCast(tail_record.items.len);
+    try std.testing.expectEqual(@as(u32, 37), p);
+
+    const bytes = try allocator.alloc(u8, wal.BLOCK + tail_record.items.len);
+    defer allocator.free(bytes);
+    @memset(bytes, 0);
+    @memcpy(bytes[0..record0.items.len], record0.items);
+    const block_crc = blog.crc32c.hardwareCrc32C(bytes[0..wal.BLOCK_CONTENT]);
+    std.mem.writeInt(u32, bytes[wal.BLOCK_CONTENT..][0..wal.CRC_LEN], block_crc, .little);
+    @memcpy(bytes[wal.BLOCK..], tail_record.items);
+
+    const created = try fixture.create(host, 0, tag);
+    _ = std.os.linux.close(created);
+    const path = try testControllerWalPath(&fixture.ctrl, host, 0, tag);
+    defer allocator.free(path);
+    try testWriteBytesAt(path, bytes, 0);
+
+    const ordinal: u64 = wal.BLOCK / lba_usize;
+    const pair = wal.areaIndex(host, 0, fixture.cfg.wal.hosts());
+    const area = wal.Area.init(try fixture.ctrl.walArea(pair), buffers, lba);
+    @memset(area.data, 0);
+    @memset(std.mem.sliceAsBytes(area.headers), 0);
+
+    const writer = try fixture.ctrl.walOpenWrite(host, 0, tag);
+    try std.testing.expectEqual(ordinal, writer.current);
+    try std.testing.expectEqual(p, writer.cursor);
+    try std.testing.expectEqual(@as(u128, tag + 2), writer.head);
+    try std.testing.expectEqual(ordinal, writer.flushed_upto);
+    // The block boundary restarts the fold at zero, while the previous closed
+    // block supplies the entry state and the tail supplies the final state.
+    try std.testing.expectEqual(@as(u32, 0), writer.flushed_crc);
+    try std.testing.expectEqual(@as(u128, tag + 1), writer.flushed_state);
+    const slot = wal.bufferIdx(ordinal, buffers);
+    const tail_crc = blog.crc32c.hardwareCrc32C(tail_record.items);
+    try std.testing.expectEqual(
+        testTailHeader(p, ordinal, tail_crc, tag + 2),
+        area.headers[slot],
+    );
+    try std.testing.expectEqualSlices(
+        u8,
+        tail_record.items,
+        area.data[slot * lba_usize ..][0..p],
+    );
+    fixture.ctrl.closeWalWrite(pair, writer);
+
+    // Corrupting the previous closed block invalidates the parse: neither the
+    // tail overlay nor a frontier recovery is synthesized.
+    bytes[wal.BLOCK_CONTENT - 1] ^= 0xFF;
+    const bad_tag: u128 = 0xB23;
+    const bad_created = try fixture.create(host, 1, bad_tag);
+    _ = std.os.linux.close(bad_created);
+    const bad_path = try testControllerWalPath(&fixture.ctrl, host, 1, bad_tag);
+    defer allocator.free(bad_path);
+    try testWriteBytesAt(bad_path, bytes, 0);
+
+    const bad_pair = wal.areaIndex(host, 1, fixture.cfg.wal.hosts());
+    const bad_area = wal.Area.init(try fixture.ctrl.walArea(bad_pair), buffers, lba);
+    @memset(bad_area.data, 0);
+    @memset(std.mem.sliceAsBytes(bad_area.headers), 0);
+
+    const bad_writer = try fixture.ctrl.walOpenWrite(host, 1, bad_tag);
+    defer fixture.ctrl.closeWalWrite(bad_pair, bad_writer);
+    try std.testing.expectEqual(ordinal, bad_writer.current);
+    try std.testing.expectEqual(@as(u32, 0), bad_writer.cursor);
+    try std.testing.expectEqual(bad_tag, bad_writer.head);
+    try std.testing.expectEqual(@as(u32, 0), bad_writer.flushed_crc);
+    try std.testing.expectEqual(bad_tag, bad_writer.flushed_state);
+    try std.testing.expectEqual(
+        testTailHeader(0, ordinal, 0, bad_tag),
+        bad_area.headers[wal.bufferIdx(ordinal, buffers)],
+    );
+}
+
+test "shmem recovery without a battery respects a valid battery frontier" {
+    const allocator = std.testing.allocator;
+    var fixture: file.WalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const host: u8 = 0;
+    const lba = fixture.cfg.wal.lba();
+    const lba_usize: usize = lba;
+    const buffers = fixture.cfg.wal.buffers();
+
+    var records: std.ArrayList(u8) = .empty;
+    defer records.deinit(allocator);
+    try testAppendWalRecord(allocator, &records, 0xC03, 494);
+    try testAppendWalRecord(allocator, &records, 0xC04, 494);
+    try std.testing.expectEqual(lba_usize, records.items.len);
+
+    // Case 1: the frontier's own valid terminator wins over the file parse.
+    {
+        const tag: u128 = 0xC00;
+        const created = try fixture.create(host, 0, tag);
+        _ = std.os.linux.close(created);
+        const path = try testControllerWalPath(&fixture.ctrl, host, 0, tag);
+        defer allocator.free(path);
+        try testWriteBytesAt(path, records.items, 0);
+
+        const pair = wal.areaIndex(host, 0, fixture.cfg.wal.hosts());
+        const area = wal.Area.init(try fixture.ctrl.walArea(pair), buffers, lba);
+        @memset(area.data, 0);
+        @memset(std.mem.sliceAsBytes(area.headers), 0);
+        const kept = testTailHeader(0, 1, 0x1234, tag + 0x55);
+        testClearSlot(area, lba, 1, kept, 0x3C);
+
+        const writer = try fixture.ctrl.walOpenWrite(host, 0, tag);
+        defer fixture.ctrl.closeWalWrite(pair, writer);
+        try std.testing.expectEqual(kept, area.headers[1]);
+        try std.testing.expectEqual(@as(u64, 1), writer.current);
+        try std.testing.expectEqual(@as(u32, 0), writer.cursor);
+        try std.testing.expectEqual(@as(u128, tag + 0x55), writer.head);
+        try std.testing.expectEqual(@as(u32, 0x1234), writer.flushed_crc);
+        try std.testing.expectEqual(@as(u128, tag + 0x55), writer.flushed_state);
+    }
+
+    // Case 2: a valid preceding ordinal-0 terminator wins over the file parse.
+    {
+        const tag: u128 = 0xC01;
+        const created = try fixture.create(host, 1, tag);
+        _ = std.os.linux.close(created);
+        const path = try testControllerWalPath(&fixture.ctrl, host, 1, tag);
+        defer allocator.free(path);
+        var tagged_records: std.ArrayList(u8) = .empty;
+        defer tagged_records.deinit(allocator);
+        try testAppendWalRecord(allocator, &tagged_records, tag + 3, 494);
+        try testAppendWalRecord(allocator, &tagged_records, tag + 4, 494);
+        try testWriteBytesAt(path, tagged_records.items, 0);
+
+        const pair = wal.areaIndex(host, 1, fixture.cfg.wal.hosts());
+        const area = wal.Area.init(try fixture.ctrl.walArea(pair), buffers, lba);
+        @memset(area.data, 0);
+        @memset(std.mem.sliceAsBytes(area.headers), 0);
+        testClearSlot(area, lba, 0, testTailHeader(0, 0, 0x5555, tag), 0x22);
+
+        const prev_data = area.data[0..lba_usize];
+        const expected_crc = blog.crc32c.composedCrc32C(0x5555, prev_data);
+        const writer = try fixture.ctrl.walOpenWrite(host, 1, tag);
+        defer fixture.ctrl.closeWalWrite(pair, writer);
+        try std.testing.expectEqual(@as(u64, 1), writer.current);
+        try std.testing.expectEqual(@as(u32, 0), writer.cursor);
+        try std.testing.expectEqual(tag, writer.head);
+        try std.testing.expectEqual(expected_crc, writer.flushed_crc);
+        try std.testing.expectEqual(tag, writer.flushed_state);
+        try std.testing.expectEqual(
+            testTailHeader(0, 1, expected_crc, tag),
+            area.headers[1],
+        );
+    }
+}
+
+test "pmem ignores file recovery and keeps the tag fallback" {
+    const allocator = std.testing.allocator;
+    var pmem: file.PmemFixture = undefined;
+    try pmem.init(1);
+    defer pmem.deinit();
+
+    const tag: u128 = 0xB40;
+    const lba = pmem.cfg.wal.lba();
+    const lba_usize: usize = lba;
+    try pmem.ctrl.ensureIndexDir(0);
+    const path = try testControllerWalPath(&pmem.ctrl, 0, 0, tag);
+    defer allocator.free(path);
+
+    // A full-only aligned file with two buffers of committed records (T == 0,
+    // nonzero ordinal). The battery has never seen this file.
+    var records: std.ArrayList(u8) = .empty;
+    defer records.deinit(allocator);
+    try testAppendWalRecord(allocator, &records, tag + 1, 494);
+    try testAppendWalRecord(allocator, &records, tag + 2, 494);
+    try testAppendWalRecord(allocator, &records, tag + 3, 494);
+    try testAppendWalRecord(allocator, &records, tag + 4, 494);
+    try std.testing.expectEqual(2 * lba_usize, records.items.len);
+    try testWriteBytesAt(path, records.items, 0);
+
+    const pair_area = file.pmemPair(&pmem, 0, 0);
+    const writer = try pmem.ctrl.walOpenWrite(0, 0, tag);
+    defer pmem.ctrl.closeWalWrite(0, writer);
+
+    try std.testing.expectEqual(@as(u64, 2), writer.current);
+    try std.testing.expectEqual(@as(u32, 0), writer.cursor);
+    try std.testing.expectEqual(tag, writer.head);
+    try std.testing.expectEqual(@as(u64, 2), writer.flushed_upto);
+    try std.testing.expectEqual(@as(u32, 0), writer.flushed_crc);
+    try std.testing.expectEqual(tag, writer.flushed_state);
+    const slot = wal.bufferIdx(2, pmem.cfg.wal.buffers());
+    try std.testing.expectEqual(testTailHeader(0, 2, 0, tag), pair_area.headers[slot]);
+
+    const on_disk = try pmem.ctrl.readWholeFile(path);
+    defer allocator.free(on_disk);
+    try std.testing.expectEqualSlices(u8, records.items, on_disk);
+
+    var op: [8]u8 = @splat(0x3A);
+    try std.testing.expectError(error.WalGap, writer.write(tag + 9, tag + 4, &op));
+    try writer.write(tag + 1, tag, &op);
+    try std.testing.expectEqual(@as(u128, tag + 1), writer.head);
+}
+
+test "shmem abnormal exit preserves a fresher battery tail over an older file tail" {
+    const allocator = std.testing.allocator;
+    var fixture: file.WalFixture = undefined;
+    try fixture.init();
+    var live = true;
+    defer if (live) fixture.deinit();
+
+    const host: u8 = 0;
+    const index: u16 = 0;
+    const tag: u128 = 0xC00;
+    const lba = fixture.cfg.wal.lba();
+    const pair = wal.areaIndex(host, index, fixture.cfg.wal.hosts());
+    const created = try fixture.create(host, index, tag);
+    _ = std.os.linux.close(created);
+    const path = try testControllerWalPath(&fixture.ctrl, host, index, tag);
+    defer allocator.free(path);
+
+    // First run: record A is written as a shutdown tail, so both the battery
+    // and the file hold the same tail.
+    var op_a: [40]u8 = undefined;
+    for (&op_a, 0..) |*byte, i| byte.* = @truncate(i *% 7 +% 3);
+    var tail_a: []u8 = undefined;
+    {
+        const writer = try fixture.ctrl.walOpenWrite(host, index, tag);
+        try writer.write(tag + 1, tag, &op_a);
+        tail_a = try allocator.dupe(u8, writer.bufferData(0)[0..@as(usize, writer.cursor)]);
+        try fixture.ctrl.writeWalTail(writer);
+        fixture.ctrl.closeWalWrite(pair, writer);
+    }
+    defer allocator.free(tail_a);
+
+    const file_a = try fixture.ctrl.readWholeFile(path);
+    defer allocator.free(file_a);
+    try std.testing.expectEqualSlices(u8, tail_a, file_a);
+
+    // Second run starts with the battery intact (process restart without OS
+    // reboot). Record B extends the same live tail but is never flushed to the
+    // file, which is the state an abnormal process exit leaves behind.
+    live = false;
+    try testRestartShmemFixture(&fixture, true);
+    live = true;
+
+    var op_b: [30]u8 = undefined;
+    for (&op_b, 0..) |*byte, i| byte.* = @truncate(i *% 11 +% 5);
+    var tail_ab: []u8 = undefined;
+    {
+        const writer = try fixture.ctrl.walOpenWrite(host, index, tag);
+        try writer.write(tag + 2, tag + 1, &op_b);
+        tail_ab = try allocator.dupe(u8, writer.bufferData(0)[0..@as(usize, writer.cursor)]);
+        fixture.ctrl.closeWalWrite(pair, writer);
+    }
+    defer allocator.free(tail_ab);
+
+    const stale_file = try fixture.ctrl.readWholeFile(path);
+    defer allocator.free(stale_file);
+    try std.testing.expectEqualSlices(u8, tail_a, stale_file);
+    try std.testing.expect(tail_ab.len > tail_a.len);
+
+    // Third run: the file's older tail is shorter than the battery's fresher
+    // tail, so battery priority keeps the battery's two-record tail.
+    live = false;
+    try testRestartShmemFixture(&fixture, true);
+    live = true;
+
+    const area = wal.Area.init(try fixture.ctrl.walArea(pair), fixture.cfg.wal.buffers(), lba);
+    const slot = wal.bufferIdx(0, fixture.cfg.wal.buffers());
+    const expected_header = testTailHeader(
+        @intCast(tail_ab.len),
+        0,
+        blog.crc32c.hardwareCrc32C(tail_ab),
+        tag + 2,
+    );
+    const writer = try fixture.ctrl.walOpenWrite(host, index, tag);
+    try std.testing.expectEqual(@as(u64, 0), writer.current);
+    try std.testing.expectEqual(@as(u32, @intCast(tail_ab.len)), writer.cursor);
+    try std.testing.expectEqual(@as(u128, tag + 2), writer.head);
+    try std.testing.expectEqual(expected_header, area.headers[slot]);
+    try std.testing.expectEqualSlices(u8, tail_ab, area.data[slot * @as(usize, lba) ..][0..tail_ab.len]);
+    const unchanged_file = try fixture.ctrl.readWholeFile(path);
+    defer allocator.free(unchanged_file);
+    try std.testing.expectEqualSlices(u8, tail_a, unchanged_file);
+    fixture.ctrl.closeWalWrite(pair, writer);
+
+    // The fresher battery tail replays both records.
+    const reader = try fixture.ctrl.walOpenRead(host, index, tag);
+    defer fixture.ctrl.walCloseRead(reader);
+    var collected = try testCollectWalRecords(allocator, reader);
+    defer testFreeCollectedWalRecords(allocator, &collected);
+    try std.testing.expectEqual(@as(usize, 2), collected.items.len);
+    try std.testing.expectEqual(@as(u128, tag + 1), collected.items[0].state_idx);
+    try std.testing.expectEqualSlices(u8, &op_a, collected.items[0].op);
+    try std.testing.expectEqual(@as(u128, tag + 2), collected.items[1].state_idx);
+    try std.testing.expectEqualSlices(u8, &op_b, collected.items[1].op);
+}
+
+test "switching a WAL file from shmem to pmem ignores its tail" {
+    const allocator = std.testing.allocator;
+    var pmem: file.PmemFixture = undefined;
+    try pmem.init(1);
+    defer pmem.deinit();
+
+    const tag: u128 = 0xD00;
+    const lba = pmem.cfg.wal.lba();
+
+    // A shmem run over the same WAL directory leaves a sub-LBA tail in the
+    // pair file, then its tmpfs battery is discarded.
+    const shm = file.testShmFor(pmem.dir) orelse return error.SkipZigTest;
+    var shmem_cfg: config.Config = .{
+        .indexes = 1,
+        .elephants = 1,
+        .queue_depth = 64,
+        .cross_task_slots = 8,
+        .sqpoll_threads = 1,
+        .ring_slots_capacity = 4096,
+        .wal = .{ .shmem = .{ .shm = shm, .dir = pmem.dir, .buffers = 4, .lba = config.kib(1) } },
+        .logging = .{
+            .method = .{ .json = {} },
+            .pool_capacity = 64,
+            .pool_frame_size = config.bytes(1024),
+        },
+    };
+    var sctrl: file.Controller = undefined;
+    try sctrl.init(allocator, &shmem_cfg);
+    var s_live = true;
+    defer if (s_live) sctrl.deinit();
+
+    const path = try testControllerWalPath(&sctrl, 0, 0, tag);
+    defer allocator.free(path);
+    const raw = std.os.linux.open(path, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .DIRECT = true }, 0o644);
+    const errno = std.os.linux.errno(raw);
+    if (errno != .SUCCESS) return std.posix.unexpectedErrno(errno);
+    _ = std.os.linux.close(@intCast(raw));
+
+    var op: [70]u8 = undefined;
+    for (&op, 0..) |*byte, i| byte.* = @truncate(i *% 3 +% 19);
+    var tail: []u8 = undefined;
+    {
+        const writer = try sctrl.walOpenWrite(0, 0, tag);
+        try writer.write(tag + 1, tag, &op);
+        tail = try allocator.dupe(u8, writer.bufferData(0)[0..@as(usize, writer.cursor)]);
+        try sctrl.writeWalTail(writer);
+        sctrl.closeWalWrite(0, writer);
+    }
+    defer allocator.free(tail);
+    const leaving = try sctrl.readWholeFile(path);
+    defer allocator.free(leaving);
+    try std.testing.expectEqualSlices(u8, tail, leaving);
+    try std.testing.expect(tail.len > 0 and tail.len < lba);
+
+    s_live = false;
+    sctrl.deinit();
+
+    // Switching to pmem: startup ignores the shmem remainder instead of
+    // overlaying it or treating it as data, and leaves the file untouched.
+    const pmem_area = file.pmemPair(&pmem, 0, 0);
+    const writer = try pmem.ctrl.walOpenWrite(0, 0, tag);
+    defer pmem.ctrl.closeWalWrite(0, writer);
+    try std.testing.expectEqual(wal.Mode.pmem, pmem.ctrl.wal_mode);
+    try std.testing.expectEqual(@as(u64, 0), writer.current);
+    try std.testing.expectEqual(@as(u32, 0), writer.cursor);
+    try std.testing.expectEqual(tag, writer.head);
+    try std.testing.expectEqual(testTailHeader(0, 0, 0, tag), pmem_area.headers[0]);
+    const after_startup = try pmem.ctrl.readWholeFile(path);
+    defer allocator.free(after_startup);
+    try std.testing.expectEqualSlices(u8, tail, after_startup);
+
+    // The pmem writer's own partial tail stays in the battery and never
+    // becomes a partial file tail on the open or on any runtime write.
+    var op_p: [55]u8 = @splat(0x2D);
+    try writer.write(tag + 1, tag, &op_p);
+    try std.testing.expect(writer.cursor > 0 and writer.cursor < lba);
+    const after_write = try pmem.ctrl.readWholeFile(path);
+    defer allocator.free(after_write);
+    try std.testing.expectEqualSlices(u8, tail, after_write);
+}
+
+test "normal runtime writes flush only full aligned buffers and reads still work" {
+    const allocator = std.testing.allocator;
+    var fixture: file.WalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const host: u8 = 0;
+    const index: u16 = 0;
+    const tag: u128 = 0xE00;
+    const lba = fixture.cfg.wal.lba();
+    const lba_usize: usize = lba;
+    const pair = wal.areaIndex(host, index, fixture.cfg.wal.hosts());
+    const created = try fixture.create(host, index, tag);
+    _ = std.os.linux.close(created);
+    const path = try testControllerWalPath(&fixture.ctrl, host, index, tag);
+    defer allocator.free(path);
+
+    const writer = try fixture.ctrl.walOpenWrite(host, index, tag);
+    defer fixture.ctrl.closeWalWrite(pair, writer);
+
+    var op1: [100]u8 = undefined;
+    for (&op1, 0..) |*byte, i| byte.* = @truncate(i *% 5 +% 1);
+    try writer.write(tag + 1, tag, &op1);
+    const cursor1: usize = writer.cursor;
+    try std.testing.expect(cursor1 > 0 and cursor1 < lba_usize);
+    try std.testing.expect(writer.nextFlush() == null);
+    try std.testing.expectEqual(@as(u64, 0), try res_handle.fileSize(res_handle.borrow(&writer.fd)));
+
+    // One more record fills the buffer exactly.
+    const remaining = lba_usize - cursor1;
+    var op2_len = remaining;
+    while (wal.framedLen(op2_len) > remaining) op2_len -= 1;
+    try std.testing.expectEqual(remaining, wal.framedLen(op2_len));
+    const op2 = try allocator.alloc(u8, op2_len);
+    defer allocator.free(op2);
+    for (op2, 0..) |*byte, i| byte.* = @truncate(i *% 9 +% 2);
+    try writer.write(tag + 2, tag + 1, op2);
+    try std.testing.expectEqual(@as(u64, 1), writer.current);
+    try std.testing.expectEqual(@as(u32, 0), writer.cursor);
+
+    const write_flags = try res_handle.openFlags(res_handle.borrow(&writer.fd));
+    try std.testing.expect(write_flags & res_handle.O_DIRECT != 0);
+
+    const full_expected = try allocator.dupe(u8, writer.bufferData(0));
+    defer allocator.free(full_expected);
+
+    const flush_op = writer.nextFlush() orelse return error.MissingFlush;
+    try std.testing.expectEqual(@as(u64, 0), flush_op.ordinal);
+    try std.testing.expectEqual(@as(u64, 0), flush_op.offset);
+    try std.testing.expectEqual(lba_usize, flush_op.data.len);
+    try std.testing.expectEqual(@as(u64, 0), flush_op.offset % @as(u64, lba));
+    try std.testing.expectEqual(@as(usize, 0), flush_op.data.len % lba_usize);
+
+    var done: usize = 0;
+    while (done < flush_op.data.len) {
+        const at: posix.off_t = @intCast(flush_op.offset + done);
+        const res = std.os.linux.pwrite(
+            res_handle.borrow(&writer.fd),
+            flush_op.data[done..].ptr,
+            flush_op.data.len - done,
+            at,
+        );
+        const write_errno = std.os.linux.errno(res);
+        if (write_errno != .SUCCESS) return std.posix.unexpectedErrno(write_errno);
+        if (res == 0) return error.ShortWrite;
+        done += res;
+    }
+    writer.onFlushDone(.{ .ok = flush_op.data.len });
+    try std.testing.expectEqual(@as(u64, 1), writer.flushed_upto);
+    const flushed = try fixture.ctrl.readWholeFile(path);
+    defer allocator.free(flushed);
+    try std.testing.expectEqual(lba_usize, flushed.len);
+    try std.testing.expectEqualSlices(u8, full_expected, flushed);
+
+    // A second full buffer flushes at the next LBA-aligned ordinal offset.
+    var full2_len = lba_usize;
+    while (wal.framedLen(full2_len) > lba_usize) full2_len -= 1;
+    try std.testing.expectEqual(lba_usize, wal.framedLen(full2_len));
+    const op3 = try allocator.alloc(u8, full2_len);
+    defer allocator.free(op3);
+    for (op3, 0..) |*byte, i| byte.* = @truncate(i *% 7 +% 5);
+    try writer.write(tag + 3, tag + 2, op3);
+    try std.testing.expectEqual(@as(u64, 2), writer.current);
+    try std.testing.expectEqual(@as(u32, 0), writer.cursor);
+    const full2_expected = try allocator.dupe(u8, writer.bufferData(1));
+    defer allocator.free(full2_expected);
+
+    const flush_op2 = writer.nextFlush() orelse return error.MissingFlush;
+    try std.testing.expectEqual(@as(u64, 1), flush_op2.ordinal);
+    try std.testing.expectEqual(@as(u64, lba), flush_op2.offset);
+    try std.testing.expectEqual(lba_usize, flush_op2.data.len);
+    try std.testing.expectEqual(@as(u64, 0), flush_op2.offset % @as(u64, lba));
+    try std.testing.expectEqual(@as(usize, 0), flush_op2.data.len % lba_usize);
+    done = 0;
+    while (done < flush_op2.data.len) {
+        const at: posix.off_t = @intCast(flush_op2.offset + done);
+        const res = std.os.linux.pwrite(
+            res_handle.borrow(&writer.fd),
+            flush_op2.data[done..].ptr,
+            flush_op2.data.len - done,
+            at,
+        );
+        const write_errno = std.os.linux.errno(res);
+        if (write_errno != .SUCCESS) return std.posix.unexpectedErrno(write_errno);
+        if (res == 0) return error.ShortWrite;
+        done += res;
+    }
+    writer.onFlushDone(.{ .ok = flush_op2.data.len });
+    try std.testing.expectEqual(@as(u64, 2), writer.flushed_upto);
+    const flushed2 = try fixture.ctrl.readWholeFile(path);
+    defer allocator.free(flushed2);
+    try std.testing.expectEqual(2 * lba_usize, flushed2.len);
+    try std.testing.expectEqualSlices(u8, full_expected, flushed2[0..lba_usize]);
+    try std.testing.expectEqualSlices(u8, full2_expected, flushed2[lba_usize..]);
+
+    // A partial tail stays in the battery: no partial flush is offered and
+    // the file keeps its aligned full-buffer length before shutdown.
+    var op4: [43]u8 = undefined;
+    for (&op4, 0..) |*byte, i| byte.* = @truncate(i *% 17 +% 7);
+    try writer.write(tag + 4, tag + 3, &op4);
+    try std.testing.expectEqual(@as(u64, 2), writer.current);
+    try std.testing.expect(writer.cursor > 0 and writer.cursor < lba);
+    try std.testing.expect(writer.nextFlush() == null);
+    const before_shutdown = try fixture.ctrl.readWholeFile(path);
+    defer allocator.free(before_shutdown);
+    try std.testing.expectEqual(2 * lba_usize, before_shutdown.len);
+    try std.testing.expectEqualSlices(u8, full_expected, before_shutdown[0..lba_usize]);
+    try std.testing.expectEqualSlices(u8, full2_expected, before_shutdown[lba_usize..]);
+
+    // Runtime reads are unchanged: the merged stream replay still delivers
+    // the flushed full buffers plus the battery tail.
+    const reader = try fixture.ctrl.walOpenRead(host, index, tag);
+    defer fixture.ctrl.walCloseRead(reader);
+    var collected = try testCollectWalRecords(allocator, reader);
+    defer testFreeCollectedWalRecords(allocator, &collected);
+    try std.testing.expectEqual(@as(usize, 4), collected.items.len);
+    try std.testing.expectEqual(@as(u128, tag + 1), collected.items[0].state_idx);
+    try std.testing.expectEqualSlices(u8, &op1, collected.items[0].op);
+    try std.testing.expectEqual(@as(u128, tag + 2), collected.items[1].state_idx);
+    try std.testing.expectEqualSlices(u8, op2, collected.items[1].op);
+    try std.testing.expectEqual(@as(u128, tag + 3), collected.items[2].state_idx);
+    try std.testing.expectEqualSlices(u8, op3, collected.items[2].op);
+    try std.testing.expectEqual(@as(u128, tag + 4), collected.items[3].state_idx);
+    try std.testing.expectEqualSlices(u8, &op4, collected.items[3].op);
+
+    const after_read = try fixture.ctrl.readWholeFile(path);
+    defer allocator.free(after_read);
+    try std.testing.expectEqual(2 * lba_usize, after_read.len);
+    try std.testing.expectEqualSlices(u8, full_expected, after_read[0..lba_usize]);
+    try std.testing.expectEqualSlices(u8, full2_expected, after_read[lba_usize..]);
 }
 
 test "logic files reach resource management only through the controller" {

@@ -788,6 +788,7 @@ pub const State = struct {
                 job.index_idx,
                 job.k,
                 job.tag,
+                job.wal_path,
                 raw_fd,
             ) catch |err| {
                 // `walAdoptWrite` owns the descriptor from the call and closes
@@ -946,7 +947,7 @@ pub const State = struct {
         // Step 3: the adopt. Temp ring `k` is minted, the writer opens over the
         // transferred fd, publishes the ordinal-0 terminator carrying `Y` and
         // chains from it. Rung 4 is memory-only.
-        const new_writer = host.ctrl.walAdoptWrite(host_idx, index_idx, job.k, job.clone.state, res_handle.borrow(&job.fd)) catch |err| {
+        const new_writer = host.ctrl.walAdoptWrite(host_idx, index_idx, job.k, job.clone.state, job.wal_path, res_handle.borrow(&job.fd)) catch |err| {
             // The adopt owns the descriptor from the moment it is called and
             // closes it on every failure path, so the job must not hand a stale
             // number to the cleanup elephant.
@@ -2121,10 +2122,13 @@ fn readConsensusTailFromTag(
     host_idx: u8,
     index_idx: u16,
     tag: u128,
+    wal_path: []const u8,
     applied: u128,
     allocator: std.mem.Allocator,
 ) !?consensus_driver.RecoveryTail {
-    const reader = try ctrl.walOpenRead(host_idx, index_idx, tag);
+    // Startup opens the active leaf through its exact path so the shmem tail
+    // overlay runs before the read (designs/wal-treatment.md §3).
+    const reader = try ctrl.walOpenReadStartup(host_idx, index_idx, tag, wal_path);
     defer ctrl.walCloseRead(reader);
 
     // Read the whole current WAL: tagged consensus recovery does not seek by
@@ -2169,20 +2173,20 @@ fn openOrCreateConsensusPairWriter(
     host_idx: u8,
     index_idx: u16,
     tag: u128,
-) !void {
+) ![:0]u8 {
+    const dir = try ctrl.indexDirPath(index_idx);
+    defer ctrl.allocator.free(dir);
+    const path = try wal.walPath(ctrl.allocator, dir, host_idx, index_idx, tag);
+    errdefer ctrl.allocator.free(path);
+
     if (ctrl.walOpenWrite(host_idx, index_idx, tag)) |_| {
-        return;
+        return path;
     } else |err| switch (err) {
         error.FileNotFound => {},
         else => return err,
     }
 
     try ctrl.ensureIndexDir(index_idx);
-    const dir = try ctrl.indexDirPath(index_idx);
-    defer ctrl.allocator.free(dir);
-    const path = try wal.walPath(ctrl.allocator, dir, host_idx, index_idx, tag);
-    defer ctrl.allocator.free(path);
-
     var held = try ctrl.openSnapshotWal(path);
     _ = ctrl.closeHeld(&held);
 
@@ -2190,6 +2194,7 @@ fn openOrCreateConsensusPairWriter(
     wal.mintArea(area, ctrl.cfg.wal.buffers(), ctrl.cfg.wal.lba(), tag, wal.modeOf(ctrl.cfg.wal));
 
     _ = try ctrl.walOpenWrite(host_idx, index_idx, tag);
+    return path;
 }
 
 /// The same recovery sequence plus the pair's consensus recovery tail when
@@ -2201,6 +2206,10 @@ fn openOrCreateConsensusPairWriter(
 ///
 /// The returned tail's record bodies are owned by `allocator` until the caller
 /// finishes recovery; snapshot bytes and the registry format are unchanged.
+/// In `shmem`, the winning leaf's writer and startup reader restore that file's
+/// sub-LBA tail into the battery before `walk`/`beginRead`, and the writer takes
+/// the verified file parse as its frontier fallback when the battery is empty
+/// (designs/wal-treatment.md §§3, 5).
 pub fn recoverPairIntoWithOutcomeAndTails(
     ctrl: *resources.Controller,
     ring: *resources.RingStuff,
@@ -2256,13 +2265,15 @@ pub fn recoverPairIntoWithOutcomeAndTails(
         // whole-shard restart before the first snapshot rotation.
         if (logs.len != 0) {
             const fresh_tag: u128 = 0;
-            try openOrCreateConsensusPairWriter(ctrl, host_idx, index_idx, fresh_tag);
+            const fresh_wal_path = try openOrCreateConsensusPairWriter(ctrl, host_idx, index_idx, fresh_tag);
+            defer ctrl.allocator.free(fresh_wal_path);
             if (try readConsensusTailFromTag(
                 ctrl,
                 ring,
                 host_idx,
                 index_idx,
                 fresh_tag,
+                fresh_wal_path,
                 0,
                 allocator,
             )) |tail| {
@@ -2333,6 +2344,7 @@ pub fn recoverPairIntoWithOutcomeAndTails(
         host_idx,
         index_idx,
         tag,
+        winning.wal_path,
         applied,
         allocator,
     )) |consensus_tail| {
@@ -2343,7 +2355,7 @@ pub fn recoverPairIntoWithOutcomeAndTails(
     // Untagged legacy WAL: preserve the existing startup replay path.
     st.state = writer.head;
 
-    const reader = try ctrl.walOpenRead(host_idx, index_idx, tag);
+    const reader = try ctrl.walOpenReadStartup(host_idx, index_idx, tag, winning.wal_path);
     defer ctrl.walCloseRead(reader);
     var replay = StartupReplay{ .ctrl = ctrl, .st = st };
     const process = try reader.beginRead(ctrl.allocator, .{ .seek_then_read = winning.state });
@@ -2509,7 +2521,9 @@ pub const StartupPlain = struct {
 };
 
 /// A small op: a handful of records fit one buffer's live tail, so a PMEM
-/// restart recovers them from the battery chain without a file flush.
+/// restart (or a `shmem` restart with an intact battery) recovers them from the
+/// battery chain without a file flush; a `shmem` restart with a lost battery
+/// restores the file tail per designs/wal-treatment.md §3.
 const post_op_len: usize = 6;
 
 pub fn postOp(byte: u8) [post_op_len]u8 {

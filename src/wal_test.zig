@@ -2565,6 +2565,798 @@ test "truncations and byte flips never panic, and stop" {
     }
 }
 
+// ============================================================================
+// Tail parsing and overlay (designs/wal-treatment.md §§2–3)
+// ============================================================================
+
+const tail_lba: u32 = 512;
+
+fn allocZeroed(allocator: std.mem.Allocator, len: usize) ![]u8 {
+    const bytes = try allocator.alloc(u8, len);
+    @memset(bytes, 0);
+    return bytes;
+}
+
+/// Writes a record header at `at` and returns its header length (state plus
+/// length varint), without touching the op bytes.
+fn putTestFrameHeader(buf: []u8, at: usize, state_idx: u128, op_len: usize) usize {
+    std.mem.writeInt(u128, buf[at..][0..16], state_idx, .little);
+    const len_len = binary.putUvarint(buf[at + 16 ..], op_len) catch unreachable;
+    return 16 + len_len;
+}
+
+/// Appends one zero-filled record frame and returns its framed length.
+fn appendTestFrame(buf: []u8, pos: *usize, state_idx: u128, op_len: usize) usize {
+    const at = pos.*;
+    const header = putTestFrameHeader(buf, at, state_idx, op_len);
+    @memset(buf[at + header ..][0..op_len], 0);
+    const framed = header + op_len;
+    pos.* = at + framed;
+    return framed;
+}
+
+/// Zero-pads the block at `block_index` and writes its CRC.
+fn closeTestBlock(buf: []u8, block_index: usize, pos: *usize) void {
+    const start = block_index * file.BLOCK;
+    const content_end = start + file.BLOCK_CONTENT;
+    std.debug.assert(pos.* <= content_end);
+    @memset(buf[pos.*..content_end], 0);
+    const crc = blog.crc32c.hardwareCrc32C(buf[start..content_end]);
+    std.mem.writeInt(u32, buf[content_end..][0..file.CRC_LEN], crc, .little);
+    pos.* = start + file.BLOCK;
+}
+
+fn testHeader(data_len: u32, flags: u32, seq: u64, crc: u32, state: u128) file.BufferHeader {
+    return .{
+        .data_len = data_len,
+        .flags = flags,
+        .buffer_seq = seq,
+        .crc_running = crc,
+        .snapshot_in_progress = 0,
+        .new_wal_buffer_idx = 0,
+        .last_state = state,
+        .target_state = 0,
+        ._pad_tail = @splat(0),
+    };
+}
+
+fn testTailParse(
+    ordinal: u64,
+    valid_prefix: u32,
+    crc_running: u32,
+    last_state: u128,
+    base_chain: file.Chain,
+) file.TailParse {
+    const base = ordinal * @as(u64, tail_lba);
+    return .{
+        .size = base + 200,
+        .remainder = 200,
+        .base = base,
+        .ordinal = ordinal,
+        .valid_prefix = valid_prefix,
+        .crc_running = crc_running,
+        .last_state = last_state,
+        .entry = .{ .crc_running = 0, .last_state = 0x1234 },
+        .base_chain = base_chain,
+    };
+}
+
+test "tail parse finds P > 0 in the first block across an LBA boundary" {
+    const tag: u128 = 0x05;
+    const buf = try allocZeroed(testing.allocator, file.BLOCK);
+    defer testing.allocator.free(buf);
+
+    var pos: usize = 0;
+    // 117 bytes, then a 418-byte record ends at 535: base is 512, so the
+    // second record spans the tail base and 23 bytes are valid tail.
+    try testing.expectEqual(@as(usize, 117), appendTestFrame(buf, &pos, 0x10, 100));
+    try testing.expectEqual(@as(usize, 418), appendTestFrame(buf, &pos, 0x11, 400));
+    const size: usize = pos;
+    try testing.expectEqual(@as(usize, 535), size);
+
+    const parsed = try file.parseTail(buf[0..size], 0, tail_lba, tag);
+    try testing.expectEqual(@as(u64, size), parsed.size);
+    try testing.expectEqual(@as(u32, 23), parsed.remainder);
+    try testing.expectEqual(@as(u64, 512), parsed.base);
+    try testing.expectEqual(@as(u64, 1), parsed.ordinal);
+    try testing.expectEqual(@as(u32, 23), parsed.valid_prefix);
+    try testing.expectEqual(@as(u128, 0x11), parsed.last_state);
+    try testing.expectEqual(@as(u32, 0), parsed.entry.crc_running);
+    try testing.expectEqual(tag, parsed.entry.last_state);
+    try testing.expectEqual(blog.crc32c.hardwareCrc32C(buf[0..size]), parsed.crc_running);
+    // The second record spans base: the tail buffer's entry state is the first
+    // record's state while the CRC folds every aligned byte through base.
+    try testing.expectEqual(@as(u128, 0x10), parsed.base_chain.last_state);
+    try testing.expectEqual(blog.crc32c.hardwareCrc32C(buf[0..512]), parsed.base_chain.crc_running);
+}
+
+test "tail parse reports P == 0 and keeps the chain at base" {
+    const tag: u128 = 0x06;
+    const buf = try allocZeroed(testing.allocator, tail_lba + 10);
+    defer testing.allocator.free(buf);
+
+    var pos: usize = 0;
+    // 16 + 2 + 494 = 512: the last intact record ends exactly at base.
+    try testing.expectEqual(@as(usize, 512), appendTestFrame(buf, &pos, 0x20, 494));
+    // Ten trailing bytes cannot frame a record header: torn suffix, P == 0.
+    @memset(buf[512..], 0xAB);
+    const size: usize = 522;
+
+    const parsed = try file.parseTail(buf[0..size], 0, tail_lba, tag);
+    try testing.expectEqual(@as(u64, size), parsed.size);
+    try testing.expectEqual(@as(u32, 10), parsed.remainder);
+    try testing.expectEqual(@as(u64, 512), parsed.base);
+    try testing.expectEqual(@as(u32, 0), parsed.valid_prefix);
+    try testing.expectEqual(@as(u128, 0x20), parsed.last_state);
+    try testing.expectEqual(blog.crc32c.hardwareCrc32C(buf[0..512]), parsed.crc_running);
+    try testing.expectEqual(parsed.crc_running, parsed.base_chain.crc_running);
+    try testing.expectEqual(@as(u128, 0x20), parsed.base_chain.last_state);
+}
+
+test "a torn frame before base keeps the CRC chain at base for P == 0" {
+    const buf = try allocZeroed(testing.allocator, 532);
+    defer testing.allocator.free(buf);
+
+    var pos: usize = 0;
+    try testing.expectEqual(@as(usize, 117), appendTestFrame(buf, &pos, 0x21, 100));
+    // A frame whose op claims 1000 bytes but the file ends at 532: torn. Its
+    // header begins before base (512), so the chain at base must still fold
+    // those aligned bytes while the state stays at the last intact record.
+    const header = putTestFrameHeader(buf, 117, 0x22, 1000);
+    try testing.expectEqual(@as(usize, 18), header);
+    @memset(buf[117 + header .. 532], 0x5A);
+
+    const parsed = try file.parseTail(buf[0..532], 0, tail_lba, 0x07);
+    try testing.expectEqual(@as(u32, 20), parsed.remainder);
+    try testing.expectEqual(@as(u32, 0), parsed.valid_prefix);
+    try testing.expectEqual(@as(u128, 0x21), parsed.last_state);
+    try testing.expectEqual(blog.crc32c.hardwareCrc32C(buf[0..512]), parsed.crc_running);
+    try testing.expectEqual(parsed.crc_running, parsed.base_chain.crc_running);
+    try testing.expectEqual(@as(u128, 0x21), parsed.base_chain.last_state);
+}
+
+test "a torn suffix after a valid tail record is discarded silently" {
+    const buf = try allocZeroed(testing.allocator, 560);
+    defer testing.allocator.free(buf);
+
+    var pos: usize = 0;
+    try testing.expectEqual(@as(usize, 117), appendTestFrame(buf, &pos, 0x40, 100));
+    try testing.expectEqual(@as(usize, 418), appendTestFrame(buf, &pos, 0x41, 400));
+    try testing.expectEqual(@as(usize, 535), pos);
+    const header = putTestFrameHeader(buf, 535, 0x42, 100);
+    try testing.expectEqual(@as(usize, 17), header);
+    @memset(buf[535 + header ..], 0xCC);
+
+    const parsed = try file.parseTail(buf[0..560], 0, tail_lba, 0x08);
+    try testing.expectEqual(@as(u32, 48), parsed.remainder);
+    try testing.expectEqual(@as(u64, 512), parsed.base);
+    try testing.expectEqual(@as(u32, 23), parsed.valid_prefix);
+    try testing.expectEqual(@as(u128, 0x41), parsed.last_state);
+    try testing.expectEqual(blog.crc32c.hardwareCrc32C(buf[0..535]), parsed.crc_running);
+    try testing.expectEqual(@as(u128, 0x40), parsed.base_chain.last_state);
+    try testing.expectEqual(blog.crc32c.hardwareCrc32C(buf[0..512]), parsed.base_chain.crc_running);
+}
+
+test "malformed frames, zero states, and decreasing states are refused" {
+    // An overflowing u64 varint is malformed, not a torn suffix.
+    {
+        const buf = try allocZeroed(testing.allocator, 53);
+        defer testing.allocator.free(buf);
+
+        var pos: usize = 0;
+        try testing.expectEqual(@as(usize, 27), appendTestFrame(buf, &pos, 0x50, 10));
+        std.mem.writeInt(u128, buf[27..][0..16], 0x51, .little);
+        @memset(buf[27 + 16 ..][0..9], 0x80);
+        buf[27 + 16 + 9] = 0x02;
+
+        try testing.expectError(error.MalformedFrame, file.parseTail(buf[0..53], 0, tail_lba, 0));
+    }
+
+    // The reserved zero state is refused rather than read as padding in an
+    // open block.
+    {
+        const buf = try allocZeroed(testing.allocator, 51);
+        defer testing.allocator.free(buf);
+
+        var pos: usize = 0;
+        try testing.expectEqual(@as(usize, 27), appendTestFrame(buf, &pos, 0x60, 10));
+        @memset(buf[27..], 0);
+
+        try testing.expectError(error.InvalidStateIdx, file.parseTail(buf[0..51], 0, tail_lba, 0));
+    }
+
+    // Equal adjacent states are valid and update last_state; a decrease is a
+    // state-order violation.
+    {
+        const buf = try allocZeroed(testing.allocator, 54);
+        defer testing.allocator.free(buf);
+
+        var pos: usize = 0;
+        try testing.expectEqual(@as(usize, 27), appendTestFrame(buf, &pos, 0x70, 10));
+        try testing.expectEqual(@as(usize, 27), appendTestFrame(buf, &pos, 0x70, 10));
+
+        const parsed = try file.parseTail(buf[0..54], 0, tail_lba, 0x01);
+        try testing.expectEqual(@as(u128, 0x70), parsed.last_state);
+        try testing.expectEqual(@as(u32, 54), parsed.valid_prefix);
+    }
+    {
+        const buf = try allocZeroed(testing.allocator, 54);
+        defer testing.allocator.free(buf);
+
+        var pos: usize = 0;
+        try testing.expectEqual(@as(usize, 27), appendTestFrame(buf, &pos, 0x72, 10));
+        try testing.expectEqual(@as(usize, 27), appendTestFrame(buf, &pos, 0x71, 10));
+
+        try testing.expectError(error.StateOrder, file.parseTail(buf[0..54], 0, tail_lba, 0));
+    }
+}
+
+test "a record frame crossing the block content end is refused" {
+    // One record fills the block up to 14 bytes before the content end; a
+    // minimum 17-byte frame then starts there and ends three bytes into the
+    // CRC slot at BLOCK - 1 (which is a valid file size with a tail).
+    const size: usize = file.BLOCK - 1;
+    const buf = try allocZeroed(testing.allocator, size);
+    defer testing.allocator.free(buf);
+
+    const op_len: usize = file.BLOCK - 37;
+    const header = putTestFrameHeader(buf, 0, 0x80, op_len);
+    try testing.expectEqual(@as(usize, 16 + 3), header);
+    const first_end = header + op_len;
+    try testing.expectEqual(file.BLOCK - 18, first_end);
+
+    var pos: usize = first_end;
+    try testing.expectEqual(@as(usize, 17), appendTestFrame(buf, &pos, 0x81, 0));
+    try testing.expectEqual(size, pos);
+
+    try testing.expectError(error.BlockCrossing, file.parseTail(buf, 0, tail_lba, 0));
+}
+
+test "nonzero block verifies the previous CRC and resets the fold at the boundary" {
+    const tag: u128 = 0x999;
+    const size: usize = file.BLOCK + 836;
+    const buf = try allocZeroed(testing.allocator, size);
+    defer testing.allocator.free(buf);
+
+    var pos: usize = 0;
+    try testing.expectEqual(@as(usize, 37), appendTestFrame(buf, &pos, 0x100, 20));
+    closeTestBlock(buf, 0, &pos);
+    try testing.expectEqual(@as(usize, file.BLOCK), pos);
+
+    try testing.expectEqual(@as(usize, 418), appendTestFrame(buf, &pos, 0x101, 400));
+    try testing.expectEqual(@as(usize, 418), appendTestFrame(buf, &pos, 0x102, 400));
+    try testing.expectEqual(size, pos);
+
+    // Parsing only the last block cannot recover its entry state.
+    try testing.expectError(
+        error.MissingBlock,
+        file.parseTail(buf[file.BLOCK..size], file.BLOCK, tail_lba, tag),
+    );
+
+    const parsed = try file.parseTail(buf[0..size], 0, tail_lba, tag);
+    try testing.expectEqual(@as(u32, 324), parsed.remainder);
+    try testing.expectEqual(@as(u64, file.BLOCK + 512), parsed.base);
+    try testing.expectEqual(@as(u64, file.BLOCK / tail_lba + 1), parsed.ordinal);
+    try testing.expectEqual(@as(u32, 324), parsed.valid_prefix);
+    try testing.expectEqual(@as(u128, 0x100), parsed.entry.last_state);
+    try testing.expectEqual(@as(u32, 0), parsed.entry.crc_running);
+    try testing.expectEqual(@as(u128, 0x102), parsed.last_state);
+    try testing.expectEqual(@as(u128, 0x101), parsed.base_chain.last_state);
+    // A block boundary resets the CRC: the fold covers block 1 only.
+    const block1 = buf[file.BLOCK..size];
+    try testing.expectEqual(blog.crc32c.hardwareCrc32C(block1), parsed.crc_running);
+    try testing.expectEqual(blog.crc32c.hardwareCrc32C(block1[0..512]), parsed.base_chain.crc_running);
+    try testing.expect(parsed.crc_running != blog.crc32c.hardwareCrc32C(buf[0..file.BLOCK_CONTENT]));
+
+    // The chain entry really comes from the previous closed block, with or
+    // without a trailing tag.
+    std.mem.writeInt(u128, buf[0..16], 0x200, .little);
+    const changed_crc = blog.crc32c.hardwareCrc32C(buf[0..file.BLOCK_CONTENT]);
+    std.mem.writeInt(u32, buf[file.BLOCK_CONTENT..][0..file.CRC_LEN], changed_crc, .little);
+    try testing.expectError(error.StateOrder, file.parseTail(buf[0..size], 0, tail_lba, tag));
+
+    // A previous-block CRC mismatch invalidates the parse entirely.
+    buf[20] ^= 0xFF;
+    try testing.expectError(error.ClosedBlockCrcMismatch, file.parseTail(buf[0..size], 0, tail_lba, tag));
+}
+
+test "T == 0 parses aligned files without a tail overlay" {
+    // Open final block ending on an LBA boundary.
+    {
+        const buf = try allocZeroed(testing.allocator, tail_lba);
+        defer testing.allocator.free(buf);
+
+        var pos: usize = 0;
+        // 16 + 2 + 494 = 512.
+        try testing.expectEqual(@as(usize, 512), appendTestFrame(buf, &pos, 0x30, 494));
+
+        const parsed = try file.parseTail(buf[0..tail_lba], 0, tail_lba, 0x01);
+        try testing.expectEqual(@as(u32, 0), parsed.remainder);
+        try testing.expectEqual(@as(u64, tail_lba), parsed.base);
+        try testing.expectEqual(@as(u64, 1), parsed.ordinal);
+        try testing.expectEqual(@as(u32, 0), parsed.valid_prefix);
+        try testing.expectEqual(@as(u128, 0x30), parsed.last_state);
+        try testing.expectEqual(blog.crc32c.hardwareCrc32C(buf), parsed.crc_running);
+        try testing.expectEqual(parsed.crc_running, parsed.base_chain.crc_running);
+        try testing.expectEqual(@as(u128, 0x30), parsed.base_chain.last_state);
+    }
+
+    // A closed final block resets the fold for the next block while keeping the
+    // chain state from its last record.
+    {
+        const buf = try allocZeroed(testing.allocator, file.BLOCK);
+        defer testing.allocator.free(buf);
+
+        var pos: usize = 0;
+        try testing.expectEqual(@as(usize, 37), appendTestFrame(buf, &pos, 0x90, 20));
+        closeTestBlock(buf, 0, &pos);
+        try testing.expectEqual(@as(usize, file.BLOCK), pos);
+
+        const parsed = try file.parseTail(buf, 0, tail_lba, 0x77);
+        try testing.expectEqual(@as(u32, 0), parsed.remainder);
+        try testing.expectEqual(@as(u64, file.BLOCK), parsed.base);
+        try testing.expectEqual(@as(u64, file.BLOCK / tail_lba), parsed.ordinal);
+        try testing.expectEqual(@as(u32, 0), parsed.valid_prefix);
+        try testing.expectEqual(@as(u128, 0x90), parsed.last_state);
+        try testing.expectEqual(@as(u32, 0), parsed.crc_running);
+        try testing.expectEqual(@as(u32, 0), parsed.base_chain.crc_running);
+        try testing.expectEqual(@as(u128, 0x90), parsed.base_chain.last_state);
+        try testing.expectEqual(@as(u128, 0x77), parsed.entry.last_state);
+    }
+
+    // The empty file has the tag at its base.
+    {
+        const empty: [0]u8 = .{};
+        const parsed = try file.parseTail(&empty, 0, tail_lba, 0x78);
+        try testing.expectEqual(@as(u64, 0), parsed.size);
+        try testing.expectEqual(@as(u32, 0), parsed.valid_prefix);
+        try testing.expectEqual(@as(u128, 0x78), parsed.last_state);
+        try testing.expectEqual(@as(u128, 0x78), parsed.base_chain.last_state);
+    }
+}
+
+test "closed final blocks enforce the state chain and block CRC" {
+    // A decreasing pair inside the closed final block is a chain violation even
+    // with a matching block CRC.
+    {
+        const buf = try allocZeroed(testing.allocator, file.BLOCK);
+        defer testing.allocator.free(buf);
+        var pos: usize = 0;
+        try testing.expectEqual(@as(usize, 37), appendTestFrame(buf, &pos, 0x11, 20));
+        try testing.expectEqual(@as(usize, 37), appendTestFrame(buf, &pos, 0x10, 20));
+        closeTestBlock(buf, 0, &pos);
+        try testing.expectError(error.StateOrder, file.parseTail(buf, 0, tail_lba, 0x10));
+    }
+
+    // The first record must also continue the entry chain (the tag at block 0).
+    {
+        const buf = try allocZeroed(testing.allocator, file.BLOCK);
+        defer testing.allocator.free(buf);
+        var pos: usize = 0;
+        try testing.expectEqual(@as(usize, 37), appendTestFrame(buf, &pos, 0x11, 20));
+        closeTestBlock(buf, 0, &pos);
+        try testing.expectError(error.StateOrder, file.parseTail(buf, 0, tail_lba, 0x12));
+    }
+}
+
+test "battery priority accepts only a same-ordinal line with extent >= P" {
+    const page = std.heap.pageSize();
+    const buffers: u32 = 4;
+    const lba: u32 = tail_lba;
+    const stride = file.areaStride(buffers, lba, page);
+    const bytes = try openTestBattery(testing.allocator, lba, null, 1, stride, page);
+    defer closeTestBattery(testing.allocator, lba, null, bytes, page);
+    const area = file.Area.init(bytes, buffers, lba);
+
+    const ordinal: u64 = 3;
+    const valid_prefix: u32 = 100;
+    const parsed = testTailParse(ordinal, valid_prefix, 0x1111, 0x2222, .{
+        .crc_running = 0xAAAA,
+        .last_state = 0xBBBB,
+    });
+    const slot = file.bufferIdx(ordinal, buffers);
+    const slot_data = area.data[slot * @as(usize, lba) ..][0..lba];
+
+    var tail: [200]u8 = undefined;
+    for (&tail, 0..) |*byte, i| byte.* = @truncate(i * 3 + 7);
+
+    const cases = [_]struct { header: file.BufferHeader, wins: bool }{
+        // Valid full, tail >= P, and tail == P win.
+        .{ .header = testHeader(lba, file.FLAG_FILLED, ordinal, 1, 2), .wins = true },
+        .{ .header = testHeader(150, 0, ordinal, 1, 2), .wins = true },
+        .{ .header = testHeader(100, 0, ordinal, 1, 2), .wins = true },
+        // Shorter valid tail and zero-extent terminator lose for P > 0.
+        .{ .header = testHeader(99, 0, ordinal, 1, 2), .wins = false },
+        .{ .header = testHeader(0, 0, ordinal, 1, 2), .wins = false },
+        // Stale/foreign ordinal, torn forms, and a fresh zero line lose.
+        .{ .header = testHeader(150, 0, ordinal + 1, 1, 2), .wins = false },
+        .{ .header = testHeader(lba, file.FLAG_FILLED, ordinal + buffers, 1, 2), .wins = false },
+        .{ .header = testHeader(lba, 0, ordinal, 1, 2), .wins = false },
+        .{ .header = testHeader(100, file.FLAG_FILLED, ordinal, 1, 2), .wins = false },
+        .{ .header = testHeader(lba + 1, 0, ordinal, 1, 2), .wins = false },
+        .{ .header = testHeader(0, 0, 0, 0, 0), .wins = false },
+    };
+
+    for (cases) |case| {
+        area.headers[slot] = case.header;
+        @memset(slot_data, 0xCC);
+
+        try testing.expectEqual(
+            case.wins,
+            file.batteryWins(&area.headers[slot], ordinal, lba, valid_prefix),
+        );
+        const result = file.applyTailOverlay(area, lba, &parsed, &tail);
+        if (case.wins) {
+            try testing.expectEqual(file.TailOverlay.battery_kept, result);
+            try testing.expectEqual(case.header, area.headers[slot]);
+            try testing.expectEqual(@as(u8, 0xCC), slot_data[0]);
+        } else {
+            try testing.expectEqual(file.TailOverlay.applied, result);
+            try testing.expectEqual(@as(u32, valid_prefix), area.headers[slot].data_len);
+            try testing.expectEqual(@as(u32, 0), area.headers[slot].flags);
+            try testing.expectEqual(ordinal, area.headers[slot].buffer_seq);
+            try testing.expectEqual(@as(u32, 0x1111), area.headers[slot].crc_running);
+            try testing.expectEqual(@as(u128, 0x2222), area.headers[slot].last_state);
+            try testing.expectEqualSlices(u8, tail[0..valid_prefix], slot_data[0..valid_prefix]);
+            try testing.expectEqual(@as(u8, 0xCC), slot_data[valid_prefix]);
+        }
+    }
+}
+
+test "overlay replaces exactly P bytes, zeroes adoption fields, and is idempotent" {
+    const page = std.heap.pageSize();
+    const buffers: u32 = 4;
+    const lba: u32 = tail_lba;
+    const stride = file.areaStride(buffers, lba, page);
+    const bytes = try openTestBattery(testing.allocator, lba, null, 1, stride, page);
+    defer closeTestBattery(testing.allocator, lba, null, bytes, page);
+    const area = file.Area.init(bytes, buffers, lba);
+
+    const ordinal: u64 = 2;
+    const valid_prefix: u32 = 120;
+    const parsed = testTailParse(ordinal, valid_prefix, 0x3333, 0x4444, .{
+        .crc_running = 0x5555,
+        .last_state = 0x6666,
+    });
+    const slot = file.bufferIdx(ordinal, buffers);
+    const slot_data = area.data[slot * @as(usize, lba) ..][0..lba];
+
+    // A stale line carrying adoption garbage and an old prefix in the data.
+    area.headers[slot] = .{
+        .data_len = 130,
+        .flags = file.FLAG_FILLED,
+        .buffer_seq = ordinal + 17,
+        .crc_running = 0xDEAD,
+        .snapshot_in_progress = 1,
+        .new_wal_buffer_idx = 7,
+        .last_state = 0xBEEF,
+        .target_state = 0xCAFE,
+        ._pad_tail = @splat(0xFF),
+    };
+    @memset(slot_data, 0xCC);
+
+    var tail: [200]u8 = undefined;
+    for (&tail, 0..) |*byte, i| byte.* = @truncate(i * 5 + 3);
+
+    try testing.expectEqual(file.TailOverlay.applied, file.applyTailOverlay(area, lba, &parsed, &tail));
+    const header = area.headers[slot];
+    try testing.expectEqual(@as(u32, valid_prefix), header.data_len);
+    try testing.expectEqual(@as(u32, 0), header.flags);
+    try testing.expectEqual(ordinal, header.buffer_seq);
+    try testing.expectEqual(@as(u32, 0x3333), header.crc_running);
+    try testing.expectEqual(@as(u128, 0x4444), header.last_state);
+    try testing.expectEqual(@as(u8, 0), header.snapshot_in_progress);
+    try testing.expectEqual(@as(u16, 0), header.new_wal_buffer_idx);
+    try testing.expectEqual(@as(u128, 0), header.target_state);
+    for (header._pad_tail) |byte| try testing.expectEqual(@as(u8, 0), byte);
+    // Exactly P bytes were copied; bytes beyond data_len are untouched.
+    try testing.expectEqualSlices(u8, tail[0..valid_prefix], slot_data[0..valid_prefix]);
+    for (slot_data[valid_prefix..]) |byte| try testing.expectEqual(@as(u8, 0xCC), byte);
+
+    // Repeated startup with no new writes is a no-op even if handed other
+    // file bytes.
+    var other_tail: [200]u8 = undefined;
+    @memset(&other_tail, 0xEE);
+    try testing.expectEqual(
+        file.TailOverlay.battery_kept,
+        file.applyTailOverlay(area, lba, &parsed, &other_tail),
+    );
+    try testing.expectEqual(header, area.headers[slot]);
+    try testing.expectEqualSlices(u8, tail[0..valid_prefix], slot_data[0..valid_prefix]);
+}
+
+test "P == 0 overlays a terminator, keeps a valid terminator, and is idempotent" {
+    const page = std.heap.pageSize();
+    const buffers: u32 = 4;
+    const lba: u32 = tail_lba;
+    const stride = file.areaStride(buffers, lba, page);
+    const bytes = try openTestBattery(testing.allocator, lba, null, 1, stride, page);
+    defer closeTestBattery(testing.allocator, lba, null, bytes, page);
+    const area = file.Area.init(bytes, buffers, lba);
+
+    const ordinal: u64 = 3;
+    const parsed = testTailParse(ordinal, 0, 0x7777, 0x8888, .{
+        .crc_running = 0x9999,
+        .last_state = 0xAAAA,
+    });
+    const slot = file.bufferIdx(ordinal, buffers);
+    const slot_data = area.data[slot * @as(usize, lba) ..][0..lba];
+
+    // A stale zero line at a nonzero ordinal is stale, not a terminator, and
+    // loses to the file's P == 0 terminator. No data bytes are touched.
+    area.headers[slot] = std.mem.zeroes(file.BufferHeader);
+    @memset(slot_data, 0x5A);
+    const empty: [0]u8 = .{};
+    try testing.expectEqual(file.TailOverlay.applied, file.applyTailOverlay(area, lba, &parsed, &empty));
+    const header = area.headers[slot];
+    try testing.expectEqual(@as(u32, 0), header.data_len);
+    try testing.expectEqual(@as(u32, 0), header.flags);
+    try testing.expectEqual(ordinal, header.buffer_seq);
+    try testing.expectEqual(@as(u32, 0x7777), header.crc_running);
+    try testing.expectEqual(@as(u128, 0x8888), header.last_state);
+    for (slot_data) |byte| try testing.expectEqual(@as(u8, 0x5A), byte);
+
+    // The synthesized terminator now satisfies extent 0 >= 0: repeated overlay
+    // is a no-op.
+    try testing.expectEqual(file.TailOverlay.battery_kept, file.applyTailOverlay(area, lba, &parsed, &empty));
+    try testing.expectEqual(header, area.headers[slot]);
+
+    // An existing valid same-ordinal terminator with a different chain is
+    // preserved: the battery wins at P == 0.
+    const kept = testHeader(0, 0, ordinal, 0x1234, 0x5678);
+    area.headers[slot] = kept;
+    @memset(slot_data, 0x6B);
+    try testing.expectEqual(file.TailOverlay.battery_kept, file.applyTailOverlay(area, lba, &parsed, &empty));
+    try testing.expectEqual(kept, area.headers[slot]);
+    for (slot_data) |byte| try testing.expectEqual(@as(u8, 0x6B), byte);
+
+    // At P == 0 a valid full or non-empty tail also wins; a torn line and a
+    // foreign ordinal lose.
+    const p0_cases = [_]struct { header: file.BufferHeader, wins: bool }{
+        .{ .header = testHeader(lba, file.FLAG_FILLED, ordinal, 1, 2), .wins = true },
+        .{ .header = testHeader(10, 0, ordinal, 1, 2), .wins = true },
+        .{ .header = testHeader(0, 0, ordinal + 1, 1, 2), .wins = false },
+        .{ .header = testHeader(lba, 0, ordinal, 1, 2), .wins = false },
+    };
+    for (p0_cases) |case| {
+        area.headers[slot] = case.header;
+        @memset(slot_data, 0x7C);
+        const result = file.applyTailOverlay(area, lba, &parsed, &empty);
+        if (case.wins) {
+            try testing.expectEqual(file.TailOverlay.battery_kept, result);
+            try testing.expectEqual(case.header, area.headers[slot]);
+        } else {
+            try testing.expectEqual(file.TailOverlay.applied, result);
+            try testing.expectEqual(@as(u32, 0), area.headers[slot].data_len);
+            try testing.expectEqual(ordinal, area.headers[slot].buffer_seq);
+            try testing.expectEqual(@as(u32, 0x7777), area.headers[slot].crc_running);
+            try testing.expectEqual(@as(u128, 0x8888), area.headers[slot].last_state);
+        }
+        for (slot_data) |byte| try testing.expectEqual(@as(u8, 0x7C), byte);
+    }
+}
+
+test "T == 0 performs no tail overlay and leaves the battery untouched" {
+    const page = std.heap.pageSize();
+    const buffers: u32 = 4;
+    const lba: u32 = tail_lba;
+    const stride = file.areaStride(buffers, lba, page);
+    const bytes = try openTestBattery(testing.allocator, lba, null, 1, stride, page);
+    defer closeTestBattery(testing.allocator, lba, null, bytes, page);
+    const area = file.Area.init(bytes, buffers, lba);
+
+    var header = testHeader(200, 0, 2, 0x1234, 0x5678);
+    header.snapshot_in_progress = 1;
+    area.headers[2] = header;
+    @memset(area.data[2 * @as(usize, lba) ..][0..lba], 0x3C);
+
+    const parsed = file.TailParse{
+        .size = 2 * @as(u64, lba),
+        .remainder = 0,
+        .base = 2 * @as(u64, lba),
+        .ordinal = 2,
+        .valid_prefix = 0,
+        .crc_running = 0,
+        .last_state = 0x1111,
+        .entry = .{ .crc_running = 0, .last_state = 0x1234 },
+        .base_chain = .{ .crc_running = 0, .last_state = 0x1111 },
+    };
+    const tail: [0]u8 = .{};
+    try testing.expectEqual(file.TailOverlay.no_tail, file.applyTailOverlay(area, lba, &parsed, &tail));
+    try testing.expectEqual(header, area.headers[2]);
+    for (area.data[2 * @as(usize, lba) ..][0..lba]) |byte| {
+        try testing.expectEqual(@as(u8, 0x3C), byte);
+    }
+}
+
+test "batteryless walk recovers the T > 0 tail frontier and cursor" {
+    const page = std.heap.pageSize();
+    const buffers: u32 = 4;
+    const lba: u32 = tail_lba;
+    const stride = file.areaStride(buffers, lba, page);
+    const bytes = try openTestBattery(testing.allocator, lba, null, 1, stride, page);
+    defer closeTestBattery(testing.allocator, lba, null, bytes, page);
+    const area = file.Area.init(bytes, buffers, lba);
+    const wal_cfg: config.Wal = .{
+        .shmem = .{ .dir = "wal", .shm = "shm", .buffers = buffers, .lba = .{ .raw = lba } },
+    };
+    const tag: u128 = 0x1234;
+
+    // The overlay has already placed the tail line at ordinal 1; the battery
+    // has no terminator/frontier of its own anywhere.
+    area.headers[1] = testHeader(23, 0, 1, 0xAAAA, 0x2222);
+    @memset(area.data[1 * @as(usize, lba) ..][0..23], 0x5A);
+
+    const parsed = file.TailParse{
+        .size = lba + 23,
+        .remainder = 23,
+        .base = lba,
+        .ordinal = 1,
+        .valid_prefix = 23,
+        .crc_running = 0xAAAA,
+        .last_state = 0x2222,
+        .entry = .{ .crc_running = 0, .last_state = tag },
+        .base_chain = .{ .crc_running = 0xBBBB, .last_state = 0x1111 },
+    };
+
+    var writer = file.WalWriteFile.init(.{}, area, wal_cfg, 0, 0, tag);
+    writer.recovery = file.frontierRecovery(&parsed);
+    try writer.walk(parsed.size);
+
+    try testing.expectEqual(@as(u64, 1), writer.flushed_upto);
+    try testing.expectEqual(@as(u64, 1), writer.current);
+    try testing.expectEqual(@as(u32, 23), writer.cursor);
+    try testing.expectEqual(@as(u128, 0x2222), writer.head);
+    try testing.expectEqual(@as(u32, 0xBBBB), writer.flushed_crc);
+    try testing.expectEqual(@as(u128, 0x1111), writer.flushed_state);
+    try testing.expectEqual(testHeader(23, 0, 1, 0xAAAA, 0x2222), area.headers[1]);
+
+    var op: [4]u8 = .{ 'a', 'b', 'c', 'd' };
+    const framed = try file.encodeRecord(testing.allocator, 0x2223, &op);
+    defer testing.allocator.free(framed);
+    try writer.write(0x2223, 0x2222, &op);
+    try testing.expectEqual(@as(u128, 0x2223), writer.head);
+    try testing.expectEqual(
+        blog.crc32c.composedCrc32C(0xAAAA, framed),
+        area.headers[1].crc_running,
+    );
+}
+
+test "batteryless walk recovers a T == 0 aligned end and chains from it" {
+    const page = std.heap.pageSize();
+    const buffers: u32 = 4;
+    const lba: u32 = tail_lba;
+    const stride = file.areaStride(buffers, lba, page);
+    const bytes = try openTestBattery(testing.allocator, lba, null, 1, stride, page);
+    defer closeTestBattery(testing.allocator, lba, null, bytes, page);
+    const area = file.Area.init(bytes, buffers, lba);
+    const wal_cfg: config.Wal = .{
+        .shmem = .{ .dir = "wal", .shm = "shm", .buffers = buffers, .lba = .{ .raw = lba } },
+    };
+    const tag: u128 = 0x4321;
+
+    const parsed = file.TailParse{
+        .size = 2 * @as(u64, lba),
+        .remainder = 0,
+        .base = 2 * @as(u64, lba),
+        .ordinal = 2,
+        .valid_prefix = 0,
+        .crc_running = 0xCCCC,
+        .last_state = 0x3333,
+        .entry = .{ .crc_running = 0, .last_state = tag },
+        .base_chain = .{ .crc_running = 0xDDDD, .last_state = 0x3333 },
+    };
+
+    var writer = file.WalWriteFile.init(.{}, area, wal_cfg, 0, 0, tag);
+    writer.recovery = file.frontierRecovery(&parsed);
+    try writer.walk(parsed.size);
+
+    try testing.expectEqual(@as(u64, 2), writer.flushed_upto);
+    try testing.expectEqual(@as(u64, 2), writer.current);
+    try testing.expectEqual(@as(u32, 0), writer.cursor);
+    try testing.expectEqual(@as(u128, 0x3333), writer.head);
+    try testing.expectEqual(@as(u32, 0xDDDD), writer.flushed_crc);
+    try testing.expectEqual(@as(u128, 0x3333), writer.flushed_state);
+    try testing.expectEqual(testHeader(0, 0, 2, 0xDDDD, 0x3333), area.headers[2]);
+
+    var op: [5]u8 = .{ 'h', 'e', 'l', 'l', 'o' };
+    const framed = try file.encodeRecord(testing.allocator, 0x3334, &op);
+    defer testing.allocator.free(framed);
+    try writer.write(0x3334, 0x3333, &op);
+    try testing.expectEqual(@as(u128, 0x3334), writer.head);
+    try testing.expectEqual(
+        blog.crc32c.composedCrc32C(0xDDDD, framed),
+        area.headers[2].crc_running,
+    );
+}
+
+test "batteryless walk ignores an uninitialized ordinal-0 line and uses recovery" {
+    const page = std.heap.pageSize();
+    const buffers: u32 = 4;
+    const lba: u32 = tail_lba;
+    const stride = file.areaStride(buffers, lba, page);
+    const bytes = try openTestBattery(testing.allocator, lba, null, 1, stride, page);
+    defer closeTestBattery(testing.allocator, lba, null, bytes, page);
+    const area = file.Area.init(bytes, buffers, lba);
+    const wal_cfg: config.Wal = .{
+        .shmem = .{ .dir = "wal", .shm = "shm", .buffers = buffers, .lba = .{ .raw = lba } },
+    };
+    const tag: u128 = 0x44;
+
+    // Ordinal 1 is the first nonzero frontier: an all-zero ordinal-0 slot is
+    // foreign, not this file's preceding terminator.
+    const parsed = file.TailParse{
+        .size = lba,
+        .remainder = 0,
+        .base = lba,
+        .ordinal = 1,
+        .valid_prefix = 0,
+        .crc_running = 0,
+        .last_state = 0x5555,
+        .entry = .{ .crc_running = 0, .last_state = tag },
+        .base_chain = .{ .crc_running = 0xABCD, .last_state = 0x5555 },
+    };
+    var writer = file.WalWriteFile.init(.{}, area, wal_cfg, 0, 0, tag);
+    writer.recovery = file.frontierRecovery(&parsed);
+    try writer.walk(parsed.size);
+    try testing.expectEqual(@as(u64, 1), writer.current);
+    try testing.expectEqual(@as(u32, 0), writer.cursor);
+    try testing.expectEqual(@as(u128, 0x5555), writer.head);
+    try testing.expectEqual(@as(u32, 0xABCD), writer.flushed_crc);
+    try testing.expectEqual(@as(u128, 0x5555), writer.flushed_state);
+}
+
+test "a valid battery header wins over file recovery" {
+    const page = std.heap.pageSize();
+    const buffers: u32 = 4;
+    const lba: u32 = tail_lba;
+    const stride = file.areaStride(buffers, lba, page);
+    const bytes = try openTestBattery(testing.allocator, lba, null, 1, stride, page);
+    defer closeTestBattery(testing.allocator, lba, null, bytes, page);
+    const area = file.Area.init(bytes, buffers, lba);
+    const wal_cfg: config.Wal = .{
+        .shmem = .{ .dir = "wal", .shm = "shm", .buffers = buffers, .lba = .{ .raw = lba } },
+    };
+    const tag: u128 = 0x44;
+
+    const parsed = file.TailParse{
+        .size = 2 * @as(u64, lba),
+        .remainder = 0,
+        .base = 2 * @as(u64, lba),
+        .ordinal = 2,
+        .valid_prefix = 0,
+        .crc_running = 0,
+        .last_state = 0x8888,
+        .entry = .{ .crc_running = 0, .last_state = tag },
+        .base_chain = .{ .crc_running = 0x9999, .last_state = 0x8888 },
+    };
+
+    // The frontier's own terminator wins.
+    area.headers[2] = testHeader(0, 0, 2, 0x1234, 0x7777);
+    var writer = file.WalWriteFile.init(.{}, area, wal_cfg, 0, 0, tag);
+    writer.recovery = file.frontierRecovery(&parsed);
+    try writer.walk(parsed.size);
+    try testing.expectEqual(@as(u128, 0x7777), writer.head);
+    try testing.expectEqual(@as(u32, 0x1234), writer.flushed_crc);
+    try testing.expectEqual(@as(u128, 0x7777), writer.flushed_state);
+    try testing.expectEqual(testHeader(0, 0, 2, 0x1234, 0x7777), area.headers[2]);
+
+    // The preceding ordinal's terminator chain wins when the frontier slot is
+    // stale.
+    @memset(std.mem.sliceAsBytes(area.headers), 0);
+    area.headers[1] = testHeader(0, 0, 1, 0x5555, 0x6666);
+    @memset(area.data[1 * @as(usize, lba) ..][0..lba], 0x33);
+    writer = file.WalWriteFile.init(.{}, area, wal_cfg, 0, 0, tag);
+    writer.recovery = file.frontierRecovery(&parsed);
+    try writer.walk(parsed.size);
+    const prev_data = area.data[1 * @as(usize, lba) ..][0..lba];
+    const expected_crc = blog.crc32c.composedCrc32C(0x5555, prev_data);
+    try testing.expectEqual(@as(u128, 0x6666), writer.head);
+    try testing.expectEqual(expected_crc, writer.flushed_crc);
+    try testing.expectEqual(@as(u128, 0x6666), writer.flushed_state);
+    try testing.expectEqual(testHeader(0, 0, 2, expected_crc, 0x6666), area.headers[2]);
+}
+
 test "the snapshot leaf mirrors the wal leaf" {
     const allocator = testing.allocator;
 

@@ -5,15 +5,20 @@
 //! CRC, the pair/area partition math, the path convention, the writer's
 //! admission and copy pipeline over the battery, its explicit flush state
 //! machine, and PMEM mode — the battery's publishes through `barrier.zig` and
-//! the recovery walk a reopen resumes from. A battery is persistent in both
-//! modes: the walk is the one recovery path. The read path pulls records from
-//! its consumers; the format core stays pure — no descriptor, no battery, no
-//! ring — and the writer's flushes are pumped by its owner.
+//! the recovery walk a reopen resumes from. The walk is the primary recovery
+//! path in both modes; in `pmem` the NVDIMM battery outlives the process, while
+//! in `shmem` the tmpfs battery is lost on system reboot, so shutdown writes the
+//! live tail to the WAL file and startup restores it (or a verified file parse
+//! supplies the frontier) before the walk/read — designs/wal-treatment.md. The
+//! read path pulls records from its consumers; the format core stays pure — no
+//! descriptor, no battery, no ring — and the writer's flushes are pumped by its
+//! owner.
 //!
 //! The specification is designs/wal-impl.md: §2 for the battery, §3 for the
-//! write path, §5 for the read path. One index — a mirror included — owns one
-//! WAL file per data set, and a pair `(host_idx, index_idx)` owns one battery
-//! area for as long as its index thread lives.
+//! write path, §5 for the read path, with the shmem/pmem tail rules in
+//! designs/wal-treatment.md. One index — a mirror included — owns one WAL file
+//! per data set, and a pair `(host_idx, index_idx)` owns one battery area for as
+//! long as its index thread lives.
 
 const std = @import("std");
 const posix = std.posix;
@@ -679,6 +684,444 @@ pub const Chain = struct {
     last_state: u128,
 };
 
+/// A bounded tail parse failure (`designs/wal-treatment.md` §§2–3). A torn
+/// suffix is deliberately not an error: the parser stops silently and reports
+/// the intact prefix length `P`. Everything else that makes the chain
+/// untrustworthy is refused here, and no overlay or frontier may be synthesized
+/// from a refused parse.
+pub const TailError = error{
+    /// `decodeRecord` found the reserved zero `state_idx`.
+    InvalidStateIdx,
+    /// A fully framed record's `state_idx` is below the preceding record's.
+    StateOrder,
+    /// A frame header is corrupt (for example an overflowing length varint),
+    /// as opposed to a frame cut short by the file end.
+    MalformedFrame,
+    /// A record frame extends across the end of its block's content area.
+    BlockCrossing,
+    /// A fully closed block's stored CRC32C does not match its content.
+    ClosedBlockCrcMismatch,
+    /// A closed block that should hold framed records is malformed.
+    MalformedBlock,
+    /// The in-memory window does not cover the last block and, when needed, its
+    /// preceding closed block.
+    MissingBlock,
+};
+
+/// The pure result of parsing a WAL file's final block and its sub-LBA tail
+/// (`designs/wal-treatment.md` §3). The bounded parser produces it without file
+/// I/O; these are exactly the facts the startup overlay and frontier recovery
+/// consume.
+///
+/// `base_chain` is the chain at the start of the tail buffer (`base`), while
+/// `crc_running`/`last_state` are the chain at `base + valid_prefix`: through
+/// the last intact record for `P > 0`, or the chain at `base` for `P == 0`.
+/// For `T == 0` the parse still yields the chain at the file's aligned end, so
+/// the same helper can serve closed-block and frontier recovery.
+pub const TailParse = struct {
+    /// File size `S` in bytes.
+    size: u64,
+    /// Sub-LBA remainder `T = S % lba`.
+    remainder: u32,
+    /// Tail base offset `base = S - T`.
+    base: u64,
+    /// Tail buffer ordinal `base / lba`.
+    ordinal: u64,
+    /// Valid tail prefix length `P`, in `[0, remainder]`.
+    valid_prefix: u32,
+    /// Chain at `base + valid_prefix`: the running CRC32C through the end of
+    /// the last intact record for `P > 0`, or the chain at `base` for `P == 0`.
+    crc_running: u32,
+    /// `state_idx` of the last intact record, or the entry state when the last
+    /// block has no intact record.
+    last_state: u128,
+    /// Chain state at entry to the last block. `crc_running` is always `0`
+    /// (a block boundary restarts the fold); `last_state` is the previous
+    /// closed block's last record state, or `tag` for block 0.
+    entry: Chain,
+    /// Chain at `base`, the start of the tail buffer: the fold of the last
+    /// block's content through `base`, and the state of the last record ending
+    /// at or before `base` (or the entry state).
+    base_chain: Chain,
+};
+
+/// The battery-independent frontier recovery a verified file parse supplies to
+/// a `shmem` writer (`designs/wal-treatment.md` §5). It is only consulted when
+/// the battery holds no trusted header/frontier at `ordinal`; a valid battery
+/// header always wins.
+///
+/// `size` is the file size the parse covered and `ordinal` is
+/// `flushedLen(size, lba) / lba`, the buffer where the chain resumes. `chain`
+/// is the chain at that ordinal's extent 0: for `T > 0` the start of the tail
+/// buffer, and for `T == 0` the file's aligned end.
+pub const FrontierRecovery = struct {
+    size: u64,
+    ordinal: u64,
+    chain: Chain,
+};
+
+/// Turns a successful tail parse into the frontier recovery a writer consumes.
+pub fn frontierRecovery(parse: *const TailParse) FrontierRecovery {
+    return .{
+        .size = parse.size,
+        .ordinal = parse.ordinal,
+        .chain = parse.base_chain,
+    };
+}
+
+/// Parses a file window `bytes` covering `[file_offset, file_offset + bytes.len)`
+/// where the window ends exactly at the file's end and starts on a block
+/// boundary. The window must contain the final block, and for a nonzero final
+/// block its preceding fully closed block.
+///
+/// Records in the final (open) block are decoded with `decodeRecord`; a new CRC
+/// fold starts at the block boundary while the state chain continues from the
+/// previous closed block's last record state, or `tag` for block 0. The state
+/// chain is non-decreasing (`state_idx >= prev`), not strictly increasing.
+///
+/// The final block with a tail is never closed, so its CRC slot is not
+/// inspected. The preceding fully closed block is CRC-verified and its last
+/// record supplies the entry state; a CRC failure refuses the parse instead of
+/// trusting its chain. A record whose framed length runs past the file end is a
+/// torn suffix: parsing stops there, and `valid_prefix` reports the intact tail
+/// prefix `P = max(0, end_of_last_intact_record - base)`.
+pub fn parseTail(
+    bytes: []const u8,
+    file_offset: u64,
+    lba: u32,
+    tag: u128,
+) TailError!TailParse {
+    std.debug.assert(lba != 0 and BLOCK % lba == 0);
+    if (file_offset % BLOCK != 0) return error.MissingBlock;
+
+    const size: u64 = file_offset + @as(u64, @intCast(bytes.len));
+    const remainder: u32 = @intCast(size % lba);
+    const base: u64 = size - remainder;
+    const ordinal: u64 = base / lba;
+
+    if (remainder == 0) {
+        if (size == 0) {
+            const entry = Chain{ .crc_running = 0, .last_state = tag };
+            return .{
+                .size = 0,
+                .remainder = 0,
+                .base = 0,
+                .ordinal = 0,
+                .valid_prefix = 0,
+                .crc_running = 0,
+                .last_state = tag,
+                .entry = entry,
+                .base_chain = entry,
+            };
+        }
+
+        const last_block_index = blockOf(size - 1);
+        const last_block_start = last_block_index * BLOCK;
+        if (last_block_start < file_offset) return error.MissingBlock;
+        const block_rel: usize = @intCast(last_block_start - file_offset);
+        const entry = try entryChain(bytes, file_offset, last_block_index, tag);
+
+        if (size == last_block_start + BLOCK) {
+            // The final block is itself fully closed: verify its CRC, check its
+            // records continue the state chain from `entry`, and take its last
+            // record state. The next block starts at `base` with a fresh fold.
+            if (bytes.len < block_rel or bytes.len - block_rel < BLOCK) return error.MissingBlock;
+            const closed = try parseClosedBlock(bytes[block_rel..][0..BLOCK], entry.last_state);
+            const chain = Chain{ .crc_running = 0, .last_state = closed.last_state };
+            return .{
+                .size = size,
+                .remainder = 0,
+                .base = size,
+                .ordinal = ordinal,
+                .valid_prefix = 0,
+                .crc_running = chain.crc_running,
+                .last_state = chain.last_state,
+                .entry = entry,
+                .base_chain = chain,
+            };
+        }
+
+        const block_bytes = bytes[block_rel..];
+        const info = try parseOpenBlock(block_bytes, block_bytes.len, entry);
+        return .{
+            .size = size,
+            .remainder = 0,
+            .base = size,
+            .ordinal = ordinal,
+            .valid_prefix = 0,
+            .crc_running = info.chain.crc_running,
+            .last_state = info.chain.last_state,
+            .entry = entry,
+            .base_chain = info.base_chain,
+        };
+    }
+
+    const last_block_index = blockOf(base);
+    const last_block_start = last_block_index * BLOCK;
+    if (last_block_start < file_offset) return error.MissingBlock;
+    const block_rel: usize = @intCast(last_block_start - file_offset);
+    if (block_rel > bytes.len) return error.MissingBlock;
+    const block_bytes = bytes[block_rel..];
+    if (block_bytes.len > BLOCK) return error.MalformedBlock;
+
+    const entry = try entryChain(bytes, file_offset, last_block_index, tag);
+    const base_rel: usize = @intCast(base - last_block_start);
+    const info = try parseOpenBlock(block_bytes, base_rel, entry);
+
+    return .{
+        .size = size,
+        .remainder = remainder,
+        .base = base,
+        .ordinal = ordinal,
+        .valid_prefix = info.valid_prefix,
+        .crc_running = info.chain.crc_running,
+        .last_state = info.chain.last_state,
+        .entry = entry,
+        .base_chain = info.base_chain,
+    };
+}
+
+const ClosedBlockParse = struct {
+    last_state: u128,
+};
+
+const OpenBlockParse = struct {
+    valid_prefix: u32,
+    chain: Chain,
+    base_chain: Chain,
+};
+
+/// The chain at entry to `block_index`: `tag` at block 0, otherwise the last
+/// record state of the CRC-verified previous closed block.
+fn entryChain(
+    bytes: []const u8,
+    file_offset: u64,
+    block_index: u64,
+    tag: u128,
+) TailError!Chain {
+    if (block_index == 0) return .{ .crc_running = 0, .last_state = tag };
+
+    const prev_block_start = (block_index - 1) * BLOCK;
+    if (prev_block_start < file_offset) return error.MissingBlock;
+    const rel: usize = @intCast(prev_block_start - file_offset);
+    if (rel > bytes.len or bytes.len - rel < BLOCK) return error.MissingBlock;
+    // The block before the previous one is outside the bounded window, so only
+    // the records inside this closed block are checked against each other; the
+    // final block's first record is checked against the returned state.
+    const closed = try parseClosedBlock(bytes[rel..][0..BLOCK], null);
+    return .{ .crc_running = 0, .last_state = closed.last_state };
+}
+
+/// Parses one fully closed block: verifies its stored CRC over the content area,
+/// requires its records to keep the chain non-decreasing (against
+/// `prev_state` when supplied, then across adjacent records), and returns its
+/// last record state. Padding is the zero remainder after the last framed
+/// record.
+fn parseClosedBlock(block: []const u8, prev_state: ?u128) TailError!ClosedBlockParse {
+    std.debug.assert(block.len == BLOCK);
+    const stored = std.mem.readInt(u32, block[BLOCK_CONTENT..][0..CRC_LEN], .little);
+    if (stored != blog.crc32c.hardwareCrc32C(block[0..BLOCK_CONTENT])) {
+        return error.ClosedBlockCrcMismatch;
+    }
+
+    var pos: usize = 0;
+    var earlier: ?u128 = prev_state;
+    var last_state: u128 = 0;
+    var have_record = false;
+    while (pos < BLOCK_CONTENT) {
+        const remaining = block[pos..BLOCK_CONTENT];
+        if (allZero(remaining)) break;
+        const rec = decodeRecord(remaining) catch |err| switch (err) {
+            error.InvalidStateIdx => return error.InvalidStateIdx,
+            error.CorruptInput => return error.MalformedBlock,
+            else => return error.MalformedBlock,
+        };
+        if (earlier) |prev| {
+            if (rec.state_idx < prev) return error.StateOrder;
+        }
+        earlier = rec.state_idx;
+        last_state = rec.state_idx;
+        have_record = true;
+        pos += rec.len;
+    }
+    if (!have_record) return error.MalformedBlock;
+    return .{ .last_state = last_state };
+}
+
+/// Parses the final open block (possibly with a tail) from its block start
+/// through the file end. `base_rel` is the tail base relative to the block
+/// start, and is the end of the block's aligned bytes.
+fn parseOpenBlock(
+    block_bytes: []const u8,
+    base_rel: usize,
+    entry: Chain,
+) TailError!OpenBlockParse {
+    std.debug.assert(base_rel <= block_bytes.len);
+
+    var pos: usize = 0;
+    var prev_state = entry.last_state;
+    var last_state = entry.last_state;
+    var state_at_base = entry.last_state;
+    var last_end: usize = 0;
+
+    while (pos < block_bytes.len) {
+        const remaining = block_bytes[pos..];
+        const rec = decodeRecord(remaining) catch |err| switch (err) {
+            error.InvalidStateIdx => return error.InvalidStateIdx,
+            error.CorruptInput => {
+                // A corrupt varint is malformed; a frame that merely runs off
+                // the file end is the normal torn suffix.
+                if (malformedFrame(remaining)) return error.MalformedFrame;
+                break;
+            },
+            else => return error.MalformedFrame,
+        };
+
+        const end = pos + rec.len;
+        if (end > BLOCK_CONTENT) return error.BlockCrossing;
+        if (rec.state_idx < prev_state) return error.StateOrder;
+        prev_state = rec.state_idx;
+        last_state = rec.state_idx;
+        last_end = end;
+        if (end <= base_rel) state_at_base = rec.state_idx;
+        pos = end;
+    }
+
+    const valid_prefix: u32 = if (last_end > base_rel) @intCast(last_end - base_rel) else 0;
+    const target_rel = if (valid_prefix > 0) last_end else base_rel;
+    const base_crc = foldPrefix(block_bytes[0..base_rel]);
+    const target_crc = if (target_rel == base_rel) base_crc else foldPrefix(block_bytes[0..target_rel]);
+
+    return .{
+        .valid_prefix = valid_prefix,
+        .chain = .{ .crc_running = target_crc, .last_state = last_state },
+        .base_chain = .{ .crc_running = base_crc, .last_state = state_at_base },
+    };
+}
+
+fn foldPrefix(bytes: []const u8) u32 {
+    if (bytes.len == 0) return 0;
+    return blog.crc32c.composedCrc32C(0, bytes);
+}
+
+fn allZero(bytes: []const u8) bool {
+    for (bytes) |byte| if (byte != 0) return false;
+    return true;
+}
+
+fn headerIsZero(header: *const BufferHeader) bool {
+    if (header.data_len != 0 or header.flags != 0 or header.buffer_seq != 0) return false;
+    if (header.crc_running != 0 or header.snapshot_in_progress != 0 or header.new_wal_buffer_idx != 0) return false;
+    if (header.last_state != 0 or header.target_state != 0) return false;
+    return allZero(&header._pad_tail);
+}
+
+/// Whether `decodeRecord`'s `CorruptInput` on `remaining` came from a malformed
+/// length varint rather than a frame simply cut off by the file end.
+fn malformedFrame(remaining: []const u8) bool {
+    if (remaining.len < 16) return false;
+    var i: usize = 16;
+    var shift: u32 = 0;
+    while (i < remaining.len) : (i += 1) {
+        const byte = remaining[i];
+        if (shift >= 64) return true;
+        const bits: u64 = byte & 0x7f;
+        if (shift == 63 and bits > 1) return true;
+        if (byte & 0x80 == 0) return false;
+        shift += 7;
+    }
+    return false;
+}
+
+/// The extent of a battery line when it is a valid `full`, `tail`, or
+/// `terminator` for `ordinal`; `null` for stale, foreign, or torn metadata.
+/// This is exactly `walkVerdict`'s accepted forms, with the terminator's
+/// extent being zero.
+pub fn batteryTailExtent(
+    header: *const BufferHeader,
+    ordinal: u64,
+    lba: u32,
+) ?u32 {
+    return switch (walkVerdict(header, ordinal, lba)) {
+        .full => |len| len,
+        .tail => |len| len,
+        .terminator => 0,
+        .stale, .torn => null,
+    };
+}
+
+/// Battery priority (`designs/wal-treatment.md` §3): the battery wins only when
+/// the slot at `ordinal` is a valid `full`/`tail`/`terminator` line of that
+/// same ordinal with extent at least the file's valid tail prefix `P`. A
+/// shorter valid tail, a zero-extent terminator when `P > 0`, and any
+/// stale/foreign/torn line all lose. When `P == 0`, a valid terminator has
+/// extent `0 >= P` and therefore wins (the operation is idempotent).
+pub fn batteryWins(
+    header: *const BufferHeader,
+    ordinal: u64,
+    lba: u32,
+    valid_prefix: u32,
+) bool {
+    const extent = batteryTailExtent(header, ordinal, lba) orelse return false;
+    return extent >= valid_prefix;
+}
+
+/// What `applyTailOverlay` did to the battery slot.
+pub const TailOverlay = enum {
+    /// `T == 0`: there is no sub-LBA tail to overlay.
+    no_tail,
+    /// The battery slot already holds a valid same-ordinal line with extent at
+    /// least `P`; the file leaves it untouched.
+    battery_kept,
+    /// The file's tail (or the `P == 0` terminator) replaced the slot.
+    applied,
+};
+
+/// Applies the pure startup overlay policy to `area` from a parse and the
+/// file's tail bytes starting at `parse.base`.
+///
+/// For `P > 0`, copies exactly `P` bytes into the slot's data and synthesizes
+/// the header (`data_len = P`, `flags = 0`, `buffer_seq = ordinal`, the parsed
+/// `crc_running`/`last_state`, and zero adoption fields). For `P == 0`, copies
+/// no data and synthesizes the matching terminator. The two prefixes are never
+/// merged and bytes beyond `data_len` are left untouched.
+pub fn applyTailOverlay(
+    area: Area,
+    lba: u32,
+    parse: *const TailParse,
+    file_tail: []const u8,
+) TailOverlay {
+    if (parse.remainder == 0) return .no_tail;
+    const buffers: u32 = @intCast(area.headers.len);
+    std.debug.assert(area.data.len == @as(usize, buffers) * @as(usize, lba));
+    std.debug.assert(parse.valid_prefix <= parse.remainder);
+    std.debug.assert(parse.valid_prefix <= file_tail.len);
+
+    const slot = bufferIdx(parse.ordinal, buffers);
+    const header = &area.headers[slot];
+    if (batteryWins(header, parse.ordinal, lba, parse.valid_prefix)) {
+        return .battery_kept;
+    }
+
+    const p: usize = parse.valid_prefix;
+    if (p > 0) {
+        const dst = area.data[slot * @as(usize, lba) ..][0..p];
+        @memcpy(dst, file_tail[0..p]);
+    }
+    header.* = .{
+        .data_len = parse.valid_prefix,
+        .flags = 0,
+        .buffer_seq = parse.ordinal,
+        .crc_running = parse.crc_running,
+        .snapshot_in_progress = 0,
+        .new_wal_buffer_idx = 0,
+        .last_state = parse.last_state,
+        .target_state = 0,
+        ._pad_tail = @splat(0),
+    };
+    return .applied;
+}
+
 /// The effective length of a WAL file: every whole buffer, the torn tail of the
 /// last one dropped (§3.4). A block is a whole number of buffers, so this also
 /// never cuts a block.
@@ -709,8 +1152,9 @@ pub const FlushDone = union(enum) {
 ///
 /// The tag is the file's base state — the state its first record must chain
 /// from — and `head` is the state the next record must chain from. At open they
-/// coincide; the recovery walk supersedes `head` from the battery's chain in the
-/// later stages.
+/// coincide; the recovery walk supersedes `head` from the battery's chain (or,
+/// in `shmem` when the battery lost its frontier, the verified file recovery of
+/// designs/wal-treatment.md §5) in the later stages.
 pub const WalWriteFile = struct {
     const Self = @This();
 
@@ -721,6 +1165,12 @@ pub const WalWriteFile = struct {
     tag: u128,
     /// The state the next record must chain from.
     head: u128,
+    /// Owned copy of the exact WAL leaf path, when the controller that built
+    /// this writer supplied one for the temporary non-direct tail operations.
+    /// `null` stays valid for pure tests that never perform a tail operation;
+    /// the owning controller frees it on every close, retire, release and
+    /// deinit path.
+    path: ?[:0]u8 = null,
 
     /// The pair's data array: `buffers` slots of `lba` bytes each.
     data: []u8,
@@ -755,6 +1205,10 @@ pub const WalWriteFile = struct {
     flushed_state: u128,
     /// The fold of the block containing `flushed_upto`, at its extent 0.
     flushed_crc: u32 = 0,
+    /// Optional battery-independent frontier recovery from a verified file
+    /// parse. Set only by the controller for `shmem` startup; `pmem` and pure
+    /// tests leave it null unless they exercise recovery directly.
+    recovery: ?FrontierRecovery = null,
     /// Optional observer of every control line publish — the writeback and the
     /// fence in PMEM mode happen first — so a test can assert the commit-last
     /// order.
@@ -787,27 +1241,44 @@ pub const WalWriteFile = struct {
         };
     }
 
-    /// Recovers the chain a reopen resumes from: the battery's own chain (§3.4).
+    /// Recovers the chain a reopen resumes from: the battery's own chain (§3.4),
+    /// with the `shmem` file fallback of designs/wal-treatment.md §5.
     ///
-    /// The battery outlives the process, so a reopen has one source: `size` is
-    /// the file's length and its effective length counts the buffers the file
-    /// itself has flushed, so the walk starts at the first buffer it has not and
-    /// stops where §5's table stops — a stale control line, the zero-terminator,
-    /// the live tail, torn metadata. The line it stopped at yields the resume
-    /// point: `current` and `cursor` are the buffer and the byte the next record
-    /// starts at, `head` is the state it must chain from, and the stopped line
-    /// carries the fold to continue its block with.
+    /// In `pmem` the battery outlives the process and is the one source. In
+    /// `shmem` the tmpfs battery can be lost on reboot; the startup overlay has
+    /// already restored a sub-LBA tail into the battery before this walk
+    /// (designs/wal-treatment.md §3), and `recovery` supplies a verified file
+    /// parse when the battery has no trusted frontier. `size` is the file's
+    /// length and its effective length counts the buffers the file itself has
+    /// flushed, so the walk starts at the first buffer it has not and stops where
+    /// §5's table stops — a stale control line, the zero-terminator, the live
+    /// tail, torn metadata. The line it stopped at yields the resume point:
+    /// `current` and `cursor` are the buffer and the byte the next record starts
+    /// at, `head` is the state it must chain from, and the stopped line carries
+    /// the fold to continue its block with.
     ///
     /// A stop on a line this file never published — a stale lap or torn
     /// metadata — republishes it as its zero-terminator first, so the battery's
     /// core invariant (a data area receives bytes only after its control line is
     /// a terminator for its ordinal) holds for the resumed writer too.
+    ///
+    /// When the battery holds no trusted frontier at `flushed`, an optional
+    /// verified file recovery (`recovery`, set only for `shmem` startup) supplies
+    /// the pair: for `T > 0` the chain at the start of the tail buffer, and for
+    /// `T == 0` the chain at the file's aligned end. A valid battery header is
+    /// never overridden; it is only a fallback.
     pub fn walk(self: *Self, size: u64) !void {
         const flushed = flushedLen(size, self.lba) / self.lba;
 
+        const recovery: ?FrontierRecovery = blk: {
+            const parsed = self.recovery orelse break :blk null;
+            if (parsed.size != size or parsed.ordinal != flushed) break :blk null;
+            break :blk parsed;
+        };
+
         // The flush frontier's pair: what the first reclamation of the resumed
         // writer publishes, and the resume point when the walk cannot move.
-        const frontier = self.flushFrontier(flushed);
+        const frontier = self.flushFrontier(flushed, recovery);
         self.flushed_upto = flushed;
         self.flushed_crc = frontier.crc_running;
         self.flushed_state = frontier.last_state;
@@ -867,30 +1338,51 @@ pub const WalWriteFile = struct {
     /// that left committed buffers in the battery overwrites it, and then the
     /// pair is the preceding ordinal's — its reclaiming terminator is still in
     /// its slot and its bytes are still in the data array, since the ring
-    /// reaches that slot again only `buffers` ordinals later. With neither
-    /// readable the writer's own start is the answer: the empty fold, and the
-    /// tag as the base.
-    fn flushFrontier(self: *const Self, ordinal: u64) Chain {
+    /// reaches that slot again only `buffers` ordinals later.
+    ///
+    /// A valid battery header always wins: its own terminator, or the preceding
+    /// terminator chain. Only when neither is readable does the verified file
+    /// recovery (`recovery`, set only for `shmem` startup by
+    /// designs/wal-treatment.md §5), when present, supply the pair; `pmem` never
+    /// carries one, so with neither readable its fallback stays the empty fold
+    /// and the tag as the base.
+    fn flushFrontier(self: *const Self, ordinal: u64, recovery: ?FrontierRecovery) Chain {
+        if (self.batteryFrontier(ordinal)) |chain| return chain;
+        if (recovery) |parsed| return parsed.chain;
+        return .{ .crc_running = 0, .last_state = self.tag };
+    }
+
+    /// The frontier pair the battery itself can prove at `ordinal`, or `null`
+    /// when neither the ordinal's own terminator nor its predecessor's is a
+    /// usable line. An ordinal-0 all-zero line is an uninitialized/foreign
+    /// zeroed slot, not this file's frontier; a published terminator line,
+    /// whatever state it carries, is trusted.
+    fn batteryFrontier(self: *const Self, ordinal: u64) ?Chain {
         if (ordinal == 0) return .{ .crc_running = 0, .last_state = self.tag };
 
         const own = &self.headers[bufferIdx(ordinal, self.buffers)];
-        if (walkVerdict(own, ordinal, self.lba) == .terminator) {
-            return .{ .crc_running = own.crc_running, .last_state = own.last_state };
-        }
+        if (self.frontierTerminator(own, ordinal)) |chain| return chain;
 
         const prev_ordinal = ordinal - 1;
         const prev = &self.headers[bufferIdx(prev_ordinal, self.buffers)];
-        if (walkVerdict(prev, prev_ordinal, self.lba) != .terminator) {
-            return .{ .crc_running = 0, .last_state = self.tag };
-        }
+        const prev_chain = self.frontierTerminator(prev, prev_ordinal) orelse return null;
         const prev_data = self.data[bufferIdx(prev_ordinal, self.buffers) * self.lba ..][0..self.lba];
         return .{
             .crc_running = if (closesBlock(ordinal * @as(u64, self.lba)))
                 0
             else
-                blog.crc32c.composedCrc32C(prev.crc_running, prev_data),
-            .last_state = prev.last_state,
+                blog.crc32c.composedCrc32C(prev_chain.crc_running, prev_data),
+            .last_state = prev_chain.last_state,
         };
+    }
+
+    /// The chain a terminator line carries, when it is a valid frontier line
+    /// for this file. An all-zero ordinal-0 line is an uninitialized slot (the
+    /// empty battery), not a published frontier, so it yields no trust.
+    fn frontierTerminator(self: *const Self, header: *const BufferHeader, ordinal: u64) ?Chain {
+        if (walkVerdict(header, ordinal, self.lba) != .terminator) return null;
+        if (ordinal == 0 and headerIsZero(header)) return null;
+        return .{ .crc_running = header.crc_running, .last_state = header.last_state };
     }
 
     /// The data of one buffer slot, at the offset its flush will use.
@@ -1302,8 +1794,11 @@ pub const WalWriteFile = struct {
 /// carries, so its completion steps the walk it belongs to.
 ///
 /// The merged stream is the file's flushed bytes `[0, file_len)` followed by
-/// the battery's chain. It is parsed in block-sized pieces; a closed block ends
-/// at its padding, everything else is framed alone.
+/// the battery's chain. In `shmem` the startup overlay has already restored the
+/// file's valid sub-LBA tail into that battery chain (designs/wal-treatment.md
+/// §3); `pmem` never overlays a tail and ignores any file remainder through
+/// `flushedLen` (§4). It is parsed in block-sized pieces; a closed block ends at
+/// its padding, everything else is framed alone.
 pub const FileReadProcess = struct {
     const Self = @This();
 
@@ -1524,8 +2019,10 @@ fn closedBlock(bytes: []const u8) bool {
 }
 
 /// The battery's half of the merged stream: the chain from ordinal `from` on,
-/// walked by §5's predicate, in bytes. Plain mode has no chain — its battery is
-/// DRAM and gone after a restart.
+/// walked by §5's predicate, in bytes. In `shmem`, a battery lost to reboot is
+/// restored from the file's valid tail at startup (designs/wal-treatment.md
+/// §3); `pmem` never overlays a tail and ignores any sub-LBA remainder through
+/// `flushedLen` (§4).
 pub fn chainLen(file: *const WalReadFile, from: u64) u64 {
     const area = file.area orelse return 0;
     const lba: u64 = file.lba;
@@ -1550,6 +2047,9 @@ pub fn chainLen(file: *const WalReadFile, from: u64) u64 {
 /// The read side of one WAL file: the descriptor and the pair's geometry.
 /// Every read operation mints its own `FileReadProcess`, so several can walk
 /// one file — a reader beside a live writer included (§5's concurrency rule).
+/// Runtime opens are overlay-free; only the controller's startup reader
+/// (`walOpenReadStartup`) restores a `shmem` tail before the first read
+/// (designs/wal-treatment.md §3).
 pub const WalReadFile = struct {
     const Self = @This();
 
