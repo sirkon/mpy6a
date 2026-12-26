@@ -9,8 +9,8 @@ pub const ring = @import("zigring");
 /// Open-addressing hash map used for the session state tables.
 pub const table = @import("verztable");
 
-/// Session state table keyed by `host_id:epoch_id:index`, the layout described
-/// in docs/shard-arch-hld.md.
+/// Session state table keyed by `host_id:index_id:epoch_id:index`, the layout
+/// described in docs/architecture-en.md.
 pub fn SessionTable(comptime V: type) type {
     return table.HashMap(u64, V);
 }

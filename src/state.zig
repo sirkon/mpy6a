@@ -108,9 +108,9 @@ pub fn digestCompensators(endpoints: []const CompensatorEndpoint) [32]u8 {
     return out;
 }
 
-/// The operations that reach the state. `docs/consensus.md` is outdated and
-/// not consulted; this is the state between two consensus ops, and the op
-/// stream of the future consensus driver dispatches into these tags.
+/// The operations that reach the state. This is the state between two
+/// consensus ops; the consensus driver dispatches into these tags as
+/// described in `docs/consensus.md`.
 pub const Op = union(enum) {
     create: struct { compensator: []const u8, payload: []const u8 },
     append: struct { session_id: u128, payload: []const u8 },
