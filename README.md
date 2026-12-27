@@ -26,14 +26,14 @@ the stored session to the right compensator even when clients or shard hosts fai
 
 Every forward operation `M` in your service is paired with a compensating operation `M'`:
 
-1. Before executing `M`, record the intent in an mpy6a session..
+1. Before executing `M`, record the intent in an mpy6a session.
 2. Execute `M`.
 3. If `M` succeeds, call `Close` on the session to delete it without compensation.
 4. If `M` fails or its outcome is unknown, call `Repeat` with a delay. Once the delay expires, mpy6a
-   delivers the stored session payload to the compensator, which replays it and runs `M`.
+   delivers the stored session payload to the compensator, which replays it and runs `M'`.
 
 `M'` must be idempotent. Compensation delivery is at-least-once, so a compensator may be invoked
-multiple times for the same session. Retrying `M` after a partial failure must produce the same
+multiple times for the same session. Retrying `M'` after a partial failure must produce the same
 final state as a single successful run.
 
 ## Quick start (Go SDK)
@@ -168,16 +168,10 @@ mpy6a handles failures automatically without leaving sessions stranded:
 
 Architecture and internals:
 
-- [`docs/architecture-en.md`](docs/architecture-en.md) — English architecture overview: system
+- [`docs/architecture-en.md`](docs/architecture-en.md) — Architecture overview: system
   model, sessions, thread topology, storage, snapshots, catch-up, and operations.
 - [`docs/consensus.md`](docs/consensus.md) — English consensus design: records, envelopes,
   quorum decisions, apply invariants, isolation, capture chains, and transport.
-- [`docs/compensation-queue.md`](docs/compensation-queue.md) (in Russian) — compensation queue
-  blob format, ordering, ticker, and transfer rules.
-- [`docs/architecture.md`](docs/architecture.md) (in Russian) — original Russian architecture
-  draft, kept as historical reference.
-- [`docs/CONSENSUS-TOPOLOGY-AND-TRANSPORT.ru.md`](docs/CONSENSUS-TOPOLOGY-AND-TRANSPORT.ru.md)
-  (in Russian) — older consensus topology and transport notes.
 
 ## TODO
 
